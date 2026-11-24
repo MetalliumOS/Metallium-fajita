@@ -1,0 +1,63 @@
+# Metallium-OS drivers: OnePlus 6T (fajita)
+
+The port of [Metallium-OS](https://github.com/anthonydarkoonx/metallium-os) to the OnePlus 6T (Qualcomm SDM845, codename *fajita*): the kernel's
+platform layer for the phone and its drivers, the display and disk drivers, the device tree the boot loader needs, and scripts that build a
+boot image, start it **from RAM** (nothing is flashed) and read its log back afterwards.
+
+**Status: written and built, not yet run on the phone.** The image builds against the current general tree and the device-tree parser was
+checked on the host against the phone's own tree. Nothing here has been booted yet; see `PORT-PLAN.md` for what is expected to work, the risks,
+and the order of testing.
+
+Like the ROCK 3C port, the drivers were written using Linux sources as reference for register offsets and sequences, so **this whole repository is
+licensed GPL-2.0-only** (`LICENSE`). Every source file carries an SPDX header, and where each fact comes from is in `PROVENANCE-FAJITA.md`.
+Metallium-OS itself (Apache-2.0 OR MIT) contains none of this code, and nothing from here goes back into it.
+
+## What is here
+
+| Path | What |
+|---|---|
+| `metallium/overlay/kernel/src/platform.rs` | the phone's platform: memory layout, cores, GICv3, PSCI, every hook the general kernel calls, the kernel objects for the drivers |
+| `metallium/overlay/kernel/src/platform/fdt.rs` | reads the device tree ABL passes (DRAM banks, reserved ranges, initrd, kaslr-seed), byte by byte, MMU on or off |
+| `…/platform/mdp.rs` | finds the display pipe ABL left scanning the splash framebuffer and "kicks" the command-mode panel to show a new frame |
+| `…/platform/fbcon.rs` | the kernel log drawn on the screen until the display driver takes over |
+| `…/platform/ramlog.rs` | the kernel log written into the pstore console zone, readable from LineageOS after a reboot (the 6T has no serial port) |
+| `…/platform/spmi.rs` | read-only access to the PM8998 PMIC over SPMI: the volume keys |
+| `…/platform/usb.rs` | powers the USB-C controller (DWC3) and switches it to host mode for the general xHCI driver; reports the SMMU state |
+| `…/platform/wdog.rs` | switches off the APSS watchdog |
+| `…/platform/geni.rs` | the debug UART (QUP SE9), **off** by default (the pads are inside the phone) |
+| `metallium/overlay/user/src/gpu.rs` | display driver (role 12): 1080x2340, back buffers in RAM, copy to the splash buffer + panel kick |
+| `metallium/overlay/user/src/blk.rs` | block driver (role 4): a RAM disk from the boot image's ramdisk |
+| `boot/fajita.dts` | the minimal device tree appended to the kernel (board ids for ABL, memory and chosen for ABL to fill in) |
+| `scripts/build-metallium.sh` | stage the general tree, lay the overlay over it, build, pack `boot.img` |
+| `scripts/pull-device-info.sh` | read-only: copy the phone's device tree and key facts into `boot/live/` (git-ignored) |
+| `scripts/boot-ram.sh` | `fastboot boot` the image (RAM only, one boot) |
+| `scripts/read-log.sh` | after the phone is back in LineageOS: print Metallium's log from pstore |
+
+Input uses the general tree's input driver unchanged: it drives the DWC3 as an xHCI host, so a USB keyboard on a **powered** OTG adapter
+should work if the USB bring-up succeeds (see PORT-PLAN.md).
+
+## Building
+
+```sh
+git clone https://github.com/anthonydarkoonx/metallium-os.git
+git clone https://github.com/anthonydarkoonx/metallium-networking-userspace.git   # next to metallium-os
+git clone https://github.com/anthonydarkoonx/metallium-entropy-userspace.git      # next to metallium-os
+(cd metallium-os && make disk)                                                    # the disk image that becomes the RAM disk
+METALLIUM_OS=$PWD/metallium-os metallium-fajita/scripts/build-metallium.sh        # -> metallium-fajita/metallium/out/boot.img
+```
+
+Needs: the Rust toolchain the general tree uses (`aarch64-unknown-none-softfloat`), `aarch64-linux-gnu-objcopy`, `dtc`, `mkbootimg`, `gzip`.
+Options: `PHONE_DTB=1` appends the phone's own device tree (from `scripts/pull-device-info.sh`) instead of `boot/fajita.dts`;
+`FAJITA_PHYS_TIMER=1` keeps the general tree's physical timer (see PORT-PLAN.md); `METALLIUM_NET` / `METALLIUM_ENTROPY` point at the
+sibling repositories when they are not next to the general tree; `DISK` names another disk image.
+
+## Running (one boot from RAM)
+
+```sh
+scripts/boot-ram.sh          # adb reboot bootloader; fastboot boot metallium/out/boot.img
+# ... Metallium runs; it restarts the phone itself 15 s after it stops, or hold power + volume-up ~10 s ...
+scripts/read-log.sh          # once LineageOS is back: Metallium's log
+```
+
+Hold **volume-down** while it starts to run the self-test suite instead of the console. `fastboot boot` writes no partition: the next
+restart is LineageOS as before.

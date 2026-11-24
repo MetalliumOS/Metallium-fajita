@@ -1,0 +1,147 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Builds Metallium-OS for the OnePlus 6T and packages it as an Android boot image (metallium/out/boot.img) that the phone's boot loader can start
+# with `fastboot boot` (scripts/boot-ram.sh): nothing is flashed.
+#
+# The OS is the general tree's (a Metallium-OS checkout: METALLIUM_OS, else ../metallium-os next to this repository; its networking repository
+# must sit next to it as usual). This repository adds only what is the phone's own (metallium/overlay: the platform file and its drivers, the
+# display and disk drivers). The build copies the general sources into metallium/stage and lays the overlay over them: a file in the overlay
+# REPLACES the general tree's file of that name. Never edit metallium/stage (it is thrown away on every build).
+#
+# Three things are taken from the general tree and adjusted here rather than copied into the overlay, so they follow the general tree:
+#   - kernel/src/boot.S and kernel/linker.ld: the link address 0x4008_0000 becomes 0xC008_0000 (the phone's managed RAM starts at 0xC000_0000);
+#   - libs/metallium-gfx/src/font.rs becomes the kernel's font for the on-screen log (kernel/src/platform/font5x9.rs).
+#
+# Environment: METALLIUM_OS (the general tree), DISK (the Metallium disk image used as the RAM disk; default: a fresh one made with the general
+# tree's tools/mkdisk.py), METALLIUM_NET / METALLIUM_ENTROPY (the networking and entropy repositories, when they are not next to the general
+# tree), GREETER (a metallium-greeter checkout to link into the screen task), PHONE_DTB=1 (append the phone's own device tree pulled by scripts/pull-device-info.sh instead of boot/fajita.dts).
+set -e
+HERE="$(cd "$(dirname "$0")/.." && pwd)"
+GENERAL="$(cd "${METALLIUM_OS:-$HERE/../metallium-os}" && pwd)"
+[ -d "$GENERAL/kernel" ] && [ -d "$GENERAL/libs" ] || { echo "no Metallium-OS tree at $GENERAL: set METALLIUM_OS to a checkout of https://github.com/anthonydarkoonx/metallium-os" >&2; exit 1; }
+STAGE="$HERE/metallium/stage"
+OVERLAY="$HERE/metallium/overlay"
+OUT="$HERE/metallium/out"
+
+assemble() { # assemble <kernel|user>
+    local part="$1"
+    rm -rf "$STAGE/$part/src"
+    mkdir -p "$STAGE/$part"
+    cp -a "$GENERAL/$part/src" "$STAGE/$part/src"
+    [ -d "$GENERAL/$part/.cargo" ] && { rm -rf "$STAGE/$part/.cargo"; cp -a "$GENERAL/$part/.cargo" "$STAGE/$part/.cargo"; }
+    for f in build.rs linker.ld link.ld Cargo.toml; do
+        [ -f "$GENERAL/$part/$f" ] && cp -a "$GENERAL/$part/$f" "$STAGE/$part/$f"
+    done
+    cp -a "$OVERLAY/$part/." "$STAGE/$part/"
+}
+assemble kernel
+assemble user
+
+# the link address: exactly the expected occurrences, or the general tree changed and this script must be looked at
+patch() { # patch <file> <from> <to> <count>
+    local n
+    n=$(grep -c -- "$2" "$1" || true)
+    [ "$n" = "$4" ] || { echo "$1: expected $4 line(s) with '$2', found $n: the general tree changed, update scripts/build-metallium.sh" >&2; exit 1; }
+    sed -i "s/$2/$3/g" "$1"
+}
+patch "$STAGE/kernel/src/boot.S" '#0x4008, lsl #16' '#0xC008, lsl #16' 2
+patch "$STAGE/kernel/linker.ld" '0x40080000' '0xC0080000' 3
+# The generic timer: the kernel enters at EL1 under Qualcomm's hypervisor, which may keep the EL1 *physical* timer and counter to itself;
+# Linux on this phone uses the virtual ones ("arch_timer: ... (virt/virt)" in its log), so this build does the same: counter cntvct_el0,
+# timer cntv_* and its interrupt PPI 27 instead of cntpct_el0, cntp_* and PPI 30. FAJITA_PHYS_TIMER=1 keeps the general tree's choice.
+if [ "${FAJITA_PHYS_TIMER:-0}" != 1 ]; then
+    patch "$STAGE/kernel/src/timer.rs" 'TIMER_PPI: u32 = 30;' 'TIMER_PPI: u32 = 27;' 1
+    patch "$STAGE/kernel/src/timer.rs" 'cntpct_el0' 'cntvct_el0' 1
+    patch "$STAGE/kernel/src/timer.rs" 'cntp_ctl_el0' 'cntv_ctl_el0' 1
+    patch "$STAGE/kernel/src/timer.rs" 'cntp_cval_el0' 'cntv_cval_el0' 1
+    patch "$STAGE/kernel/src/frame.rs" 'cntpct_el0' 'cntvct_el0' 1
+    patch "$STAGE/kernel/src/kaslr.rs" 'cntpct_el0' 'cntvct_el0' 1
+    patch "$STAGE/kernel/src/platform/qemu_virt/gicv3.rs" '0xFFFF | 1 << 30' '0xFFFF | 1 << 27' 1
+    sed -i 's/cntpct_el0/cntvct_el0/g' "$STAGE/kernel/src/platform.rs" "$STAGE/kernel/src/platform/"*.rs
+    left=$(grep -rln 'cntpct_el0\|cntp_ctl_el0\|cntp_cval_el0' "$STAGE/kernel/src" --include=*.rs | grep -v qemu_virt || true)
+    [ -z "$left" ] || { echo "the physical timer is still named in: $left (the general tree changed: update scripts/build-metallium.sh)" >&2; exit 1; }
+fi
+# The touchscreen (user/src/touch.rs, this overlay's): a pointer source for the general input driver (role 14), which already turns absolute
+# pointer events into what the greeter's on-screen keyboard reads. Four hooks, each checked: the module, polling it with the other devices,
+# counting it as a device, and reporting "has a pointer".
+patch "$STAGE/user/src/main.rs" '^mod kbd;$' 'mod kbd;\nmod touch; \/\/ (the phone'"'"'s touchscreen: metallium-fajita overlay)' 1
+patch "$STAGE/user/src/kbd.rs" '^    fn pump(&mut self) {$' '    fn pump(\&mut self) {\n        crate::touch::poll(self);' 1
+patch "$STAGE/user/src/kbd.rs" 'self.usb.as_ref().is_some_and(|u| u.pointers > 0) as u64) << 8;' 'self.usb.as_ref().is_some_and(|u| u.pointers > 0) as u64 | crate::touch::present() as u64) << 8;' 1
+patch "$STAGE/user/src/kbd.rs" '^    let usb = if cap_info(7).0 == 0 {$' '    let touch = crate::touch::init();\n    let usb = if cap_info(7).0 == 0 {' 1
+patch "$STAGE/user/src/kbd.rs" 'second.is_none() .. usb.is_none() {$' 'second.is_none() \&\& usb.is_none() \&\& !touch {' 1
+# the on-screen log's font
+cp "$GENERAL/libs/metallium-gfx/src/font.rs" "$STAGE/kernel/src/platform/font5x9.rs"
+
+# the general manifests, with every relative path made absolute from where it was, and not inside the general tree's workspace
+for part in kernel user; do
+    sed -i "s#path = \"\.\./#path = \"$GENERAL/$part/../#g" "$STAGE/$part/Cargo.toml"
+    grep -q '^\[workspace\]' "$STAGE/$part/Cargo.toml" || printf '\n[workspace]\n' >> "$STAGE/$part/Cargo.toml"
+done
+# the general tree's sibling repositories, if they are checked out somewhere else than next to it
+[ -n "${METALLIUM_NET:-}" ] && sed -i "s#path = \"[^\"]*/metallium-networking-userspace#path = \"$(cd "$METALLIUM_NET" && pwd)#" "$STAGE/user/Cargo.toml"
+[ -n "${METALLIUM_ENTROPY:-}" ] && sed -i "s#path = \"[^\"]*/metallium-entropy-userspace#path = \"$(cd "$METALLIUM_ENTROPY" && pwd)#" "$STAGE/user/Cargo.toml"
+
+# The greeter (GREETER=<a metallium-greeter checkout>, as `make ... GREETER=` in the general tree): built here, for the OS target, with the general
+# tree's driver runtime and graphics patched in (the general Makefile's `greeter-lib`), into this repository's build folder so the greeter
+# repository is left as it was (its Cargo.lock is put back). Never with the test-only `log-key` feature. It draws the touch screen look and
+# the on-screen keyboard when the input driver reports a pointer.
+GREETER_FLAGS=""
+if [ -n "${GREETER:-}" ]; then
+    GDIR="$(cd "$GREETER" && pwd)"
+    GTARGET="$HERE/metallium/greeter-target"
+    cp -f "$GDIR/Cargo.lock" "$GTARGET.lock-backup" 2>/dev/null || true
+    ( cd "$GDIR" && RUSTFLAGS='-C relocation-model=pic -Zembed-metadata=yes' cargo build --release --target aarch64-unknown-none-softfloat \
+        -p metallium-greeter-boot --target-dir "$GTARGET" --config 'profile.release.lto="fat"' \
+        --config "patch.\"https://github.com/anthonydarkoonx/metallium-os\".metallium-driver-rt.path=\"$GENERAL/libs/metallium-driver-rt\"" \
+        --config "patch.\"https://github.com/anthonydarkoonx/metallium-os\".metallium-gfx.path=\"$GENERAL/libs/metallium-gfx\"" ); rc=$?
+    [ -f "$GTARGET.lock-backup" ] && mv "$GTARGET.lock-backup" "$GDIR/Cargo.lock"
+    [ $rc = 0 ] || exit $rc
+    GOUT="$GTARGET/aarch64-unknown-none-softfloat/release"
+    GREETER_FLAGS="--cfg greeter --extern metallium_greeter_boot=$GOUT/libmetallium_greeter_boot.rlib"
+    for d in "$GOUT/deps" "$GOUT"/build/*/*/out; do [ -d "$d" ] && GREETER_FLAGS="$GREETER_FLAGS -L dependency=$d"; done
+fi
+
+# user space first: the kernel embeds user/build/user.elf. (The general tree builds it position-independent in user/.cargo/config.toml;
+# setting RUSTFLAGS would replace that, so it is repeated.)
+USER_TARGET="${USER_TARGET_DIR:-$HERE/metallium/user-target}"
+( cd "$STAGE/user" && RUSTFLAGS="-C relocation-model=pic $GREETER_FLAGS" CARGO_TARGET_DIR="$USER_TARGET" cargo build --release \
+  && mkdir -p build && cp "$USER_TARGET/aarch64-unknown-none-softfloat/release/metallium-user" build/user.elf )
+TARGET_DIR="${CARGO_TARGET_DIR:-$HERE/metallium/target}"
+( cd "$STAGE/kernel" && CARGO_TARGET_DIR="$TARGET_DIR" cargo build --release )
+ELF="$TARGET_DIR/aarch64-unknown-none-softfloat/release/metallium-kernel"
+
+# the flat arm64 Image (its header is boot.S's; image_size is the linker's __image_size), gzip'ed with the tree appended: what ABL expects
+mkdir -p "$OUT"
+aarch64-linux-gnu-objcopy -O binary "$ELF" "$OUT/Image"
+python3 - "$OUT/Image" <<'PY'
+import sys
+d = open(sys.argv[1], 'rb').read()
+assert d[56:60] == b'ARM\x64', "no arm64 Image header at the start of the file"
+print(f"Image: {len(d)} bytes")
+PY
+gzip -9 -n -c "$OUT/Image" > "$OUT/Image.gz"
+if [ "${PHONE_DTB:-0}" = 1 ]; then
+    DTB="$HERE/boot/live/fdt.dtb"
+    [ -f "$DTB" ] || { echo "no $DTB: run scripts/pull-device-info.sh first" >&2; exit 1; }
+else
+    DTB="$OUT/fajita.dtb"
+    dtc -q -I dts -O dtb -o "$DTB" "$HERE/boot/fajita.dts"
+fi
+cat "$OUT/Image.gz" "$DTB" > "$OUT/Image.gz-dtb"
+
+# The RAM disk: a fresh Metallium-OS disk image made here by the general tree's tools/mkdisk.py from its built programs (`make programs`
+# there). Not the general tree's disk.img: the QEMU suites leave test state on it (the encrypted-volume tests leave a /data locked with a
+# test passphrase, which is what the first console on the phone asked for). DISK=<image> uses a given one instead.
+if [ -z "${DISK:-}" ]; then
+    [ -d "$GENERAL/programs/build" ] || { echo "no built programs in $GENERAL/programs/build: run 'make programs' there" >&2; exit 1; }
+    DISK="$OUT/disk.img"
+    ( cd "$GENERAL" && python3 tools/mkdisk.py "$DISK" )
+fi
+[ -f "$DISK" ] || { echo "no disk image at $DISK" >&2; exit 1; }
+
+# boot image header version 0 (kernel + appended tree + ramdisk), 4 KiB pages, the offsets LineageOS uses for this phone. The OS version and
+# patch level only matter to the keymaster; they are set to the installed LineageOS's so ABL has nothing to complain about.
+mkbootimg --header_version 0 --pagesize 4096 --base 0x00000000 --kernel_offset 0x00008000 --ramdisk_offset 0x01000000 --tags_offset 0x00000100 \
+    --os_version 15.0.0 --os_patch_level 2025-05 --cmdline "metallium" \
+    --kernel "$OUT/Image.gz-dtb" --ramdisk "$DISK" -o "$OUT/boot.img"
+ls -l "$OUT/boot.img"

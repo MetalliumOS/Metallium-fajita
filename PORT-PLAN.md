@@ -1,0 +1,51 @@
+# OnePlus 6T port plan
+
+Goal: Metallium-OS's console on the 6T's screen, typed into with a USB keyboard, started with `fastboot boot` (nothing flashed).
+
+## Design in one paragraph
+ABL (the boot loader) enters at EL1 with the display already running a splash framebuffer. Metallium leaves the first GiB of DRAM (all firmware
+carve-outs, the splash, pstore, the loaded initrd and tree) to the firmware, manages RAM from 0xC000_0000 up (so its identity-mapped GiB is one
+the general MMU code shares with every address space), and reaches that first GiB only through a kernel-only device-memory window at
+0x4000_0000. Output goes to the screen (the kernel log first, then the console through the display driver) and always to the pstore console
+zone, which LineageOS shows after a reboot. The display is never reprogrammed: Metallium finds what ABL set up and re-triggers frames on the
+command-mode panel. The disk is the boot image's ramdisk. The phone's UFS storage is never touched.
+
+## Milestones (each is one `scripts/boot-ram.sh` run, then `scripts/read-log.sh`)
+1. **Kernel starts and logs.** Expect in pstore: the `[fajita]` lines (watchdog, screen, device tree, DRAM banks), the banner, `[mdp]` lines.
+   If pstore is empty, the kernel died before `init_machine` (see risks 1-3).
+2. **Screen.** The kernel log appears on the phone in white on black. If the log is in pstore but the screen does not change: check the
+   `[mdp]` lines (which pipe, which CTL, command mode, autorefresh).
+3. **Cores, timer, scheduler.** `[smp]` lines for 8 cores; boot continues past `[timer]`. Hang here = risk 3 (timer) or PSCI.
+4. **RAM disk, file systems, console.** `[dev] RAM disk ...`, `[blk] RAM disk ready`, the console drawn by the display driver
+   (`[gpu] 1080x2340 panel ...`).
+5. **Self-tests** (hold volume-down at start): the suite's results in pstore; compare with QEMU's. Expected failures: the virtio-only fault
+   injection tests (`GPU_EVIL`, `GPU_STALL`, `BLK_*`), as on the ROCK 3C.
+6. **USB keyboard.** `[usb] DWC3 ... is a host now`, then the xHCI driver's port lines. Needs a powered OTG adapter.
+
+## Risks, most likely first
+1. **ABL rejects the minimal tree.** ABL applies an overlay from the `dtbo` partition to the appended tree; `boot/fajita.dts` has no
+   `__symbols__`, so the overlay cannot resolve its labels. If `fastboot boot` fails or the phone returns to fastboot, build with
+   `PHONE_DTB=1` (the phone's own tree, overlay-compatible). Do not erase `dtbo`: LineageOS needs it.
+2. **Load address.** The kernel is position-independent and relocates itself from wherever ABL put it (0x8000_8000 or 0x8008_0000 expected)
+   into 0xC008_0000 and up (KASLR), so the load address should not matter. A kernel that dies before printing anything points here or at 1.
+3. **Timer and counter under the hypervisor.** The general kernel uses the physical timer (PPI 30, `cntp_*`, `cntpct_el0`); the hypervisor
+   may trap EL1's access to it, and Linux on this phone uses the virtual one. The build switches the staged copy to the virtual timer (PPI 27,
+   `cntv_*`, `cntvct_el0`) by default (`FAJITA_PHYS_TIMER=1` keeps the physical one). If this works, the general tree could take a platform
+   hook for the timer choice instead of the build-time patch.
+4. **The panel kick.** CTL_FLUSH + CTL_START on the CTL ABL used is what Linux's DPU driver does for a command-mode frame; whether ABL's
+   setup accepts a start without a fresh flush of every block is untested. If the screen stays on the splash while pstore shows `[mdp]` lines,
+   try adding the LM and INTF bits to the flush (catalog: LM_0 = bit 6, INTF_1 = bit 30), or enable PP autorefresh.
+5. **The splash buffer's pixel format.** Assumed opaque 32-bit (as mainline's `simple-framebuffer` a8r8g8b8), with a 24-bit fallback chosen
+   from the stride. Colours could come out with red and blue swapped: the kernel log is white, so it reads either way.
+6. **USB.** In order: ABL may have powered the controller down at hand-off (the GDSC and clocks are switched back on, but the QUSB2 PHY would
+   then need its init table, not written yet); the phone does not supply VBUS (the PMI8998 OTG boost is not switched on: use a powered OTG
+   adapter); DMA must pass the SMMU (stream 0x740): `[usb] SMMU ...` reports whether ABL left a stream-match entry for it.
+7. **SMMU reads.** `usb::smmu_report` reads the apps SMMU's global registers; Linux does the same at EL1, but if it faults the report can be
+   removed from `init_devices`.
+
+## Next
+- Phone buttons as input (volume up/down/power through `spmi.rs`), so the console is usable without a keyboard.
+- Touchscreen (Synaptics S3706 over RMI4 on a GENI I2C engine; needs its power rails from the PMIC).
+- The SoC's random generator (PRNG at 0x0079_3000) for entropy beyond ABL's kaslr-seed.
+- QUSB2 PHY initialisation and the OTG boost, so USB works whatever state ABL leaves it in.
+- Persistent storage: a partition of the UFS storage, only after the read path is proven and with write protection for every other partition.

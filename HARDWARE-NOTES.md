@@ -1,0 +1,58 @@
+# OnePlus 6T (fajita): hardware facts used by this port
+
+Measured on the phone used for this port (6 GB model, ONEPLUS A6013, LineageOS 22.2 `lineage_fajita-userdebug 15 BP1A.250505.005`, slot a,
+boot loader unlocked), read-only over root adb on 2026-11-24 (`scripts/pull-device-info.sh` reproduces it), and cross-checked against mainline
+Linux (`arch/arm64/boot/dts/qcom/sdm845.dtsi`, `sdm845-oneplus-common.dtsi`, `sdm845-oneplus-fajita.dts`).
+
+## Boot loader hand-off (ABL)
+- Enters the kernel at **EL1** (Qualcomm's hypervisor keeps EL2), MMU off, x0 = device tree.
+- The tree is selected by `qcom,msm-id = <321 0x20001>` (SDM845 v2.1) and `qcom,board-id = <8 0 18801 41>` (OnePlus project 18801 = fajita, hw 41).
+- ABL patches the tree: `/memory` reg, `/chosen` `linux,initrd-start/-end`, `kaslr-seed`, `bootargs`. Under LineageOS the tree was at
+  0x83E0_0000 (564 KiB) and the initrd at 0x8466_9000..0x855F_E628: both in the first GiB of DRAM.
+- ABL also applies an overlay from the `dtbo` partition (`androidboot.dtbo_idx=10`): the minimal tree has no `__symbols__`, so if ABL treats a
+  failed overlay as fatal, build with `PHONE_DTB=1` (see PORT-PLAN.md).
+- PSCI 1.1 through SMC; the generic timer runs at 19.2 MHz, and Linux uses the **virtual** timer and counter (`arch_timer: ... (virt/virt)`).
+
+## Memory
+| Range | What |
+|---|---|
+| 0x8000_0000..0x1_4000_0000 | DRAM bank 0 (3 GiB) |
+| 0x1_4000_0000..0x1_FD4A_0000 | DRAM bank 1 (the rest of the 6 GB model) |
+| 0x8570_0000..0x97D0_0000 | firmware carve-outs, all `no-map`: hyp, xbl, AOP/smem/TZ ("removed_region" 0x85FC_0000 + 0x4B4_0000), qseecom, camera, IPA, GPU, ADSP, WLAN, modem, video, CDSP, MBA, SLPI, SPSS |
+| 0x9D40_0000 + 0x240_0000 | `cont_splash_region`: the boot loader's framebuffer, still scanned out |
+| 0x9FFF_7000 + 0x10_0000 | boot loader log |
+| 0xAC20_0000 + 0x10_0000 | OnePlus `param` |
+| 0xAC30_0000 + 0x40_0000 | **pstore/ramoops**: record 0x40000, console 0x40000, ftrace 0x40000, pmsg 0x200000, device-info 0x1000 (OnePlus), no ECC |
+| 0xAC70_0000 + 0xB0_0000 | OnePlus `mtp_mem` |
+Nothing is reserved at or above 0xC000_0000: Metallium manages 0xC000_0000..0x1_FD40_0000 (5076 MiB on the 6 GB model).
+
+## Interrupts, cores
+- GIC-600 (GICv3): GICD 0x17A0_0000, GICR 0x17A6_0000 (8 x 0x20000, one region). Timer PPIs: virtual 27, non-secure physical 30.
+- 8 cores, MPIDR Aff1 = core: 0x000..0x300 Kryo 385 Silver (MIDR 0x517F803C, capacity 611), 0x400..0x700 Gold (MIDR 0x516F802D, capacity 1024).
+
+## Display
+- MDSS at 0x0AE0_0000 (downstream `mdp_phys`; mainline's DPU "mdp" region is 0x0AE0_1000 with offsets 0x1000 lower). From the phone's tree:
+  CTL 0x2000/0x2200/0x2400/0x2600/0x2800; SSPP VIG 0x5000/0x7000/0x9000/0xB000, DMA 0x25000/0x27000/0x29000/0x2B000; PINGPONG 0x71000 + n*0x800;
+  INTF 0x6B000 + n*0x800 (dp, dsi, dsi, dp).
+- Panel: Samsung S6E3FC2X01 (`dsi_samsung_s6e3fc2x01_cmd_display`), **command mode**, 1080x2340. The framebuffer is not refreshed by itself:
+  every update needs CTL_FLUSH (pipe bits + bit 17) then CTL_START = 1 (DPU 4.0 legacy CTL path, `dpu_hw_ctl.c`).
+- Registers: CTL_TOP 0x14 (bits 7:4 interface, bit 17 command mode), CTL_FLUSH 0x18, CTL_START 0x1C; SSPP_SRC_SIZE 0x00, SRC0_ADDR 0x14,
+  YSTRIDE0 0x24, SRC_FORMAT 0x30; PP_AUTOREFRESH_CONFIG 0x30. Flush bits: VIG0..3 = 0, 1, 2, 18; DMA0..3 = 11, 12, 24, 25.
+- Mainline describes the splash as `simple-framebuffer` a8r8g8b8, stride 4320.
+
+## USB
+- DWC3 core 0x0A60_0000 (0xCD00 bytes, SPI 133), Qualcomm wrapper 0x0A6F_8800, QUSB2 PHY 0x088E_2000, QMP USB3 PHY 0x088E_8000;
+  SMMU stream 0x740 on the apps SMMU (0x1500_0000). The OnePlus trees use the port as USB 2 only (`qcom,select-utmi-as-pipe-clk`).
+- GCC (0x0010_0000): USB30_PRIM GDSC 0xF004; branch clocks master 0xF00C, sleep 0xF010, mock UTMI 0xF014, NoC AXI 0x502C, aggre AXI 0x8201C,
+  PHY AHB 0x6A004 (bit 0 enable, bit 31 off).
+- DWC3: GSNPSID 0xC120 ("U3"), GCTL 0xC110 (PrtCapDir 13:12, host = 1), DCTL 0xC704 (RunStop 31, CSftRst 30), DSTS 0xC70C (DevCtrlHlt 22).
+
+## PMIC (PM8998 over SPMI)
+- PMIC arbiter: core 0x0C44_0000, observer 0x0E60_0000, EE 0. APID table at core + 0x800; observer channel = 0x8000 * apid; CMD 0x0,
+  STATUS 0x8, RDATA0 0x18; EXT_READL = opcode 1.
+- Volume down = PM8998 GPIO 5 (0xC400), volume up = GPIO 6 (0xC500): RT_STS 0x10 bit 0, EN_CTL 0x46 bit 7; active low.
+
+## Other
+- APSS watchdog 0x1798_0000: WDT_RST 0x4, WDT_EN 0x8, WDT_BITE_TIME 0x14.
+- Debug UART: QUP v3 SE9 at 0x00A8_4000 (GENI), 115200 8N1, only on internal test pads.
+- UFS (the phone's storage): ufshc 0x01D8_4000. Not used by this port.

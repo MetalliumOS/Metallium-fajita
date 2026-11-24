@@ -1,0 +1,10 @@
+# build output
+metallium/stage/
+metallium/target/
+metallium/user-target/
+metallium/out/
+# facts pulled from the phone by scripts/pull-device-info.sh (device-specific, may include serial numbers)
+boot/live/
+__pycache__/
+tests/fdt-host/target/
+metallium/greeter-target/

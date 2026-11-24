@@ -1,0 +1,572 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! The OnePlus 6T ("fajita": Qualcomm SDM845, 4 Kryo 385 Silver + 4 Gold cores, 6/8/10 GB of LPDDR4X, a 1080x2340 command-mode AMOLED panel).
+//!
+//! This file replaces the general tree's `kernel/src/platform.rs` selector (the board build lays it over a copy of the tree) and supplies every
+//! name that file lists. The boot loader is Qualcomm's ABL (UEFI "LinuxLoader"): it loads the kernel from a boot image (`fastboot boot`), patches
+//! the device tree appended to it (DRAM banks, initrd, `kaslr-seed`) and enters it at **EL1** (a hypervisor, QHEE, keeps EL2) with the MMU off
+//! and x0 = the tree. The facts used here come from the phone's own device tree (pulled with `scripts/pull-device-info.sh`), the mainline Linux
+//! device trees `sdm845.dtsi` / `sdm845-oneplus-common.dtsi` / `sdm845-oneplus-fajita.dts`, and the drivers named in each module; see
+//! HARDWARE-NOTES.md and PROVENANCE-FAJITA.md.
+//!
+//! **Memory layout.** DRAM is 0x8000_0000..0x1_4000_0000 and 0x1_4000_0000..(end), but everything the firmware reserves (hypervisor, TZ, the
+//! modem and DSP carve-outs, the splash framebuffer, pstore) lies below 0xB200_0000, and the kernel's user windows take the 0x8000_0000..
+//! 0xC000_0000 virtual GiB. So the kernel manages RAM from `RAM_BASE` = 0xC000_0000 (its identity-mapped GiB is then the fourth one, which
+//! every address space shares) to the end of DRAM, and leaves the first GiB of DRAM alone. That GiB is reached, as device memory and only by
+//! the kernel, through the window `LOW_WINDOW_VA`: the tree, the initrd, the splash framebuffer and the pstore area live there.
+pub mod fbcon;
+pub mod fdt;
+pub mod font5x9; // (copied from the general tree's libs/metallium-gfx/src/font.rs by scripts/build-metallium.sh)
+pub mod geni;
+pub mod mdp;
+pub mod ramlog;
+pub mod rpmh;
+pub mod spmi;
+pub mod touch;
+pub mod usb;
+pub mod wdog;
+/// The general tree's GICv3 driver (distributor, redistributors, system-register CPU interface), used as it is: the SDM845 has a GIC-600.
+#[path = "platform/qemu_virt/gicv3.rs"]
+pub(crate) mod gicv3;
+
+use crate::cap::{Kind, Rights, R_INFO, R_MAP, R_WRITE};
+use crate::kprintln;
+use crate::obj::*;
+use crate::{irq, mem};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+
+// ---- the early devices (see hal.rs) -------------------------------------------------------------------------------------------------------
+
+/// The console: the pstore log (always), the screen (until the display driver takes it), the debug UART (only if `geni::ENABLED`).
+pub struct PhoneConsole;
+
+impl crate::hal::Console for PhoneConsole {
+    fn putc(b: u8) {
+        ramlog::putc(b);
+        fbcon::putc(b);
+        geni::putc(b);
+    }
+}
+
+pub type Uart = PhoneConsole;
+pub type Intc = gicv3::GicV3;
+#[allow(dead_code)] // (named for completeness: the general kernel calls the hooks below instead)
+pub type Power = Psci;
+#[allow(dead_code)]
+pub type Clock = NoRtc;
+
+/// PSCI 1.1 through the secure monitor (`/psci` `method = "smc"`; TZ answers it).
+pub struct Psci;
+
+/// An SMCCC call: the callee may change x0..x17; it may touch memory (a reset does not return), so no `nomem`.
+fn smc(func: u64, a1: u64, a2: u64, a3: u64) -> i64 {
+    let r: i64;
+    // SAFETY: a PSCI call through SMC; the clobber list covers x0..x17 (SMCCC) and memory is not excluded.
+    unsafe { core::arch::asm!("smc #0", inout("x0") func => r, inout("x1") a1 => _, inout("x2") a2 => _, inout("x3") a3 => _, lateout("x4") _, lateout("x5") _, lateout("x6") _, lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x10") _, lateout("x11") _, lateout("x12") _, lateout("x13") _, lateout("x14") _, lateout("x15") _, lateout("x16") _, lateout("x17") _, options(nostack)) };
+    r
+}
+
+impl crate::hal::PowerControl for Psci {
+    fn power(reset: bool) {
+        smc(if reset { 0x8400_0009 } else { 0x8400_0008 }, 0, 0, 0); // SYSTEM_RESET / SYSTEM_OFF
+    }
+
+    /// # Safety
+    /// As `PowerControl::cpu_on`: `entry` must be the secondary core's entry point.
+    unsafe fn cpu_on(core: usize, entry: u64, context: u64) -> i64 {
+        smc(0xC400_0003, cpu_mpidr(core), entry, context)
+    }
+}
+
+/// The PM8998 has a real-time counter, but on Qualcomm phones it is not wall time (Android keeps the offset in user space), so there is no clock.
+#[allow(dead_code)]
+pub struct NoRtc;
+
+impl crate::hal::Rtc for NoRtc {
+    fn seconds() -> Option<u64> {
+        None
+    }
+}
+
+pub fn rtc_seconds() -> Option<u64> {
+    None
+}
+
+// ---- memory -------------------------------------------------------------------------------------------------------------------------------
+
+/// Where the RAM the kernel manages starts, and the kernel's link address (scripts/build-metallium.sh patches `boot.S` and `linker.ld` to it).
+pub const RAM_BASE: usize = 0xC000_0000;
+pub const LINK_BASE: usize = 0xC008_0000;
+pub const RAM_UNMAPPED_BELOW: usize = 0;
+/// The first GiB of DRAM, mapped for the kernel only, as device memory, at this virtual address (first-level slot 1, which the general MMU code
+/// leaves empty when RAM is elsewhere and copies into every address space).
+pub const LOW_WINDOW_PA: usize = 0x8000_0000;
+pub const LOW_WINDOW_VA: usize = 0x4000_0000;
+/// The devices with DMA (USB) get buffers below 4 GiB.
+pub const DMA_LIMIT: usize = 0x1_0000_0000;
+
+/// The usable part of DRAM bank `i`: cut to start at `RAM_BASE`, 2 MiB aligned.
+fn usable_bank(i: usize) -> Option<(u64, u64)> {
+    let mut seen = 0;
+    for b in 0.. {
+        let (start, end) = fdt::memory_bank(b)?;
+        let start = start.max(RAM_BASE as u64).next_multiple_of(2 << 20);
+        let end = end & !((2 << 20) - 1);
+        if end > start {
+            if seen == i {
+                return Some((start, end));
+            }
+            seen += 1;
+        }
+    }
+    None
+}
+
+/// From `RAM_BASE` to the end of the last bank. Without a tree, 1 GiB (all 6T models have at least 6 GB: the GiB from 0xC000_0000 exists).
+pub fn ram_size() -> Option<u64> {
+    let last = (0..fdt::MAX_BANKS).map_while(usable_bank).last();
+    Some(last.map_or(1 << 30, |(_, end)| end - RAM_BASE as u64))
+}
+
+/// Ranges inside the RAM span that the allocator must not use: gaps between banks, and any reserved range, the tree or the initrd that falls
+/// inside the span (none does on the 6T with LineageOS's boot loader, but a different ABL could place them there). Read with the MMU off.
+pub fn ram_hole(i: usize) -> Option<(usize, usize)> {
+    let span = (RAM_BASE as u64, RAM_BASE as u64 + ram_size()?);
+    let inside = |(s, e): (u64, u64)| {
+        let (s, e) = (s.max(span.0) & !0xFFF, e.min(span.1).next_multiple_of(0x1000));
+        (e > s).then_some((s as usize, e as usize))
+    };
+    let gaps = (0..fdt::MAX_BANKS).map_while(|b| Some((usable_bank(b)?.1, usable_bank(b + 1)?.0))).filter_map(inside);
+    let reserved = (0..fdt::MAX_RESERVED).map_while(fdt::reserved).filter_map(inside);
+    let loaded = [fdt::blob().map(|(d, n)| (d, d + n)), fdt::initrd()].into_iter().flatten().filter_map(inside);
+    gaps.chain(reserved).chain(loaded).nth(i)
+}
+
+/// (The general platform's hook: the tree is read here, with the MMU off, each time the kernel is entered.)
+pub fn set_dtb(addr: usize) {
+    fdt::parse(addr);
+}
+
+pub fn dtb_addr() -> usize {
+    fdt::blob().map_or(0, |(d, _)| d as usize)
+}
+
+/// The tree lies below the managed RAM on this phone; only if it does not is it something to keep clear of.
+pub fn dtb_span() -> Option<(usize, usize)> {
+    fdt::blob().filter(|&(d, _)| d >= RAM_BASE as u64).map(|(d, n)| (d as usize, n as usize))
+}
+
+// ---- cores --------------------------------------------------------------------------------------------------------------------------------
+
+/// Eight cores, MPIDR Aff1 = the core number (0x000..0x700); 0..3 are the Silver (little) cores, 4..7 the Gold ones. The kernel's core 0 is the
+/// one ABL started it on; the others follow in hardware order.
+const NCORES: usize = 8;
+static MPIDRS: [AtomicU64; NCORES] = [const { AtomicU64::new(0) }; NCORES];
+
+pub fn cpu_count() -> Option<usize> {
+    Some(NCORES)
+}
+
+pub fn cpu_mpidr(core: usize) -> u64 {
+    MPIDRS.get(core).map_or(u64::MAX, |m| m.load(Relaxed))
+}
+
+pub fn core_is_little(core: usize) -> Option<bool> {
+    Some((cpu_mpidr(core) >> 8 & 0xFF) < 4)
+}
+
+pub fn set_cpu_count_if_unknown(_n: usize) {}
+
+pub fn psci_core_exists(core: usize) -> bool {
+    core < NCORES && smc(0xC400_0004, cpu_mpidr(core), 0, 0) >= 0 // AFFINITY_INFO
+}
+
+pub fn intc_name() -> &'static str {
+    "GICv3 (GIC-600)"
+}
+
+/// The machine, once the MMU is on: the cores, the interrupt controller, the logs (pstore and screen), and the watchdog off.
+pub fn init_machine() {
+    let boot: u64;
+    // SAFETY: reads MPIDR_EL1, a read-only register; no memory is accessed.
+    unsafe { core::arch::asm!("mrs {}, mpidr_el1", out(reg) boot, options(nomem, nostack)) };
+    let boot = boot & 0xFF_FFFF;
+    MPIDRS[0].store(boot, Relaxed);
+    let mut n = 1;
+    for c in 0..NCORES as u64 {
+        if c << 8 != boot && n < NCORES {
+            MPIDRS[n].store(c << 8, Relaxed);
+            n += 1;
+        }
+    }
+    retire_loaded_image();
+    gicv3::GICD.store(0x17A0_0000, Relaxed);
+    gicv3::GICR.store(0x17A6_0000, Relaxed);
+    gicv3::GICR_SIZE.store(0x10_0000, Relaxed); // (8 redistributors, 0x20000 apart)
+    ramlog::init();
+    let (was, bite) = wdog::disable();
+    kprintln!("[fajita] watchdog: {} (bite time {bite} sleep-clock ticks); now off", if was { "was running" } else { "was off" });
+    // (debug builds: FAJITA_WATCHDOG=<seconds> restarts the phone after that time, keeping RAM, so the log can be read from LineageOS)
+    if let Some(secs) = option_env!("FAJITA_WATCHDOG").and_then(|s| s.parse::<u32>().ok()) {
+        wdog::arm(secs);
+        WATCHDOG_ARMED.store(true, Relaxed);
+        kprintln!("[fajita] debug build: the watchdog restarts the phone in {secs} s");
+    }
+    match mdp::probe() {
+        Some(s) => {
+            fbcon::init(s);
+            kprintln!("[fajita] screen: the boot loader's splash buffer at {:#x}, {}x{}, {} bytes a row", s.pa, s.width, s.height, s.stride);
+        }
+        None => kprintln!("[fajita] screen: no display pipe reads the splash buffer; the log goes to pstore only"),
+    }
+    match fdt::blob() {
+        Some((d, n)) => kprintln!("[fajita] device tree at {d:#x} ({n} bytes)"),
+        None => kprintln!("[fajita] no device tree in x0"),
+    }
+    for b in (0..fdt::MAX_BANKS).map_while(fdt::memory_bank) {
+        kprintln!("[fajita] DRAM bank {:#x}..{:#x} ({} MiB)", b.0, b.1, (b.1 - b.0) >> 20);
+    }
+    kprintln!("[fajita] the kernel manages {:#x}..{:#x}", RAM_BASE, RAM_BASE as u64 + ram_size().unwrap_or(0));
+}
+
+extern "C" {
+    /// boot.S: where the image was before KASLR moved it (0: it did not move).
+    static mut kaslr_old_base: u64;
+    static __kernel_start: u8;
+    static __kernel_end: u8;
+}
+
+/// ABL loads the image at 0x8008_0000, in the first GiB of DRAM, which the kernel does not manage; KASLR then copies it into managed RAM. The
+/// general kernel would clear "the old image" at its physical address, which is not mapped here (first boot on the phone: data abort at
+/// 0x8008_0000). So the copy left behind is cleared here, through the low window, and the kernel is told there is nothing left to clear.
+/// (Boot core, MMU on, before `kmain` reads `kaslr::report`.)
+fn retire_loaded_image() {
+    // SAFETY: `kaslr_old_base` is a u64 in boot.S's .data; only the boot core runs and nothing else reads or writes it now. The linker
+    // symbols' addresses are taken, never their contents.
+    let (old, size) = unsafe {
+        let p = &raw mut kaslr_old_base;
+        (core::ptr::read_volatile(p) as usize, &raw const __kernel_end as usize - &raw const __kernel_start as usize)
+    };
+    if old == 0 || old >= RAM_BASE {
+        return; // (did not move, or moved within managed RAM: the general code handles it)
+    }
+    if (LOW_WINDOW_PA..LOW_WINDOW_PA + (1 << 30)).contains(&old) && old + size <= LOW_WINDOW_PA + (1 << 30) {
+        let va = fdt::low_ptr(old as u64);
+        for off in (0..size & !7).step_by(8) {
+            // SAFETY: `old..old+size` is the copy ABL loaded, in the first DRAM GiB, reached through the low device window; nothing uses it
+            // any more (the kernel runs from its moved copy). Aligned 8-byte volatile stores.
+            unsafe { core::ptr::write_volatile((va + off) as *mut u64, 0) };
+        }
+    }
+    // SAFETY: as above; a plain store (no read-modify-write).
+    unsafe { core::ptr::write_volatile(&raw mut kaslr_old_base, 0) };
+}
+
+// ---- parameters ---------------------------------------------------------------------------------------------------------------------------
+
+pub const BANNER_SUFFIX: &str = " on OnePlus 6T (SDM845)";
+pub const SEED_SOURCE: &str = "ABL kaslr-seed ";
+/// The SDM845's application SMMU belongs to the hypervisor's set-up; the kernel does not drive it.
+pub const HAS_SMMU: bool = false;
+pub const SWAP_POOL_BYTES: usize = 8 * 1024 * 1024;
+pub const SWAP_SLOTS: usize = 8192;
+pub const CONSOLE_HEAP_PAGES: usize = 16000;
+
+pub fn device_secret() -> Option<[u8; 32]> {
+    None // (no chip-unique key is read yet: data volumes stay plain)
+}
+
+pub fn gpu_name() -> &'static str {
+    "SDM845 MDP"
+}
+
+pub fn storage_name() -> &'static str {
+    "initrd RAM disk"
+}
+
+pub fn iommu_note() -> &'static str {
+    "SMMU left as ABL set it"
+}
+
+/// No test harness on a phone: every switch is off.
+pub fn flag(_name: &[u8]) -> bool {
+    false
+}
+
+pub fn number(_name: &[u8]) -> Option<u64> {
+    None
+}
+
+/// Interactive (the console) unless volume-down is held while the kernel starts: then the self-test suite runs and its results go to the
+/// screen and the pstore log.
+/// (A build with FAJITA_SELFTEST=1 runs the suite on every boot: it ends by restarting the phone, so its log survives without anyone holding
+/// a key; a long press of the power key resets the phone too hard for pstore to keep the log.)
+static INTERACTIVE: AtomicBool = AtomicBool::new(option_env!("FAJITA_SELFTEST").is_none());
+
+pub fn init_flags() {
+    let (down, up) = (spmi::volume_down(), spmi::volume_up());
+    kprintln!("[fajita] PMIC arbiter version {:#x}; volume keys: down {down:?}, up {up:?}", spmi::version());
+    if down == Some(true) {
+        kprintln!("[fajita] volume-down held: running the self-test suite instead of the console");
+        INTERACTIVE.store(false, Relaxed);
+    }
+}
+
+pub fn interactive() -> bool {
+    INTERACTIVE.load(Relaxed)
+}
+
+pub fn map_log() -> bool {
+    false
+}
+
+static ZERO: AtomicU64 = AtomicU64::new(0);
+
+pub fn only() -> u64 {
+    ZERO.load(Relaxed)
+}
+
+pub fn fuzz_seed() -> u64 {
+    ZERO.load(Relaxed)
+}
+
+pub fn chaos_seed() -> u64 {
+    ZERO.load(Relaxed)
+}
+
+fn counter() -> u64 {
+    let c: u64;
+    // SAFETY: reads CNTPCT_EL0, the system counter; no memory is accessed.
+    unsafe { core::arch::asm!("mrs {}, cntpct_el0", out(reg) c, options(nomem, nostack)) };
+    c
+}
+
+/// The entropy seed (`opt/metallium/seed`, the only harness file that matters on hardware): the `kaslr-seed` ABL puts in the tree (from the
+/// SoC's random generator), mixed with the counter. Called with the MMU off by KASLR: no locks, no read-modify-write atomics.
+pub fn bytes(name: &[u8], out: &mut [u8]) -> usize {
+    if name != b"opt/metallium/seed" || out.len() < 32 {
+        return 0;
+    }
+    let Some(seed) = fdt::kaslr_seed() else { return 0 };
+    let mut rng = metallium_rand::Rng::from_seed([0u8; 32]);
+    rng.mix(&seed.to_le_bytes());
+    rng.mix(&counter().to_le_bytes());
+    rng.mix(b"metallium-os sdm845 abl kaslr-seed");
+    for c in out[..32].chunks_mut(8) {
+        c.copy_from_slice(&rng.next_u64().to_le_bytes());
+    }
+    32
+}
+
+pub fn entropy_report() {
+    match fdt::kaslr_seed() {
+        Some(_) => kprintln!("[fajita] entropy: 64-bit kaslr-seed from the boot loader (plus the counter)"),
+        None => kprintln!("[fajita] entropy: the boot loader gave no kaslr-seed: the counter only (addresses are guessable)"),
+    }
+}
+
+// ---- the machine's hooks ------------------------------------------------------------------------------------------------------------------
+
+/// The device windows: the SoC's peripherals (all below 1 GiB: GIC, GCC, MDSS, USB, SPMI, UART), identity-mapped; and the first GiB of DRAM
+/// at `LOW_WINDOW_VA` (device memory: never cached, never read speculatively, so the firmware's protected carve-outs in it are safe to map).
+pub fn map_devices(l1: &mut [u64; 512]) {
+    l1[0] = crate::mmu::DEVICE_BLOCK;
+    l1[LOW_WINDOW_VA >> 30] = LOW_WINDOW_PA as u64 | crate::mmu::DEVICE_BLOCK;
+}
+
+pub fn psci_power(reset: bool) {
+    <Psci as crate::hal::PowerControl>::power(reset)
+}
+
+/// Restart keeping RAM: PSCI 1.1 SYSTEM_RESET2 with the architectural warm-reset type (0), if the firmware has it (PSCI_FEATURES), else the
+/// plain SYSTEM_RESET. A plain reset on this phone is a cold one: RAM decays during it (a probe line in pstore came back with about one byte
+/// in four changed), and the pstore log is then thrown away by Linux; Linux itself restarts warm, which is why its pstore survives.
+pub fn warm_reset() {
+    const SYSTEM_RESET2: u64 = 0xC400_0012;
+    if smc(0x8400_000A, SYSTEM_RESET2, 0, 0) >= 0 {
+        smc(SYSTEM_RESET2, 0, 0, 0);
+    }
+    psci_power(true);
+}
+
+/// # Safety
+/// `entry` must be the secondary core's entry point; `context` arrives in its x0.
+pub unsafe fn psci_cpu_on(core: usize, entry: u64, context: u64) -> i64 {
+    // SAFETY: the caller's contract is exactly `cpu_on`'s.
+    unsafe { <Psci as crate::hal::PowerControl>::cpu_on(core, entry, context) }
+}
+
+/// The end of a run (the self-tests finished, or a panic): leave the last lines on the screen for 15 s, then restart the phone with PSCI
+/// SYSTEM_RESET, a warm reset, so the pstore log survives for LineageOS to show (`scripts/read-log.sh`).
+pub fn exit_machine(code: u32) {
+    // (no lock: this is also the panic path, and the panicking core may hold the console lock)
+    crate::uart::panic_print(format_args!("[fajita] stopped (code {code}); restarting in 15 s (the log will be in /sys/fs/pstore/console-ramoops-0)"));
+    fbcon::flush();
+    let start = counter();
+    while counter().wrapping_sub(start) < 15 * 19_200_000 {
+        core::hint::spin_loop();
+    }
+    warm_reset();
+}
+
+pub fn early_boot() {}
+
+pub fn init_devices() {
+    if WATCHDOG_ARMED.load(Relaxed) {
+        crate::gic::configure_spi(wdog::BARK_IRQ);
+        crate::gic::set_edge(wdog::BARK_IRQ);
+        crate::gic::enable(wdog::BARK_IRQ);
+    }
+    // The controller's DMA must pass the apps SMMU. Its stream (0x740) must be covered by an entry ABL left, or the first transfer is an
+    // unidentified-stream fault, which on this phone goes to the firmware and ends in Qualcomm's crash-dump mode (second boot on the phone,
+    // 2026-11-24). Without one the port is left alone.
+    // (debug builds: FAJITA_NO_TOUCH=1 leaves the touchscreen unpowered, to tell its power-up apart from everything else)
+    let skip = option_env!("FAJITA_NO_TOUCH").is_some();
+    if skip {
+        kprintln!("[touch] debug build: not powered (FAJITA_NO_TOUCH)");
+    }
+    match if skip { Err("skipped") } else { touch::power_on() } {
+        Ok(()) => kprintln!("[touch] powered: I2C engine 12 clocked, pins set, 1.8 V and 2.8 V on"),
+        Err(e) => kprintln!("[touch] not powered: {e} (the input driver still starts; it retries the chip)"),
+    }
+    if !usb::smmu_report() {
+        kprintln!("[usb] left alone: its DMA is not mapped by the SMMU (no USB keyboard until the SMMU is programmed for stream 0x740)");
+        return;
+    }
+    match usb::prepare() {
+        Ok(id) => {
+            USB_READY.store(true, Relaxed);
+            kprintln!("[usb] DWC3 {id:#x} is a host now (the xHCI driver takes it from here; power the keyboard through the OTG adapter)");
+        }
+        Err(e) => kprintln!("[usb] left alone: {e}"),
+    }
+}
+
+static USB_READY: AtomicBool = AtomicBool::new(false);
+
+/// Debug builds (FAJITA_WATCHDOG): the watchdog's bark is taken here and turned into a clean restart.
+static WATCHDOG_ARMED: AtomicBool = AtomicBool::new(false);
+
+pub fn irq(id: u32) -> bool {
+    if id == wdog::BARK_IRQ && WATCHDOG_ARMED.load(Relaxed) {
+        crate::uart::panic_print(format_args!("[fajita] debug watchdog: time is up, restarting (the log will be in /sys/fs/pstore/console-ramoops-0)"));
+        fbcon::flush();
+        warm_reset();
+        return true;
+    }
+    false
+}
+
+/// The platform's own kernel objects (52..=63 are the platform's): the touchscreen's I2C engine and its interrupt pin's register page.
+pub const OBJ_TOUCH_I2C: u16 = 52;
+pub const OBJ_TOUCH_PIN: u16 = 53;
+
+/// The input task (role 14) gets the touchscreen: the I2C engine in slot 12, the interrupt pin's page in slot 13 (`user/src/touch.rs`).
+pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
+    if role == 14 {
+        grant(12, Kind::Memory, OBJ_TOUCH_I2C, R_MAP | R_WRITE | R_INFO);
+        grant(13, Kind::Memory, OBJ_TOUCH_PIN, R_MAP | R_WRITE | R_INFO);
+    }
+}
+
+pub fn spawn_extra_tasks() {}
+
+/// The display driver's view of the screen, written by the kernel into its command page at `HANDOVER_INFO` (u32 words): magic "FJTA",
+/// width, height, stride, bytes per pixel, CTL index, CTL_FLUSH bits, pipe format.
+pub const HANDOVER_INFO: usize = 0x100;
+pub const INFO_MAGIC: u32 = 0x4154_4A46;
+/// The screen size the display driver is built for (`user/src/gpu.rs` W and H).
+const SCREEN: (usize, usize) = (1080, 2340);
+
+static BACK_PAGES: AtomicUsize = AtomicUsize::new(0);
+
+pub fn probe_devices() {
+    ram_disk();
+    display();
+    // The input task: the general registry starts it for a keyboard device, so the keyboard's objects exist (as empty pages: the virtio
+    // keyboard it looks for first is not there), and the touchscreen's are added. It must run even when no input device answers: the
+    // greeter asks it whether there is a touch screen before it draws anything (first greeter run on the phone: it waited for ever).
+    set(OBJ_KBD_MMIO, ObjKind::Ram, dummy_page(), 1, 0);
+    set(OBJ_KBD_QUEUE, ObjKind::Dma, dummy_page(), 1, 0);
+    set(OBJ_KBD_PCICFG, ObjKind::Ram, dummy_page(), 1, 0);
+    set(OBJ_TOUCH_I2C, ObjKind::Mmio, touch::I2C_SE, touch::I2C_SE_PAGES, 0);
+    set(OBJ_TOUCH_PIN, ObjKind::Mmio, touch::IRQ_PIN_PAGE, 1, 0);
+    if USB_READY.load(Relaxed) {
+        set(OBJ_USB_MMIO, ObjKind::Mmio, usb::DWC3, usb::DWC3_PAGES, 0);
+        set(OBJ_USB_PCICFG, ObjKind::Ram, dummy_page(), 1, 0);
+        match mem::alloc_contig(USB_DMA_PAGES, mem::OWNER_KERNEL) {
+            Some(pa) => {
+                set(OBJ_USB_DMA, ObjKind::Dma, pa, USB_DMA_PAGES, 0);
+                irq::register(IRQ_USB as usize, usb::IRQ_ID);
+            }
+            None => {
+                set(OBJ_USB_MMIO, ObjKind::Unused, 0, 0, 0);
+                kprintln!("[dev] no memory for the USB controller");
+            }
+        }
+    }
+}
+
+/// The disk: the initrd of the boot image (a Metallium-OS disk image, see scripts/build-metallium.sh), copied into managed RAM.
+fn ram_disk() {
+    let Some((start, end)) = fdt::initrd() else {
+        kprintln!("[dev] no initrd from the boot loader: no disk");
+        return;
+    };
+    let len = (end - start) as usize;
+    let pages = len.div_ceil(mem::PAGE);
+    let Some(pa) = mem::alloc_contig(pages, mem::OWNER_KERNEL) else {
+        kprintln!("[dev] no contiguous memory for the {} KiB RAM disk", len / 1024);
+        return;
+    };
+    fdt::copy_low(start, crate::frame::phys::va(pa), len);
+    set(OBJ_BLK_MMIO, ObjKind::Dma, pa, pages, 0); // (the RAM disk itself, where the virtio-blk BAR was)
+    set(OBJ_BLK_PCICFG, ObjKind::Ram, dummy_page(), 1, 0);
+    set(OBJ_BLK_RING, ObjKind::Dma, dummy_page(), 1, 0);
+    for o in [OBJ_BLK_BUF_ROFS, OBJ_BLK_BUF_LFS, OBJ_BLK_BUF_CLIENT] {
+        set(o, ObjKind::Dma, dummy_page(), 1, 0);
+    }
+    for o in [OBJ_SHM_ROFS, OBJ_SHM_LFS, OBJ_SHM_ROFS_VFS, OBJ_SHM_LFS_VFS, OBJ_SHM_VFS_CLIENT, OBJ_SHM_VFS_PROGRAM, OBJ_SHM_BENCH, OBJ_SHM_VFS_SHELL, OBJ_SHM_SPIN] {
+        set(o, ObjKind::Ram, dummy_page(), 1, 0);
+    }
+    crate::obj::make_sessions(OBJ_SHM_VFS_REGION, OBJ_SHM_VFS_PROG0);
+    kprintln!("[dev] RAM disk: {} KiB from the boot loader's initrd at {start:#x}, copied to {pa:#x}", len / 1024);
+}
+
+/// The display: the splash framebuffer (scanned out) as the "queue" object, a back buffer in RAM the console draws into, the CTL registers.
+fn display() {
+    let Some(s) = mdp::screen() else { return };
+    let Some((ctl, bits)) = mdp::ctl() else { return };
+    if (s.width, s.height) != SCREEN {
+        kprintln!("[dev] display: the boot loader's screen is {}x{}, the display driver is built for {}x{}: not started", s.width, s.height, SCREEN.0, SCREEN.1);
+        return;
+    }
+    let back_pages = (SCREEN.0 * SCREEN.1 * 4).div_ceil(mem::PAGE);
+    BACK_PAGES.store(back_pages, Relaxed);
+    let front_pages = (s.stride * s.height).div_ceil(mem::PAGE);
+    let (Some(back), Some(cmd)) = (mem::alloc_contig(back_pages, mem::OWNER_KERNEL), mem::alloc(mem::OWNER_KERNEL)) else {
+        kprintln!("[dev] no memory for the display's buffers");
+        return;
+    };
+    // (flush bits 0: autorefresh is on, the driver must not kick)
+    let info = [INFO_MAGIC, s.width as u32, s.height as u32, s.stride as u32, s.bpp as u32, ctl as u32, if mdp::autorefresh() { 0 } else { bits }, mdp::format()];
+    for (i, v) in info.iter().enumerate() {
+        // SAFETY: `cmd` is a RAM frame just allocated for the display driver's command page; the words lie at 0x100.. inside it.
+        unsafe { core::ptr::write_volatile((crate::frame::phys::va(cmd) + HANDOVER_INFO + 4 * i) as *mut u32, *v) };
+    }
+    set(OBJ_GPU_MMIO, ObjKind::Mmio, mdp::CTL_PAGE, 1, 0); // CTL_0..4: the driver kicks the same path the kernel does
+    set(OBJ_GPU_PCICFG, ObjKind::Ram, dummy_page(), 1, 0);
+    set(OBJ_GPU_QUEUE, ObjKind::Mmio, s.pa, front_pages, 0); // the splash buffer the panel is fed from (device memory)
+    set(OBJ_GPU_CMD, ObjKind::Dma, cmd, 1, 0);
+    set(OBJ_GPU_FB, ObjKind::Dma, back, back_pages, 0); // what the console draws into
+    fbcon::set_handover_page(cmd);
+    if interactive() {
+        // the other ttys' buffers (Ctrl+Alt+F2..F4)
+        for k in 0..TTY_BUFFERS - 1 {
+            match mem::alloc_contig(back_pages, mem::OWNER_KERNEL) {
+                Some(fb) => set(OBJ_GPU_FB1 + k as u16, ObjKind::Dma, fb, back_pages, 0),
+                None => break,
+            }
+        }
+    }
+    kprintln!("[dev] display: {}x{}, back buffer {back:#x}, scanout {:#x} (CTL_{ctl})", s.width, s.height, s.pa);
+}
