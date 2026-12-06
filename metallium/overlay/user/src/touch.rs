@@ -113,6 +113,10 @@ struct Touch {
     irq_seen: bool,
     prev_obj: [u8; 8],
     same: u32,
+    /// Debug (FAJITA_TOUCH_STATUS): how often `poll` is called and the longest gap between two calls, in 10 ms ticks, since the last status line.
+    calls: u32,
+    last_call: u64,
+    max_gap: u64,
 }
 
 static mut STATE: Option<Touch> = None;
@@ -538,6 +542,9 @@ pub fn init() -> bool {
         irq_seen: false,
         prev_obj: [0; 8],
         same: 0,
+        calls: 0,
+        last_call: 0,
+        max_gap: 0,
     };
     t.try_configure();
     // SAFETY: see `state`; set once, here, before any `poll`.
@@ -553,8 +560,32 @@ pub fn present() -> bool {
 /// Called with the input driver's other devices: report a touch if the chip signals one.
 pub fn poll<S: Sink>(s: &mut S) {
     let Some(t) = state() else { return };
+    if option_env!("FAJITA_TOUCH_STATUS").is_some() {
+        let now = ticks();
+        t.calls += 1;
+        if t.last_call != 0 {
+            t.max_gap = t.max_gap.max(now - t.last_call);
+        }
+        t.last_call = now;
+    }
     if option_env!("FAJITA_TOUCH_STATUS").is_some() && ticks() >= t.status_at {
         t.status_at = ticks() + 500;
+        // how long a one-tick sleep and a 1 ms sleep really take (a task that sleeps is woken by the timer interrupt: if that is late, this is where it shows)
+        let a = ticks();
+        sleep(1);
+        let b = ticks();
+        sleep_us(1000);
+        let c = ticks();
+        println!("[touch] {} poll call(s) in the last 5 s, longest gap {} ticks; sleep(1) took {} ticks, sleep_us(1000) took {} ticks", t.calls, t.max_gap, b - a, c - b);
+        let (frq, pct, vct): (u64, u64, u64);
+        // SAFETY: CNTFRQ_EL0, CNTPCT_EL0 and CNTVCT_EL0 are readable at EL0 (the kernel sets CNTKCTL_EL1 = 3); no memory is touched.
+        unsafe {
+            core::arch::asm!("mrs {}, cntfrq_el0", out(reg) frq, options(nomem, nostack));
+            core::arch::asm!("mrs {}, cntpct_el0", out(reg) pct, options(nomem, nostack));
+            core::arch::asm!("mrs {}, cntvct_el0", out(reg) vct, options(nomem, nostack));
+        }
+        println!("[touch] cntfrq {frq}, cntpct {pct}, cntvct {vct}, offset {}", pct.wrapping_sub(vct) as i64);
+        (t.calls, t.max_gap) = (0, 0);
         println!(
             "[touch] status: {}, {}, pin {}, F12 interrupt {}, {} read(s), {} finger sample(s), last at {:?} (sensor range {}x{}), {} failure(s), last error: {}",
             if t.ready { "ready" } else { "not ready" },

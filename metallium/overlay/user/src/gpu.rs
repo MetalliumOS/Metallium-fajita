@@ -40,6 +40,18 @@ struct Panel {
     active: usize,
 }
 
+/// The system counter (19.2 MHz) for the timing lines below.
+fn counter() -> u64 {
+    let v: u64;
+    // SAFETY: CNTVCT_EL0 is readable at EL0 (the kernel sets CNTKCTL_EL1 for it); no memory is touched.
+    unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) v, options(nomem, nostack)) };
+    v
+}
+
+/// Debug (FAJITA_GPU_TIMING builds): every 5 s one short line: presents since the last line, the slowest copy and kick (microseconds), the longest
+/// gap between two presents (milliseconds). A frozen display driver shows as the line not coming.
+static mut STATS: (u32, u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0, 0); // (count, max copy, max kick, max gap, last end, last line)
+
 fn cmd32(off: usize) -> u32 {
     // SAFETY: CMD_VA is the command page mapped in `init` (4096 bytes); callers pass 4-aligned offsets below 0x120.
     unsafe { read_volatile((va(CMD_VA) + off) as *const u32) }
@@ -68,43 +80,66 @@ impl Panel {
     }
 
     /// Copy a rectangle of back buffer `b` to the scanned-out buffer (the panel's pixel format: opaque, 32 or 24 bits). The scanned-out buffer
-    /// is device memory (uncached, every store a bus transaction), so 32-bit pixels go two to a 64-bit store wherever the pair is 8-aligned: a
-    /// full screen is then about 1.3 million stores instead of 2.5 (the greeter repaints the whole screen after each key).
+    /// is mapped as normal cached memory (`platform.rs`: a `Dma` object, not device memory, where every store was a separate bus transaction
+    /// and a full screen took far too long), so the copy is plain stores, and each row is cleaned to memory (`dma::clean`, which ends with a
+    /// barrier) before the caller kicks the panel: the display processor reads memory, not the CPU's caches.
     fn copy(&self, b: usize, x: usize, y: usize, w: usize, h: usize) {
         let back = va(FB_VA + b * FB_STRIDE) as *const u32;
         let front = va(FRONT_VA);
         for row in y..y + h {
-            let mut col = x;
-            while col < x + w {
-                // SAFETY: (col, row) is inside the W x H screen (the callers check), so the reads are inside back buffer `b` (W*H words, mapped in
-                // `init`) and the writes inside the scanned-out buffer (stride * H bytes, mapped in `init`; device memory, so aligned volatile
-                // stores of 4 or 8 bytes, or single bytes).
-                unsafe {
-                    let at = front + row * self.stride + col * self.bpp;
-                    let p = read_volatile(back.add(row * W + col));
-                    if self.bpp == 4 && at % 8 == 0 && col + 1 < x + w {
-                        let q = read_volatile(back.add(row * W + col + 1));
-                        write_volatile(at as *mut u64, (p | 0xFF00_0000) as u64 | ((q | 0xFF00_0000) as u64) << 32);
-                        col += 2;
-                        continue;
+            let at = front + row * self.stride + x * self.bpp;
+            // SAFETY: (x..x+w, row) is inside the W x H screen (the callers check), so the reads are inside back buffer `b` (W*H words, mapped in
+            // `init`) and the writes inside the scanned-out buffer (stride * H bytes, mapped in `init`, normal memory, 4-aligned rows for 32-bit).
+            unsafe {
+                let src = core::slice::from_raw_parts(back.add(row * W + x), w);
+                if self.bpp == 4 {
+                    let dst = core::slice::from_raw_parts_mut(at as *mut u32, w);
+                    for (d, s) in dst.iter_mut().zip(src) {
+                        *d = *s | 0xFF00_0000;
                     }
-                    if self.bpp == 4 {
-                        write_volatile(at as *mut u32, p | 0xFF00_0000);
-                    } else {
-                        write_volatile(at as *mut u8, p as u8);
-                        write_volatile((at + 1) as *mut u8, (p >> 8) as u8);
-                        write_volatile((at + 2) as *mut u8, (p >> 16) as u8);
+                } else {
+                    let dst = core::slice::from_raw_parts_mut(at as *mut u8, w * 3);
+                    for (d, s) in dst.chunks_exact_mut(3).zip(src) {
+                        d[0] = *s as u8;
+                        d[1] = (*s >> 8) as u8;
+                        d[2] = (*s >> 16) as u8;
                     }
                 }
-                col += 1;
             }
+            metallium_driver_rt::dma::clean(at, w * self.bpp);
         }
     }
 
     fn present(&self, b: usize, x: usize, y: usize, w: usize, h: usize) {
         if b == self.active {
+            let t0 = counter();
             self.copy(b, x, y, w, h);
+            let t1 = counter();
             self.kick();
+            let t2 = counter();
+            self.log_timing(x, y, w, h, t0, t1, t2);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn log_timing(&self, _x: usize, _y: usize, _w: usize, _h: usize, t0: u64, t1: u64, t2: u64) {
+        if option_env!("FAJITA_GPU_TIMING").is_none() {
+            return;
+        }
+        // SAFETY: the display driver is one single-threaded task; STATS is only used here.
+        unsafe {
+            let st = &mut *(&raw mut STATS);
+            st.0 += 1;
+            st.1 = st.1.max((t1 - t0) / 19);
+            st.2 = st.2.max((t2 - t1) / 19);
+            if st.4 != 0 {
+                st.3 = st.3.max((t0 - st.4) / 19200);
+            }
+            st.4 = t2;
+            if t2 - st.5 >= 5 * 19_200_000 {
+                println!("[gpu] {} presents, slowest copy {} us, kick {} us, longest gap {} ms", st.0, st.1, st.2, st.3);
+                *st = (0, 0, 0, 0, t2, t2);
+            }
         }
     }
 }
@@ -179,10 +214,15 @@ pub fn gpu_driver() -> ! {
                     continue;
                 }
                 if buffer == p.active {
+                    let t0 = counter();
                     for r in rects.iter().filter(|r| valid(r)) {
                         p.copy(buffer, r.0, r.1, r.2, r.3);
                     }
+                    let t1 = counter();
                     p.kick();
+                    let t2 = counter();
+                    let r = rects.iter().find(|r| valid(r)).copied().unwrap_or((0, 0, 0, 0));
+                    p.log_timing(r.0, r.1, r.2, r.3, t0, t1, t2);
                 }
                 reply([0, 0, 0]);
             }

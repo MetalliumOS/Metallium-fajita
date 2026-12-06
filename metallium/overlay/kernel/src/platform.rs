@@ -555,15 +555,15 @@ fn display() {
     }
     set(OBJ_GPU_MMIO, ObjKind::Mmio, mdp::CTL_PAGE, 1, 0); // CTL_0..4: the driver kicks the same path the kernel does
     set(OBJ_GPU_PCICFG, ObjKind::Ram, dummy_page(), 1, 0);
-    set(OBJ_GPU_QUEUE, ObjKind::Mmio, s.pa, front_pages, 0); // the splash buffer the panel is fed from (device memory)
+    set(OBJ_GPU_QUEUE, ObjKind::Dma, s.pa, front_pages, 0); // the splash buffer the panel is fed from: mapped cached (normal memory), the driver cleans what it writes
     set(OBJ_GPU_CMD, ObjKind::Dma, cmd, 1, 0);
     set(OBJ_GPU_FB, ObjKind::Dma, back, back_pages, 0); // what the console draws into
     fbcon::set_handover_page(cmd);
     if interactive() {
         // the other ttys' buffers (Ctrl+Alt+F2..F4)
-        for k in 0..TTY_BUFFERS - 1 {
+        for t in 1..tty_buffers() {
             match mem::alloc_contig(back_pages, mem::OWNER_KERNEL) {
-                Some(fb) => set(OBJ_GPU_FB1 + k as u16, ObjKind::Dma, fb, back_pages, 0),
+                Some(fb) => set(fb_obj(t), ObjKind::Dma, fb, back_pages, 0),
                 None => break,
             }
         }

@@ -48,7 +48,7 @@ METALLIUM_OS=$PWD/metallium-os metallium-fajita/scripts/build-metallium.sh      
 
 Needs: the Rust toolchain the general tree uses (`aarch64-unknown-none-softfloat`), `aarch64-linux-gnu-objcopy`, `dtc`, `mkbootimg`, `gzip`.
 Options: `PHONE_DTB=1` appends the phone's own device tree (from `scripts/pull-device-info.sh`) instead of `boot/fajita.dts`;
-`FAJITA_PHYS_TIMER=1` keeps the general tree's physical timer (see PORT-PLAN.md); `METALLIUM_NET` / `METALLIUM_ENTROPY` point at the
+`FAJITA_PHYS_TIMER=1` keeps the general tree's physical timer (see PORT-PLAN.md); `GREETER=<checkout>` and `DESKTOP=<checkout>` (e.g. `../metallium-greeter`, `../eclipse-shell`) link a greeter and a desktop into the screen task and put the desktop's programs on the RAM disk; `FAJITA_WFI_IDLE=1` keeps the general tree's `wfi` idle (see below); `METALLIUM_NET` / `METALLIUM_ENTROPY` point at the
 sibling repositories when they are not next to the general tree; `DISK` names another disk image.
 
 ## Running (one boot from RAM)
@@ -61,3 +61,17 @@ scripts/read-log.sh          # once LineageOS is back: Metallium's log
 
 Hold **volume-down** while it starts to run the self-test suite instead of the console. `fastboot boot` writes no partition: the next
 restart is LineageOS as before.
+
+## Debug builds
+`FAJITA_SCREENLOG=1` keeps the kernel log on the screen for the whole run (a restart cannot carry the log out: the phone resets cold and the pstore header decays, so LineageOS
+discards it). `FAJITA_TOUCH_STATUS=1` prints a status line of the touch driver every 5 s (reads, finger samples, how often it is polled, how long a sleep really takes);
+`FAJITA_GPU_TIMING=1` prints one line every 5 s from the display driver (presents, slowest copy and kick). `FAJITA_WATCHDOG=<seconds>` restarts the phone after that time.
+
+## Late interrupts (found on the first greeter run)
+Every sleep took about 5.85 s instead of its time (a one-tick `sleep` measured 579-586 ticks), so the greeter's 10 ms nap between input polls made the screen look frozen. The
+interrupt that should wake an idle core arrives late on this phone (which one is not known: the timer's or the inter-processor wake-up). The build therefore idles with `wfe` and the
+architected event stream (`CNTKCTL_EL1.EVNTEN`, an event every 0.85 ms) instead of `wfi`; the scheduler looks at its sleepers after every idle. It costs some battery, and
+finding the real cause (try `FAJITA_PHYS_TIMER=1` with `FAJITA_TOUCH_STATUS=1`) would let it go.
+
+The display's scanout buffer is mapped as normal cached memory and each copied row is cleaned to memory (`gpu.rs`); as device memory a full-screen copy was far too slow.
+

@@ -61,12 +61,22 @@ if [ "${FAJITA_PHYS_TIMER:-0}" != 1 ]; then
     left=$(grep -rln 'cntpct_el0\|cntp_ctl_el0\|cntp_cval_el0' "$STAGE/kernel/src" --include=*.rs | grep -v qemu_virt || true)
     [ -z "$left" ] || { echo "the physical timer is still named in: $left (the general tree changed: update scripts/build-metallium.sh)" >&2; exit 1; }
 fi
+# Idle that cannot sleep through a late timer. On the phone every sleep took ~5.85 s instead of its time (first run on the phone: a one-tick
+# `sleep` measured 579-586 ticks, so the greeter's 10 ms nap between input polls became ~6 s): the interrupts that should wake an idle core
+# (the timer's, or the inter-processor wake-up) arrive late, whatever the reason. The scheduler looks at its sleepers every time round after an
+# idle, so the idle only has to come back often. `wfe` instead of `wfi`, with the architected event stream switched on in CNTKCTL_EL1 (EVNTEN,
+# an event whenever counter bit 13 rises: every 2^14 counts = 0.85 ms at 19.2 MHz), returns at least that often; the momentary unmask that follows
+# still takes any interrupt that is pending. FAJITA_WFI_IDLE=1 keeps the general tree's `wfi`.
+if [ "${FAJITA_WFI_IDLE:-0}" != 1 ]; then
+    patch "$STAGE/kernel/src/smp.rs" 'asm!("wfi", "msr daifclr, #2"' 'asm!("wfe", "msr daifclr, #2"' 1
+    patch "$STAGE/kernel/src/timer.rs" 'cntkctl_el1, {}", in(reg) 3u64' 'cntkctl_el1, {}", in(reg) 0xD7u64' 1
+fi
 # The touchscreen (user/src/touch.rs, this overlay's): a pointer source for the general input driver (role 14), which already turns absolute
 # pointer events into what the greeter's on-screen keyboard reads. Four hooks, each checked: the module, polling it with the other devices,
 # counting it as a device, and reporting "has a pointer".
 patch "$STAGE/user/src/main.rs" '^mod kbd;$' 'mod kbd;\nmod touch; \/\/ (the phone'"'"'s touchscreen: metallium-fajita overlay)' 1
 patch "$STAGE/user/src/kbd.rs" '^    fn pump(&mut self) {$' '    fn pump(\&mut self) {\n        crate::touch::poll(self);' 1
-patch "$STAGE/user/src/kbd.rs" 'self.usb.as_ref().is_some_and(|u| u.pointers > 0) as u64) << 8;' 'self.usb.as_ref().is_some_and(|u| u.pointers > 0) as u64 | crate::touch::present() as u64) << 8;' 1
+patch "$STAGE/user/src/kbd.rs" 'self.usb.as_ref().is_some_and(|u| u.pointers > 0) as u64) << 8$' 'self.usb.as_ref().is_some_and(|u| u.pointers > 0) as u64 | crate::touch::present() as u64) << 8' 1
 patch "$STAGE/user/src/kbd.rs" '^    let usb = if cap_info(7).0 == 0 {$' '    let touch = crate::touch::init();\n    let usb = if cap_info(7).0 == 0 {' 1
 patch "$STAGE/user/src/kbd.rs" 'second.is_none() .. usb.is_none() {$' 'second.is_none() \&\& usb.is_none() \&\& !touch {' 1
 # the on-screen log's font
@@ -101,10 +111,23 @@ if [ -n "${GREETER:-}" ]; then
     for d in "$GOUT/deps" "$GOUT"/build/*/*/out; do [ -d "$d" ] && GREETER_FLAGS="$GREETER_FLAGS -L dependency=$d"; done
 fi
 
+# The desktop (DESKTOP=<a desktop checkout such as eclipse-shell>, as `make ... DESKTOP=` in the general tree): the general Makefile's
+# `desktop-lib` and `desktop-programs` build its `metallium-desktop-boot` rlib and its packages; the rlib is linked into the screen task and
+# the packages go on the RAM disk (METALLIUM_EXTRA_PACKAGES, read by the general tree's tools/mkmap.py).
+DESKTOP_FLAGS=""
+if [ -n "${DESKTOP:-}" ]; then
+    DDIR="$(cd "$DESKTOP" && pwd)"
+    ( cd "$GENERAL" && make desktop-lib desktop-programs DESKTOP="$DDIR" )
+    DOUT="$DDIR/target-metallium-os/aarch64-unknown-none-softfloat/release"
+    DESKTOP_FLAGS="--cfg desktop --extern metallium_desktop_boot=$DOUT/libmetallium_desktop_boot.rlib"
+    for d in "$DOUT/deps" "$DOUT"/build/*/*/out; do [ -d "$d" ] && DESKTOP_FLAGS="$DESKTOP_FLAGS -L dependency=$d"; done
+    [ -d "$DDIR/os" ] && export METALLIUM_EXTRA_PACKAGES="$DDIR/target-metallium-os/pkg"
+fi
+
 # user space first: the kernel embeds user/build/user.elf. (The general tree builds it position-independent in user/.cargo/config.toml;
 # setting RUSTFLAGS would replace that, so it is repeated.)
 USER_TARGET="${USER_TARGET_DIR:-$HERE/metallium/user-target}"
-( cd "$STAGE/user" && RUSTFLAGS="-C relocation-model=pic $GREETER_FLAGS" CARGO_TARGET_DIR="$USER_TARGET" cargo build --release \
+( cd "$STAGE/user" && RUSTFLAGS="-C relocation-model=pic $GREETER_FLAGS $DESKTOP_FLAGS" CARGO_TARGET_DIR="$USER_TARGET" cargo build --release \
   && mkdir -p build && cp "$USER_TARGET/aarch64-unknown-none-softfloat/release/metallium-user" build/user.elf )
 TARGET_DIR="${CARGO_TARGET_DIR:-$HERE/metallium/target}"
 ( cd "$STAGE/kernel" && CARGO_TARGET_DIR="$TARGET_DIR" cargo build --release )
