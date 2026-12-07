@@ -67,6 +67,10 @@ fi
 # idle, so the idle only has to come back often. `wfe` instead of `wfi`, with the architected event stream switched on in CNTKCTL_EL1 (EVNTEN,
 # an event whenever counter bit 13 rises: every 2^14 counts = 0.85 ms at 19.2 MHz), returns at least that often; the momentary unmask that follows
 # still takes any interrupt that is pending. FAJITA_WFI_IDLE=1 keeps the general tree's `wfi`.
+# Entropy: ABL gives no kaslr-seed to a `fastboot boot` image and the SoC PRNG (0x0079_3000) is protected (touching it crashes the phone into
+# Qualcomm crash dump mode), so each build carries 32 random bytes from this computer. Every boot of ONE image shares them: fine for trying
+# the OS out from RAM, not for a real install (needs a driver for a hardware source).
+export FAJITA_BUILD_SEED="${FAJITA_BUILD_SEED:-$(head -c 32 /dev/urandom | xxd -p -c 64)}"
 if [ "${FAJITA_WFI_IDLE:-0}" != 1 ]; then
     patch "$STAGE/kernel/src/smp.rs" 'asm!("wfi", "msr daifclr, #2"' 'asm!("wfe", "msr daifclr, #2"' 1
     patch "$STAGE/kernel/src/timer.rs" 'cntkctl_el1, {}", in(reg) 3u64' 'cntkctl_el1, {}", in(reg) 0xD7u64' 1

@@ -346,9 +346,22 @@ pub fn bytes(name: &[u8], out: &mut [u8]) -> usize {
     if name != b"opt/metallium/seed" || out.len() < 32 {
         return 0;
     }
-    let Some(seed) = fdt::kaslr_seed() else { return 0 };
+    let abl = fdt::kaslr_seed();
+    let mut hw = [0u64; 4];
+    // (the SoC PRNG crashes the phone into crash dump mode: protected by the secure firmware; opt in with FAJITA_PRNG=1 to experiment)
+    let got = if option_env!("FAJITA_PRNG").is_some() { soc_prng(&mut hw) } else { 0 };
+    let built = build_seed();
+    if abl.is_none() && got < 4 && built.is_none() {
+        return 0;
+    }
     let mut rng = metallium_rand::Rng::from_seed([0u8; 32]);
-    rng.mix(&seed.to_le_bytes());
+    rng.mix(&abl.unwrap_or(0).to_le_bytes());
+    if let Some(b) = built {
+        rng.mix(&b);
+    }
+    for w in &hw[..got] {
+        rng.mix(&w.to_le_bytes());
+    }
     rng.mix(&counter().to_le_bytes());
     rng.mix(b"metallium-os sdm845 abl kaslr-seed");
     for c in out[..32].chunks_mut(8) {
@@ -357,10 +370,58 @@ pub fn bytes(name: &[u8], out: &mut [u8]) -> usize {
     32
 }
 
+/// The 32 random bytes the build script drew on the build computer (`FAJITA_BUILD_SEED`, 64 hex digits).
+fn build_seed() -> Option<[u8; 32]> {
+    let h = option_env!("FAJITA_BUILD_SEED")?.as_bytes();
+    if h.len() != 64 {
+        return None;
+    }
+    let mut o = [0u8; 32];
+    for (i, b) in o.iter_mut().enumerate() {
+        let d = |c: u8| (c as char).to_digit(16);
+        *b = (d(h[2 * i])? * 16 + d(h[2 * i + 1])?) as u8;
+    }
+    Some(o)
+}
+
+/// The SoC's random generator (Qualcomm "PRNG", `qcom-rng`: DATA_OUT 0x0, STATUS 0x4 bit 0 = data available, CONFIG 0x104 bit 1 = enable),
+/// physical 0x0079_3000 (identity-mapped, or MMU off). Fills up to 4 words; returns how many it got (0 if the block gave nothing in time).
+/// Needs its AHB clock on (ABL leaves it on after drawing the kaslr-seed on the 6T, as far as is known).
+fn soc_prng(out: &mut [u64; 4]) -> usize {
+    const BASE: usize = 0x0079_3000;
+    // SAFETY: BASE is the PRNG block's register page on SDM845 (identity-mapped device memory, or physical with the MMU off); 32-bit volatile
+    // accesses at its documented offsets.
+    unsafe {
+        let cfg = (BASE + 0x104) as *mut u32;
+        let st = (BASE + 4) as *const u32;
+        let data = BASE as *const u32;
+        if core::ptr::read_volatile(cfg) & 2 == 0 {
+            core::ptr::write_volatile(cfg, core::ptr::read_volatile(cfg) | 2);
+        }
+        let mut n = 0;
+        for w in out.iter_mut() {
+            let mut v = 0u64;
+            for half in 0..2 {
+                let mut tries = 0;
+                while core::ptr::read_volatile(st) & 1 == 0 {
+                    tries += 1;
+                    if tries > 100_000 {
+                        return n;
+                    }
+                }
+                v |= (core::ptr::read_volatile(data) as u64) << (32 * half);
+            }
+            *w = v;
+            n += 1;
+        }
+        n
+    }
+}
+
 pub fn entropy_report() {
     match fdt::kaslr_seed() {
-        Some(_) => kprintln!("[fajita] entropy: 64-bit kaslr-seed from the boot loader (plus the counter)"),
-        None => kprintln!("[fajita] entropy: the boot loader gave no kaslr-seed: the counter only (addresses are guessable)"),
+        Some(_) => kprintln!("[fajita] entropy: 64-bit kaslr-seed from the boot loader, the SoC PRNG (if it answered), the counter"),
+        None => kprintln!("[fajita] entropy: no kaslr-seed from the boot loader: the SoC PRNG (if it answers) and the counter"),
     }
 }
 
