@@ -48,30 +48,36 @@ patch "$STAGE/kernel/src/boot.S" '#0x4008, lsl #16' '#0xC008, lsl #16' 2
 patch "$STAGE/kernel/linker.ld" '0x40080000' '0xC0080000' 3
 # The generic timer: the kernel enters at EL1 under Qualcomm's hypervisor, which may keep the EL1 *physical* timer and counter to itself;
 # Linux on this phone uses the virtual ones ("arch_timer: ... (virt/virt)" in its log), so this build does the same: counter cntvct_el0,
-# timer cntv_* and its interrupt PPI 27 instead of cntpct_el0, cntp_* and PPI 30. FAJITA_PHYS_TIMER=1 keeps the general tree's choice.
+# timer cntv_* instead of cntpct_el0, cntp_*. FAJITA_PHYS_TIMER=1 keeps the general tree's choice of timer.
+# The timers' interrupt numbers are NOT the usual ARM ones (27 virtual, 30 physical): this SoC's device tree says GIC_PPI 3 (virtual) and GIC_PPI 2
+# (physical), interrupt ids 19 and 18, and Linux's /proc/interrupts shows `arch_timer` on hwirq 19. With 27/30 the kernel enabled and waited for lines
+# nothing drives, so no timer interrupt ever arrived and an idle core only woke for something else, ~5.85 s later (found 2026-12-07 with
+# FAJITA_TIMER_TEST=1: the timer's ISTATUS rose after 10 ms and PPI 19 (virtual) / 18 (physical) went pending in the redistributor, 27/30 never did).
 if [ "${FAJITA_PHYS_TIMER:-0}" != 1 ]; then
-    patch "$STAGE/kernel/src/timer.rs" 'TIMER_PPI: u32 = 30;' 'TIMER_PPI: u32 = 27;' 1
+    patch "$STAGE/kernel/src/timer.rs" 'TIMER_PPI: u32 = 30;' 'TIMER_PPI: u32 = 19;' 1
     patch "$STAGE/kernel/src/timer.rs" 'cntpct_el0' 'cntvct_el0' 1
     patch "$STAGE/kernel/src/timer.rs" 'cntp_ctl_el0' 'cntv_ctl_el0' 1
     patch "$STAGE/kernel/src/timer.rs" 'cntp_cval_el0' 'cntv_cval_el0' 1
     patch "$STAGE/kernel/src/frame.rs" 'cntpct_el0' 'cntvct_el0' 1
     patch "$STAGE/kernel/src/kaslr.rs" 'cntpct_el0' 'cntvct_el0' 1
-    patch "$STAGE/kernel/src/platform/qemu_virt/gicv3.rs" '0xFFFF | 1 << 30' '0xFFFF | 1 << 27' 1
-    sed -i 's/cntpct_el0/cntvct_el0/g' "$STAGE/kernel/src/platform.rs" "$STAGE/kernel/src/platform/"*.rs
-    left=$(grep -rln 'cntpct_el0\|cntp_ctl_el0\|cntp_cval_el0' "$STAGE/kernel/src" --include=*.rs | grep -v qemu_virt || true)
+    patch "$STAGE/kernel/src/platform/qemu_virt/gicv3.rs" '0xFFFF | 1 << 30' '0xFFFF | 1 << 19' 1
+    for f in "$STAGE/kernel/src/platform.rs" "$STAGE/kernel/src/platform/"*.rs; do
+        case "$f" in */timertest.rs) ;; *) sed -i 's/cntpct_el0/cntvct_el0/g' "$f" ;; esac # (timertest.rs names both timers on purpose)
+    done
+    left=$(grep -rln 'cntpct_el0\|cntp_ctl_el0\|cntp_cval_el0' "$STAGE/kernel/src" --include=*.rs | grep -v 'qemu_virt\|timertest' || true)
     [ -z "$left" ] || { echo "the physical timer is still named in: $left (the general tree changed: update scripts/build-metallium.sh)" >&2; exit 1; }
 fi
-# Idle that cannot sleep through a late timer. On the phone every sleep took ~5.85 s instead of its time (first run on the phone: a one-tick
-# `sleep` measured 579-586 ticks, so the greeter's 10 ms nap between input polls became ~6 s): the interrupts that should wake an idle core
-# (the timer's, or the inter-processor wake-up) arrive late, whatever the reason. The scheduler looks at its sleepers every time round after an
-# idle, so the idle only has to come back often. `wfe` instead of `wfi`, with the architected event stream switched on in CNTKCTL_EL1 (EVNTEN,
-# an event whenever counter bit 13 rises: every 2^14 counts = 0.85 ms at 19.2 MHz), returns at least that often; the momentary unmask that follows
-# still takes any interrupt that is pending. FAJITA_WFI_IDLE=1 keeps the general tree's `wfi`.
+if [ "${FAJITA_PHYS_TIMER:-0}" = 1 ]; then
+    patch "$STAGE/kernel/src/timer.rs" 'TIMER_PPI: u32 = 30;' 'TIMER_PPI: u32 = 18;' 1
+    patch "$STAGE/kernel/src/platform/qemu_virt/gicv3.rs" '0xFFFF | 1 << 30' '0xFFFF | 1 << 18' 1
+fi
+# Idle that cannot sleep through a late timer: only with FAJITA_WFE_IDLE=1 (it was the workaround for the wrong timer interrupt number above,
+# and costs battery). `wfe` instead of `wfi`, with the architected event stream switched on in CNTKCTL_EL1 (an event every 0.85 ms).
 # Entropy: ABL gives no kaslr-seed to a `fastboot boot` image and the SoC PRNG (0x0079_3000) is protected (touching it crashes the phone into
 # Qualcomm crash dump mode), so each build carries 32 random bytes from this computer. Every boot of ONE image shares them: fine for trying
 # the OS out from RAM, not for a real install (needs a driver for a hardware source).
 export FAJITA_BUILD_SEED="${FAJITA_BUILD_SEED:-$(head -c 32 /dev/urandom | xxd -p -c 64)}"
-if [ "${FAJITA_WFI_IDLE:-0}" != 1 ]; then
+if [ "${FAJITA_WFE_IDLE:-0}" = 1 ]; then
     patch "$STAGE/kernel/src/smp.rs" 'asm!("wfi", "msr daifclr, #2"' 'asm!("wfe", "msr daifclr, #2"' 1
     patch "$STAGE/kernel/src/timer.rs" 'cntkctl_el1, {}", in(reg) 3u64' 'cntkctl_el1, {}", in(reg) 0xD7u64' 1
 fi

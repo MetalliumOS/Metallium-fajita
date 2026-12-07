@@ -21,6 +21,7 @@ pub mod mdp;
 pub mod ramlog;
 pub mod rpmh;
 pub mod spmi;
+pub mod timertest;
 pub mod touch;
 pub mod usb;
 pub mod wdog;
@@ -472,6 +473,9 @@ pub fn exit_machine(code: u32) {
 pub fn early_boot() {}
 
 pub fn init_devices() {
+    if option_env!("FAJITA_TIMER_TEST").is_some() {
+        timertest::run();
+    }
     if WATCHDOG_ARMED.load(Relaxed) {
         crate::gic::configure_spi(wdog::BARK_IRQ);
         crate::gic::set_edge(wdog::BARK_IRQ);
