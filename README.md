@@ -67,6 +67,12 @@ restart is LineageOS as before.
 discards it). `FAJITA_TOUCH_STATUS=1` prints a status line of the touch driver every 5 s (reads, finger samples, how often it is polled, how long a sleep really takes);
 `FAJITA_GPU_TIMING=1` prints one line every 5 s from the display driver (presents, slowest copy and kick). `FAJITA_WATCHDOG=<seconds>` restarts the phone after that time.
 
+## Reading the log without a screen photo
+`FAJITA_WATCHDOG=20 FAJITA_CRASH_DUMP=<seconds>` runs the image for that long, then stops the phone in Qualcomm crash dump mode on purpose; `scripts/read-dump-log.sh` then reads the whole kernel log
+(the pstore console zone, via Sahara memory debug over USB) and restarts the phone into LineageOS. Use the phone normally during the wait. A real crash ends in the same mode, so its log is readable too.
+`FAJITA_SHOW_POINTER=1` draws the shell's mouse arrow (hidden by default: a phone has no mouse). A full-screen app window needs 4936 pages of buffers on this screen (see `SHM_MAX_PAGES` in the
+general kernel and `MAX_POOL_PAGES` in eclipse-proto), which is why those limits are 16384 pages and the console's quota (`CONSOLE_HEAP_PAGES`) is 40000.
+
 ## Entropy
 The kernel seeds its generator from the SoC's own random generator (`qrng@793000`, `prng.rs`): the driver votes `gcc_prng_ahb_clk` on in the GCC (reading the page with the clock off
 crashes the phone into crash dump mode), then only reads `STATUS` / `DATA_OUT` (the secure side configured the block, `qcom,no-qrng-config`). Four 64-bit words are mixed with ABL's `kaslr-seed`

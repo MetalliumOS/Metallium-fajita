@@ -127,6 +127,8 @@ fi
 DESKTOP_FLAGS=""
 if [ -n "${DESKTOP:-}" ]; then
     DDIR="$(cd "$DESKTOP" && pwd)"
+    # a phone has no mouse: the shell keeps its pointer for routing touches but does not draw the arrow (FAJITA_SHOW_POINTER=1 draws it)
+    [ "${FAJITA_SHOW_POINTER:-0}" = 1 ] || export ECLIPSE_HIDE_POINTER=1
     ( cd "$GENERAL" && make desktop-lib desktop-programs DESKTOP="$DDIR" )
     DOUT="$DDIR/target-metallium-os/aarch64-unknown-none-softfloat/release"
     DESKTOP_FLAGS="--cfg desktop --extern metallium_desktop_boot=$DOUT/libmetallium_desktop_boot.rlib"

@@ -271,7 +271,7 @@ pub const SEED_SOURCE: &str = "ABL kaslr-seed ";
 pub const HAS_SMMU: bool = false;
 pub const SWAP_POOL_BYTES: usize = 8 * 1024 * 1024;
 pub const SWAP_SLOTS: usize = 8192;
-pub const CONSOLE_HEAP_PAGES: usize = 16000;
+pub const CONSOLE_HEAP_PAGES: usize = 40000; // (a full-screen window's two buffers are 4936 pages of the console's own memory)
 
 pub fn device_secret() -> Option<[u8; 32]> {
     None // (no chip-unique key is read yet: data volumes stay plain)
@@ -494,6 +494,16 @@ static WATCHDOG_ARMED: AtomicBool = AtomicBool::new(false);
 
 pub fn irq(id: u32) -> bool {
     if id == wdog::BARK_IRQ && WATCHDOG_ARMED.load(Relaxed) {
+        // (debug builds: FAJITA_CRASH_DUMP=<seconds> keeps the run going that long (the watchdog is re-armed at each bark), then stops the phone in
+        // Qualcomm crash dump mode, where the host reads the whole log: scripts/read-dump-log.sh)
+        if let Some(total) = option_env!("FAJITA_CRASH_DUMP").and_then(|s| s.parse::<u64>().ok()) {
+            if crate::timer::now_ns() / 1_000_000_000 < total {
+                wdog::arm(20);
+                return true;
+            }
+            crate::uart::panic_print(format_args!("[fajita] debug build: time is up, stopping in crash dump mode"));
+            timertest::crash_on_purpose();
+        }
         crate::uart::panic_print(format_args!("[fajita] debug watchdog: time is up, restarting (the log will be in /sys/fs/pstore/console-ramoops-0)"));
         fbcon::flush();
         warm_reset();
