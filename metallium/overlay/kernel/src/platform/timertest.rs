@@ -210,6 +210,11 @@ fn one(virt: bool, f: u64) {
     }
 }
 
+/// Read a register the hypervisor refuses: the phone ends in Qualcomm crash dump mode, where the host reads the log (see README).
+pub fn crash_on_purpose() {
+    let _ = sysreg(6);
+}
+
 pub fn run() {
     let daif: u64;
     // SAFETY: reads DAIF and masks IRQs on this core (DAIF is restored below); no memory is accessed.

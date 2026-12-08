@@ -21,6 +21,7 @@ pub mod mdp;
 pub mod ramlog;
 pub mod rpmh;
 pub mod spmi;
+pub mod prng;
 pub mod timertest;
 pub mod touch;
 pub mod usb;
@@ -349,9 +350,9 @@ pub fn bytes(name: &[u8], out: &mut [u8]) -> usize {
     }
     let abl = fdt::kaslr_seed();
     let mut hw = [0u64; 4];
-    // (the SoC PRNG crashes the phone into crash dump mode: protected by the secure firmware; opt in with FAJITA_PRNG=1 to experiment)
-    let got = if option_env!("FAJITA_PRNG").is_some() { soc_prng(&mut hw) } else { 0 };
-    let built = build_seed();
+    let got = soc_prng(&mut hw);
+    // the build's own seed is only the fallback for a generator that did not answer
+    let built = if got == 4 { None } else { build_seed() };
     if abl.is_none() && got < 4 && built.is_none() {
         return 0;
     }
@@ -385,44 +386,19 @@ fn build_seed() -> Option<[u8; 32]> {
     Some(o)
 }
 
-/// The SoC's random generator (Qualcomm "PRNG", `qcom-rng`: DATA_OUT 0x0, STATUS 0x4 bit 0 = data available, CONFIG 0x104 bit 1 = enable),
-/// physical 0x0079_3000 (identity-mapped, or MMU off). Fills up to 4 words; returns how many it got (0 if the block gave nothing in time).
-/// Needs its AHB clock on (ABL leaves it on after drawing the kaslr-seed on the 6T, as far as is known).
+/// The SoC's random generator (`prng.rs`): up to 4 words; 0 if it did not answer (or `FAJITA_NO_PRNG=1` leaves it alone).
 fn soc_prng(out: &mut [u64; 4]) -> usize {
-    const BASE: usize = 0x0079_3000;
-    // SAFETY: BASE is the PRNG block's register page on SDM845 (identity-mapped device memory, or physical with the MMU off); 32-bit volatile
-    // accesses at its documented offsets.
-    unsafe {
-        let cfg = (BASE + 0x104) as *mut u32;
-        let st = (BASE + 4) as *const u32;
-        let data = BASE as *const u32;
-        if core::ptr::read_volatile(cfg) & 2 == 0 {
-            core::ptr::write_volatile(cfg, core::ptr::read_volatile(cfg) | 2);
-        }
-        let mut n = 0;
-        for w in out.iter_mut() {
-            let mut v = 0u64;
-            for half in 0..2 {
-                let mut tries = 0;
-                while core::ptr::read_volatile(st) & 1 == 0 {
-                    tries += 1;
-                    if tries > 100_000 {
-                        return n;
-                    }
-                }
-                v |= (core::ptr::read_volatile(data) as u64) << (32 * half);
-            }
-            *w = v;
-            n += 1;
-        }
-        n
+    if option_env!("FAJITA_NO_PRNG").is_some() {
+        return 0;
     }
+    let n = prng::read(out);
+    if n == 4 { 4 } else { 0 }
 }
 
 pub fn entropy_report() {
     match fdt::kaslr_seed() {
-        Some(_) => kprintln!("[fajita] entropy: 64-bit kaslr-seed from the boot loader, the SoC PRNG (if it answered), the counter"),
-        None => kprintln!("[fajita] entropy: no kaslr-seed from the boot loader: the SoC PRNG (if it answers) and the counter"),
+        Some(_) => kprintln!("[fajita] entropy: 64-bit kaslr-seed from the boot loader, the SoC's random generator, the counter"),
+        None => kprintln!("[fajita] entropy: the SoC's random generator (prng.rs) and the counter; the build's own seed only if it does not answer"),
     }
 }
 
@@ -473,6 +449,11 @@ pub fn exit_machine(code: u32) {
 pub fn early_boot() {}
 
 pub fn init_devices() {
+    if option_env!("FAJITA_PRNG_TEST").is_some() {
+        prng::test();
+        crate::kprintln!("[prng] done; stopping on purpose (the host reads this log from crash dump mode)");
+        timertest::crash_on_purpose();
+    }
     if option_env!("FAJITA_TIMER_TEST").is_some() {
         timertest::run();
     }

@@ -67,6 +67,12 @@ restart is LineageOS as before.
 discards it). `FAJITA_TOUCH_STATUS=1` prints a status line of the touch driver every 5 s (reads, finger samples, how often it is polled, how long a sleep really takes);
 `FAJITA_GPU_TIMING=1` prints one line every 5 s from the display driver (presents, slowest copy and kick). `FAJITA_WATCHDOG=<seconds>` restarts the phone after that time.
 
+## Entropy
+The kernel seeds its generator from the SoC's own random generator (`qrng@793000`, `prng.rs`): the driver votes `gcc_prng_ahb_clk` on in the GCC (reading the page with the clock off
+crashes the phone into crash dump mode), then only reads `STATUS` / `DATA_OUT` (the secure side configured the block, `qcom,no-qrng-config`). Four 64-bit words are mixed with ABL's `kaslr-seed`
+(when it gives one) and the counter. Only if the generator does not answer, the 32 random bytes the build script drew on the build computer (`FAJITA_BUILD_SEED`) are used instead (every boot of that
+image shares them). `FAJITA_NO_PRNG=1` leaves the generator alone; `FAJITA_PRNG_TEST=1` logs each step, prints four words and stops in crash dump mode.
+
 ## Late interrupts (found on the first greeter run, fixed 2026-12-07)
 Every sleep took about 5.85 s instead of its time. Cause: the kernel waited for the generic timer's interrupt on the usual ARM numbers (27 virtual, 30 physical), but this SoC wires
 the timers to interrupt ids **19 (virtual) and 18 (physical)** (the device tree says `GIC_PPI 3` / `GIC_PPI 2`; Linux's `/proc/interrupts` shows `arch_timer` on hwirq 19). Nothing drives 27/30,
