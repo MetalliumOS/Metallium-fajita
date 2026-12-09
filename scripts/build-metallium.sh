@@ -18,7 +18,7 @@
 set -e
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 GENERAL="$(cd "${METALLIUM_OS:-$HERE/../metallium-os}" && pwd)"
-[ -d "$GENERAL/kernel" ] && [ -d "$GENERAL/libs" ] || { echo "no Metallium-OS tree at $GENERAL: set METALLIUM_OS to a checkout of https://github.com/anthonydarkoonx/metallium-os" >&2; exit 1; }
+[ -d "$GENERAL/kernel" ] && [ -d "$GENERAL/libs" ] || { echo "no Metallium-OS tree at $GENERAL: set METALLIUM_OS to a checkout of https://github.com/MetalliumOS/metallium-os" >&2; exit 1; }
 STAGE="$HERE/metallium/stage"
 OVERLAY="$HERE/metallium/overlay"
 OUT="$HERE/metallium/out"
@@ -112,8 +112,8 @@ if [ -n "${GREETER:-}" ]; then
     cp -f "$GDIR/Cargo.lock" "$GTARGET.lock-backup" 2>/dev/null || true
     ( cd "$GDIR" && RUSTFLAGS='-C relocation-model=pic -Zembed-metadata=yes' cargo build --release --target aarch64-unknown-none-softfloat \
         -p metallium-greeter-boot --target-dir "$GTARGET" --config 'profile.release.lto="fat"' \
-        --config "patch.\"https://github.com/anthonydarkoonx/metallium-os\".metallium-driver-rt.path=\"$GENERAL/libs/metallium-driver-rt\"" \
-        --config "patch.\"https://github.com/anthonydarkoonx/metallium-os\".metallium-gfx.path=\"$GENERAL/libs/metallium-gfx\"" ); rc=$?
+        --config "patch.\"https://github.com/MetalliumOS/metallium-os\".metallium-driver-rt.path=\"$GENERAL/libs/metallium-driver-rt\"" \
+        --config "patch.\"https://github.com/MetalliumOS/metallium-os\".metallium-gfx.path=\"$GENERAL/libs/metallium-gfx\"" ); rc=$?
     [ -f "$GTARGET.lock-backup" ] && mv "$GTARGET.lock-backup" "$GDIR/Cargo.lock"
     [ $rc = 0 ] || exit $rc
     GOUT="$GTARGET/aarch64-unknown-none-softfloat/release"

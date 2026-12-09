@@ -1,6 +1,6 @@
 # Metallium-OS drivers: OnePlus 6T (fajita)
 
-The port of [Metallium-OS](https://github.com/anthonydarkoonx/metallium-os) to the OnePlus 6T (Qualcomm SDM845, codename *fajita*): the kernel's
+The port of [Metallium-OS](https://github.com/MetalliumOS/metallium-os) to the OnePlus 6T (Qualcomm SDM845, codename *fajita*): the kernel's
 platform layer for the phone and its drivers, the display and disk drivers, the device tree the boot loader needs, and scripts that build a
 boot image, start it **from RAM** (nothing is flashed) and read its log back afterwards.
 
@@ -39,9 +39,9 @@ should work if the USB bring-up succeeds (see PORT-PLAN.md).
 ## Building
 
 ```sh
-git clone https://github.com/anthonydarkoonx/metallium-os.git
-git clone https://github.com/anthonydarkoonx/metallium-networking-userspace.git   # next to metallium-os
-git clone https://github.com/anthonydarkoonx/metallium-entropy-userspace.git      # next to metallium-os
+git clone https://github.com/MetalliumOS/metallium-os.git
+git clone https://github.com/MetalliumOS/metallium-networking-userspace.git   # next to metallium-os
+git clone https://github.com/MetalliumOS/metallium-entropy-userspace.git      # next to metallium-os
 (cd metallium-os && make disk)                                                    # the disk image that becomes the RAM disk
 METALLIUM_OS=$PWD/metallium-os metallium-fajita/scripts/build-metallium.sh        # -> metallium-fajita/metallium/out/boot.img
 ```
