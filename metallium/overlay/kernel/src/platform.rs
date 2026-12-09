@@ -426,6 +426,18 @@ pub fn warm_reset() {
     psci_power(true);
 }
 
+/// "Restart into the boot loader" (the shell's Boot loader button, POWER op 2). The 6T's firmware does not take a software request for fastboot from here:
+/// the restart-reason cell in IMEM (0x146BF65C = 0x77665500) is ignored, PSCI SYSTEM_RESET2 has no vendor "bootloader" type (returns -1), and a write to
+/// the power chip's PON restart-reason register is blocked by the hardware (it crashes the phone into Qualcomm crash dump mode; tried 2026-12-08).
+/// So the phone is stopped in crash dump mode on purpose, which needs no button: `scripts/to-bootloader.sh` on the host resets it from there over USB,
+/// LineageOS comes up and `adb reboot bootloader` ends in fastboot.
+pub fn reboot_bootloader() {
+    crate::uart::panic_print(format_args!("[fajita] stopping in crash dump mode (scripts/to-bootloader.sh takes the phone to fastboot from there)"));
+    fbcon::flush();
+    timertest::crash_on_purpose();
+    warm_reset(); // (only if that did not stop it)
+}
+
 /// # Safety
 /// `entry` must be the secondary core's entry point; `context` arrives in its x0.
 pub unsafe fn psci_cpu_on(core: usize, entry: u64, context: u64) -> i64 {

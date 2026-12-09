@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Sahara "memory debug" client: the phone in Qualcomm crash dump mode (05c6:900e) offers its memory; this reads the pstore console zone, prints
-# the log text on stdout and then asks the phone to restart (RESET). Used by read-dump-log.sh.
+# the log text on stdout and Used by read-dump-log.sh (which then restarts the phone with dump-reset.py).
 import usb.core, usb.util, struct, sys, time
 ADDR, LEN = 0xAC440000, 0x40000
 d = usb.core.find(idVendor=0x05c6, idProduct=0x900e)
@@ -29,7 +29,4 @@ txt = buf[12:]
 txt = txt[start:] + txt[:start] if size >= len(txt) else txt[:size]
 sys.stdout.write(txt.decode("utf8", "replace"))
 sys.stdout.flush()
-try:
-    eout.write(struct.pack("<II", 7, 8), timeout=3000)                            # RESET
-except Exception:
-    pass
+# (the phone is restarted by dump-reset.py, in a fresh session)

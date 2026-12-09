@@ -11,3 +11,4 @@ for i in $(seq 1 100); do lsusb | grep -q 05c6:900e && break; sleep 3; done
 lsusb | grep -q 05c6:900e || { echo "no phone in crash dump mode" >&2; exit 1; }
 sleep 3
 "$V/bin/python" "$HERE/dump-log.py" 2>/dev/null || true
+"$V/bin/python" "$HERE/dump-reset.py" >&2 || true
