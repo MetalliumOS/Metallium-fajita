@@ -1,5 +1,7 @@
 # Metallium-OS drivers: OnePlus 6T (fajita)
 
+> Part of [Metallium-OS](https://github.com/MetalliumOS). A board port: it is not in the top-level [Metallium](https://github.com/MetalliumOS/Metallium) clone, because the QEMU build does not need it.
+
 The port of [Metallium-OS](https://github.com/MetalliumOS/Metallium-kernel) to the OnePlus 6T (Qualcomm SDM845, codename *fajita*): the kernel's
 platform layer for the phone and its drivers, the display and disk drivers, the device tree the boot loader needs, and scripts that build a
 boot image, start it **from RAM** (nothing is flashed) and read its log back afterwards.
