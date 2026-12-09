@@ -3,7 +3,7 @@
 # Builds Metallium-OS for the OnePlus 6T and packages it as an Android boot image (metallium/out/boot.img) that the phone's boot loader can start
 # with `fastboot boot` (scripts/boot-ram.sh): nothing is flashed.
 #
-# The OS is the general tree's (a Metallium-OS checkout: METALLIUM_OS, else ../metallium-os next to this repository; its networking repository
+# The OS is the general tree's (a Metallium-OS checkout: METALLIUM_OS, else ../Metallium-kernel next to this repository; its networking repository
 # must sit next to it as usual). This repository adds only what is the phone's own (metallium/overlay: the platform file and its drivers, the
 # display and disk drivers). The build copies the general sources into metallium/stage and lays the overlay over them: a file in the overlay
 # REPLACES the general tree's file of that name. Never edit metallium/stage (it is thrown away on every build).
@@ -14,11 +14,11 @@
 #
 # Environment: METALLIUM_OS (the general tree), DISK (the Metallium disk image used as the RAM disk; default: a fresh one made with the general
 # tree's tools/mkdisk.py), METALLIUM_NET / METALLIUM_ENTROPY (the networking and entropy repositories, when they are not next to the general
-# tree), GREETER (a metallium-greeter checkout to link into the screen task), PHONE_DTB=1 (append the phone's own device tree pulled by scripts/pull-device-info.sh instead of boot/fajita.dts).
+# tree), GREETER (a Metallium-greeter checkout to link into the screen task), PHONE_DTB=1 (append the phone's own device tree pulled by scripts/pull-device-info.sh instead of boot/fajita.dts).
 set -e
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
-GENERAL="$(cd "${METALLIUM_OS:-$HERE/../metallium-os}" && pwd)"
-[ -d "$GENERAL/kernel" ] && [ -d "$GENERAL/libs" ] || { echo "no Metallium-OS tree at $GENERAL: set METALLIUM_OS to a checkout of https://github.com/MetalliumOS/metallium-os" >&2; exit 1; }
+GENERAL="$(cd "${METALLIUM_OS:-$HERE/../Metallium-kernel}" && pwd)"
+[ -d "$GENERAL/kernel" ] && [ -d "$GENERAL/libs" ] || { echo "no Metallium-OS tree at $GENERAL: set METALLIUM_OS to a checkout of https://github.com/MetalliumOS/Metallium-kernel" >&2; exit 1; }
 STAGE="$HERE/metallium/stage"
 OVERLAY="$HERE/metallium/overlay"
 OUT="$HERE/metallium/out"
@@ -98,10 +98,10 @@ for part in kernel user; do
     grep -q '^\[workspace\]' "$STAGE/$part/Cargo.toml" || printf '\n[workspace]\n' >> "$STAGE/$part/Cargo.toml"
 done
 # the general tree's sibling repositories, if they are checked out somewhere else than next to it
-[ -n "${METALLIUM_NET:-}" ] && sed -i "s#path = \"[^\"]*/metallium-networking-userspace#path = \"$(cd "$METALLIUM_NET" && pwd)#" "$STAGE/user/Cargo.toml"
-[ -n "${METALLIUM_ENTROPY:-}" ] && sed -i "s#path = \"[^\"]*/metallium-entropy-userspace#path = \"$(cd "$METALLIUM_ENTROPY" && pwd)#" "$STAGE/user/Cargo.toml"
+[ -n "${METALLIUM_NET:-}" ] && sed -i "s#path = \"[^\"]*/Metallium-networking#path = \"$(cd "$METALLIUM_NET" && pwd)#" "$STAGE/user/Cargo.toml"
+[ -n "${METALLIUM_ENTROPY:-}" ] && sed -i "s#path = \"[^\"]*/Metallium-entropy#path = \"$(cd "$METALLIUM_ENTROPY" && pwd)#" "$STAGE/user/Cargo.toml"
 
-# The greeter (GREETER=<a metallium-greeter checkout>, as `make ... GREETER=` in the general tree): built here, for the OS target, with the general
+# The greeter (GREETER=<a Metallium-greeter checkout>, as `make ... GREETER=` in the general tree): built here, for the OS target, with the general
 # tree's driver runtime and graphics patched in (the general Makefile's `greeter-lib`), into this repository's build folder so the greeter
 # repository is left as it was (its Cargo.lock is put back). Never with the test-only `log-key` feature. It draws the touch screen look and
 # the on-screen keyboard when the input driver reports a pointer.
@@ -112,8 +112,8 @@ if [ -n "${GREETER:-}" ]; then
     cp -f "$GDIR/Cargo.lock" "$GTARGET.lock-backup" 2>/dev/null || true
     ( cd "$GDIR" && RUSTFLAGS='-C relocation-model=pic -Zembed-metadata=yes' cargo build --release --target aarch64-unknown-none-softfloat \
         -p metallium-greeter-boot --target-dir "$GTARGET" --config 'profile.release.lto="fat"' \
-        --config "patch.\"https://github.com/MetalliumOS/metallium-os\".metallium-driver-rt.path=\"$GENERAL/libs/metallium-driver-rt\"" \
-        --config "patch.\"https://github.com/MetalliumOS/metallium-os\".metallium-gfx.path=\"$GENERAL/libs/metallium-gfx\"" ); rc=$?
+        --config "patch.\"https://github.com/MetalliumOS/Metallium-kernel\".metallium-driver-rt.path=\"$GENERAL/libs/metallium-driver-rt\"" \
+        --config "patch.\"https://github.com/MetalliumOS/Metallium-kernel\".metallium-gfx.path=\"$GENERAL/libs/metallium-gfx\"" ); rc=$?
     [ -f "$GTARGET.lock-backup" ] && mv "$GTARGET.lock-backup" "$GDIR/Cargo.lock"
     [ $rc = 0 ] || exit $rc
     GOUT="$GTARGET/aarch64-unknown-none-softfloat/release"

@@ -1,6 +1,6 @@
 # Metallium-OS drivers: OnePlus 6T (fajita)
 
-The port of [Metallium-OS](https://github.com/MetalliumOS/metallium-os) to the OnePlus 6T (Qualcomm SDM845, codename *fajita*): the kernel's
+The port of [Metallium-OS](https://github.com/MetalliumOS/Metallium-kernel) to the OnePlus 6T (Qualcomm SDM845, codename *fajita*): the kernel's
 platform layer for the phone and its drivers, the display and disk drivers, the device tree the boot loader needs, and scripts that build a
 boot image, start it **from RAM** (nothing is flashed) and read its log back afterwards.
 
@@ -39,16 +39,16 @@ should work if the USB bring-up succeeds (see PORT-PLAN.md).
 ## Building
 
 ```sh
-git clone https://github.com/MetalliumOS/metallium-os.git
-git clone https://github.com/MetalliumOS/metallium-networking-userspace.git   # next to metallium-os
-git clone https://github.com/MetalliumOS/metallium-entropy-userspace.git      # next to metallium-os
+git clone https://github.com/MetalliumOS/Metallium-kernel.git
+git clone https://github.com/MetalliumOS/Metallium-networking.git   # next to metallium-os
+git clone https://github.com/MetalliumOS/Metallium-entropy.git      # next to metallium-os
 (cd metallium-os && make disk)                                                    # the disk image that becomes the RAM disk
-METALLIUM_OS=$PWD/metallium-os metallium-fajita/scripts/build-metallium.sh        # -> metallium-fajita/metallium/out/boot.img
+METALLIUM_OS=$PWD/Metallium-kernel Metallium-fajita/scripts/build-metallium.sh        # -> Metallium-fajita/metallium/out/boot.img
 ```
 
 Needs: the Rust toolchain the general tree uses (`aarch64-unknown-none-softfloat`), `aarch64-linux-gnu-objcopy`, `dtc`, `mkbootimg`, `gzip`.
 Options: `PHONE_DTB=1` appends the phone's own device tree (from `scripts/pull-device-info.sh`) instead of `boot/fajita.dts`;
-`FAJITA_PHYS_TIMER=1` keeps the general tree's physical timer (see PORT-PLAN.md); `GREETER=<checkout>` and `DESKTOP=<checkout>` (e.g. `../metallium-greeter`, `../eclipse-shell`) link a greeter and a desktop into the screen task and put the desktop's programs on the RAM disk; `FAJITA_WFE_IDLE=1` idles with `wfe` and an event stream instead of `wfi` (the old workaround, see below); `METALLIUM_NET` / `METALLIUM_ENTROPY` point at the
+`FAJITA_PHYS_TIMER=1` keeps the general tree's physical timer (see PORT-PLAN.md); `GREETER=<checkout>` and `DESKTOP=<checkout>` (e.g. `../Metallium-greeter`, `../Eclipse-shell`) link a greeter and a desktop into the screen task and put the desktop's programs on the RAM disk; `FAJITA_WFE_IDLE=1` idles with `wfe` and an event stream instead of `wfi` (the old workaround, see below); `METALLIUM_NET` / `METALLIUM_ENTROPY` point at the
 sibling repositories when they are not next to the general tree; `DISK` names another disk image.
 
 ## Running (one boot from RAM)
