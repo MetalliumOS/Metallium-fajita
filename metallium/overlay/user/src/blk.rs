@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! The OnePlus 6T's block device (role 4): a RAM disk. The kernel copied the boot image's initrd (a Metallium-OS disk image) into RAM and hands
-//! it over in slot 1; requests are copies between it and the caller's own buffer (slots 3..5). Nothing is persistent: the phone's UFS storage
-//! holds Android and its data, and this port does not touch it (see PORT-PLAN.md).
-use metallium_driver_rt::*;
+//! it over in slot 1; requests are copies between it and the caller's own buffer (slots 3..5), through the request rings (`dring`, as the general
+//! tree's driver) or the older one-request calls. Nothing is persistent: the phone's UFS storage holds Android and its data, and this port does not
+//! touch it (see PORT-PLAN.md). A ring request is done when it is taken (the copy is the whole job), so a flush has nothing to wait for.
+use crate::dring::{status, Next, Push, Server};
+use crate::*;
 
-const RAMDISK_VA: usize = 0xBC00_0000; // (large shared-memory window: the disk is several MiB)
-const BUF_VA: usize = 0x8022_0000; // 3 consecutive pages: rofs, lfs, client
+const BUF_VA: usize = 0x8022_0000; // the three clients' buffers (rofs, lfs, client), `BUF_STRIDE` apart
+/// Pages between one client's buffer and the next: 16 of data and the page of its request rings (`kernel/src/obj.rs`, `BLK_BUF_PAGES`).
+const BUF_STRIDE: usize = 17 * 0x1000;
 
 fn buf_for(sender: u64) -> Option<usize> {
     match sender {
@@ -18,6 +21,7 @@ fn buf_for(sender: u64) -> Option<usize> {
 
 pub fn blk_driver() -> ! {
     println!("[blk] driver starting (RAM disk)");
+    const RAMDISK_VA: usize = 0xBC00_0000; // large shared-memory window: the disk is several MiB
     if mem_map(1, RAMDISK_VA, true) != 0 {
         println!("[blk] cannot map the RAM disk");
         exit(1)
@@ -28,7 +32,7 @@ pub fn blk_driver() -> ! {
         exit(1)
     }
     for i in 0..3 {
-        if mem_map(3 + i as u64, BUF_VA + i * 0x1000, true) != 0 {
+        if mem_map(3 + i as u64, BUF_VA + i * BUF_STRIDE, true) != 0 {
             println!("[blk] buffer mapping failed");
             exit(1)
         }
@@ -36,40 +40,139 @@ pub fn blk_driver() -> ! {
     let sectors = pages * 8;
     let disk = va(RAMDISK_VA) as *mut u8;
     println!("[blk] RAM disk ready: {sectors} sectors ({} KiB), not persistent", sectors / 2);
+
+    let mut srv: [Option<Server>; 3] = [None, None, None];
+    let instance = fresh_instance();
+    // the copy of one request (always succeeds: RAM)
+    let io = |write: bool, sector: u64, nsec: u64, mine: *mut u8| -> bool {
+        // SAFETY: the callers checked `sector + nsec <= sectors`, so the bytes lie inside the RAM disk; `mine` is inside the client's own buffer.
+        let (dev, n) = (unsafe { disk.add(sector as usize * 512) }, nsec as usize * 512);
+        unsafe {
+            if write {
+                core::ptr::copy_nonoverlapping(mine, dev, n)
+            } else {
+                core::ptr::copy_nonoverlapping(dev, mine, n)
+            }
+        }
+        true
+    };
     loop {
+        // the requests in the clients' rings: each is answered at once (a client whose completion ring is full is left until it takes some)
+        let mut worked = true;
+        while worked {
+            worked = false;
+            for c in 0..3 {
+                let Some(s) = srv[c].as_mut() else { continue };
+                if !s.cq.space().is_some_and(|n| n > 0) {
+                    continue;
+                }
+                match s.take() {
+                    Next::Empty => {}
+                    Next::Corrupt => {
+                        println!("[blk] client {c}'s ring is corrupt: reading it again from what it published");
+                        srv[c] = unsafe { Server::open(ring_page(c), proto::blk::RING_CLASS, c as u16) }.ok();
+                    }
+                    Next::Request(t) => {
+                        let e = t.entry;
+                        let write = e.op == proto::blk::OP_WRITE;
+                        let flush = e.op == proto::blk::OP_FLUSH;
+                        let st = if e.op != proto::blk::OP_READ && !write && !flush {
+                            status::BAD_OP
+                        } else if e.buf != 0 {
+                            status::BAD_BUF
+                        } else if flush {
+                            if e.arg != 0 || e.offset != 0 || e.len != 0 { status::BAD_RANGE } else { status::OK } //
+                        } else if e.len == 0 || e.len % 512 != 0 || e.span(proto::blk::DATA_BYTES).is_none() || e.arg.saturating_add(e.len as u64 / 512) > sectors {
+                            status::BAD_RANGE
+                        } else if io(write, e.arg, e.len as u64 / 512, (va(BUF_VA + c * BUF_STRIDE) + e.offset as usize) as *mut u8) {
+                            status::OK
+                        } else {
+                            status::IO
+                        };
+                        let done = e.done(st, if st == status::OK { e.len } else { 0 });
+                        match s.cq.push(&done) {
+                            Push::Done { wake } => {
+                                if wake {
+                                    wake_word(s.cq.index_addr(), 1);
+                                }
+                            }
+                            _ => srv[c] = None, // (space was checked: a corrupt ring; the client attaches again)
+                        }
+                        worked = true;
+                    }
+                }
+            }
+        }
+        // before sleeping: tell every ring so, and look once more
+        let mut ok = true;
+        for s in srv.iter_mut().flatten() {
+            ok &= s.sq.prepare_wait();
+        }
+        if !ok {
+            continue;
+        }
         let m = recv(0);
         match m.w[0] {
+            BLK_KICK => {
+                // a plain message: the sender's ring has requests, or is new
+                if let Some(c) = buf_for(m.sender) {
+                    if srv[c].is_none() {
+                        srv[c] = unsafe { Server::open(ring_page(c), proto::blk::RING_CLASS, c as u16) }.ok();
+                    }
+                }
+                if m.is_call {
+                    reply([0, 0, 0]);
+                }
+            }
+            BLK_ATTACH if m.w[1] != proto::blk::VERSION as u64 => {
+                reply([proto::blk::ATTACH_VERSION, 0, proto::blk::VERSION as u64]);
+            }
+            BLK_ATTACH => match buf_for(m.sender) {
+                Some(c) => {
+                    if srv[c].is_none() {
+                        srv[c] = unsafe { Server::open(ring_page(c), proto::blk::RING_CLASS, c as u16) }.ok();
+                    }
+                    reply([0, instance, proto::blk::VERSION as u64]);
+                }
+                None => {
+                    reply([1, 0, 0]);
+                }
+            },
             BLK_READ | BLK_WRITE => {
                 let (sector, nsec) = (m.w[1], m.w[2]);
                 if nsec == 0 || nsec > 8 || sector.saturating_add(nsec) > sectors {
                     reply([1, 0, 0]);
                     continue;
                 }
-                // each client may only use its own buffer; the sender id is set by the kernel
-                let Some(buf) = buf_for(m.sender) else {
+                let Some(c) = buf_for(m.sender) else {
                     reply([1, 0, 0]);
                     continue;
                 };
-                let n = nsec as usize * 512;
-                // SAFETY: `sector + nsec <= sectors` (checked), so `n` bytes from `sector * 512` lie inside the RAM disk (`pages` pages mapped at
-                // RAMDISK_VA); `mine` is the caller's 4096-byte buffer mapped at BUF_VA + buf * 4096, and n <= 8 * 512 = 4096. The two never overlap.
-                unsafe {
-                    let (dev, mine) = (disk.add(sector as usize * 512), va(BUF_VA + buf * 0x1000) as *mut u8);
-                    if m.w[0] == BLK_WRITE {
-                        core::ptr::copy_nonoverlapping(mine, dev, n);
-                    } else {
-                        core::ptr::copy_nonoverlapping(dev, mine, n);
-                    }
+                if io(m.w[0] == BLK_WRITE, sector, nsec, va(BUF_VA + c * BUF_STRIDE) as *mut u8) {
+                    reply([0, nsec * 512, 0]);
+                } else {
+                    reply([1, 0, 0]); // (cannot happen: RAM)
                 }
-                reply([0, nsec * 512, 0]);
             }
             BLK_INFO => {
                 reply([sectors, 0, 0]);
             }
-            // (no fault-injection tools on this driver)
             _ => {
-                reply([1, 0, 0]);
+                reply([1, 0, 0]); // (no fault-injection tools on this driver)
             }
         }
     }
+}
+
+/// A client's request-ring page: the last page of its buffer object.
+fn ring_page(c: usize) -> *mut u8 {
+    (va(BUF_VA + c * BUF_STRIDE) + 16 * 0x1000) as *mut u8
+}
+
+/// A number that differs between one start of the driver and the next: what `BLK_ATTACH` tells a client, so that it can tell a restart from a slow device.
+fn fresh_instance() -> u64 {
+    let c: u64;
+    // SAFETY: the EL0-readable virtual counter; only the output register is written.
+    unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) c) };
+    (ticks() << 40) ^ c ^ 1
 }

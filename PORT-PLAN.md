@@ -49,3 +49,7 @@ command-mode panel. The disk is the boot image's ramdisk. The phone's UFS storag
 - The SoC's random generator (PRNG at 0x0079_3000) for entropy beyond ABL's kaslr-seed.
 - QUSB2 PHY initialisation and the OTG boost, so USB works whatever state ABL leaves it in.
 - Persistent storage: a partition of the UFS storage, only after the read path is proven and with write protection for every other partition.
+
+## Following the general tree, 2026-12-11 (compiled, not run on the phone)
+The overlay was behind the general tree's driver protocol, and the kernel did not compile (`make_sessions` takes the session size now). Brought up to date the way the ROCK 3C was:
+`platform.rs` allocates real buffers (`BLK_BUF_PAGES` + the ring page per block client, multi-page VFS sessions); `blk.rs` serves the request rings (`dring`: read, write, flush, attach/version, kick) besides the old one-request calls, over the RAM disk (still not persistent); `gpu.rs` answers `GPU_HELLO`. The touch screen is read by the general `kbd.rs`, which already answers `INPUT_HELLO`. Not done: `GPU_FLIP` and the second scanout buffer (the general stage 7c; the driver keeps the synchronous present), and no run on the phone, so `boot.img` builds but is untested.
