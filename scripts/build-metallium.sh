@@ -155,6 +155,9 @@ assert d[56:60] == b'ARM\x64', "no arm64 Image header at the start of the file"
 print(f"Image: {len(d)} bytes")
 PY
 gzip -9 -n -c "$OUT/Image" > "$OUT/Image.gz"
+# The phone's own tree is the default once pulled: ABL rejects the minimal boot/fajita.dts ("Failed to load/authenticate boot image: Load Error",
+# the loader then returns to fastboot; found 2026-12-11 with LineageOS 22.2-20261027), the pulled tree is accepted. PHONE_DTB=0 forces the minimal one.
+[ -z "${PHONE_DTB:-}" ] && [ -f "$HERE/boot/live/fdt.dtb" ] && PHONE_DTB=1
 if [ "${PHONE_DTB:-0}" = 1 ]; then
     DTB="$HERE/boot/live/fdt.dtb"
     [ -f "$DTB" ] || { echo "no $DTB: run scripts/pull-device-info.sh first" >&2; exit 1; }
