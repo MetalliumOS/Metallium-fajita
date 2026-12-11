@@ -63,8 +63,14 @@ pub fn blk_driver() -> ! {
             worked = false;
             for c in 0..3 {
                 let Some(s) = srv[c].as_mut() else { continue };
-                if !s.cq.space().is_some_and(|n| n > 0) {
-                    continue;
+                match s.cq.space() {
+                    None => {
+                        // the client's consumer index is corrupt (it rewrote its ring): drop it, or the loop would wait for it for ever; it attaches again
+                        srv[c] = None;
+                        continue;
+                    }
+                    Some(0) => continue,
+                    Some(_) => {}
                 }
                 match s.take() {
                     Next::Empty => {}
