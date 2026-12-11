@@ -321,10 +321,13 @@ pub fn map_log() -> bool {
     false
 }
 
+/// Which part of the conductor's work a machine runs (QEMU's `opt/metallium/only`): the phone runs everything, except in a FAJITA_TTY_TEST build, which runs
+/// the ttys and flip test (15: `make tty-test`'s) with the buffers it needs.
+static ONLY: AtomicU64 = AtomicU64::new(if option_env!("FAJITA_TTY_TEST").is_some() { 15 } else { 0 });
 static ZERO: AtomicU64 = AtomicU64::new(0);
 
 pub fn only() -> u64 {
-    ZERO.load(Relaxed)
+    ONLY.load(Relaxed)
 }
 
 pub fn fuzz_seed() -> u64 {
@@ -630,13 +633,18 @@ fn display() {
     set(OBJ_GPU_CMD, ObjKind::Dma, cmd, 1, 0);
     set(OBJ_GPU_FB, ObjKind::Dma, back, back_pages, 0); // what the console draws into
     fbcon::set_handover_page(cmd);
-    if interactive() {
+    if interactive() || only() == 15 {
         // the other ttys' buffers (Ctrl+Alt+F2..F4)
         for t in 1..tty_buffers() {
             match mem::alloc_contig(back_pages, mem::OWNER_KERNEL) {
                 Some(fb) => set(fb_obj(t), ObjKind::Dma, fb, back_pages, 0),
                 None => break,
             }
+        }
+        // the compositor's second buffer for tty 0 (stage 7c; the screen task is given it where it exists)
+        match mem::alloc_contig(back_pages, mem::OWNER_KERNEL) {
+            Some(fb) => set(OBJ_GPU_FB_BACK, ObjKind::Dma, fb, back_pages, 0),
+            None => kprintln!("[dev] no memory for the second scanout buffer"),
         }
     }
     kprintln!("[dev] display: {}x{}, back buffer {back:#x}, scanout {:#x} (CTL_{ctl})", s.width, s.height, s.pa);

@@ -21,6 +21,10 @@ const FB_VA: usize = 0xBC00_0000;
 const FB_STRIDE: usize = 0xA0_0000;
 const FRONT_VA: usize = 0xBE80_0000;
 const MAX_BUFFERS: usize = 4;
+/// The compositor's second buffer for tty 0 (stage 7c): after the scanned-out one (slot 10, `OBJ_GPU_FB_BACK`). Its buffer number inside the driver is `BACK_ID`.
+const BACK_SLOT: u64 = 10;
+const BACK_VA: usize = FRONT_VA + FB_STRIDE;
+const BACK_ID: usize = MAX_BUFFERS;
 
 /// The handshake with the kernel (`platform.rs`: `HANDOVER_INFO`, `INFO_MAGIC`; `platform/fbcon.rs`: `TAKEN`).
 const TAKEN: u32 = 0x444C_544D;
@@ -38,6 +42,11 @@ struct Panel {
     flush: u32,
     buffers: usize,
     active: usize,
+    /// The second buffer of tty 0 exists, and which of the two (0 or `BACK_ID`) holds the picture the screen shows (or would, were tty 0 in front).
+    back: bool,
+    shown0: usize,
+    /// A number that is new every time the driver starts (`GPU_FLIP`'s generation: a client that flips must know this run's buffers).
+    generation: u64,
 }
 
 /// The system counter (19.2 MHz) for the timing lines below.
@@ -84,7 +93,7 @@ impl Panel {
     /// and a full screen took far too long), so the copy is plain stores, and each row is cleaned to memory (`dma::clean`, which ends with a
     /// barrier) before the caller kicks the panel: the display processor reads memory, not the CPU's caches.
     fn copy(&self, b: usize, x: usize, y: usize, w: usize, h: usize) {
-        let back = va(FB_VA + b * FB_STRIDE) as *const u32;
+        let back = va(if b == BACK_ID { BACK_VA } else { FB_VA + b * FB_STRIDE }) as *const u32;
         let front = va(FRONT_VA);
         for row in y..y + h {
             let at = front + row * self.stride + x * self.bpp;
@@ -113,7 +122,7 @@ impl Panel {
     fn present(&self, b: usize, x: usize, y: usize, w: usize, h: usize) {
         if b == self.active {
             let t0 = counter();
-            self.copy(b, x, y, w, h);
+            self.copy(if b == 0 { self.shown0 } else { b }, x, y, w, h);
             let t1 = counter();
             self.kick();
             let t2 = counter();
@@ -160,17 +169,22 @@ fn init() -> Result<Panel, &'static str> {
     if s2 != 0 || s4 != 0 || (front_pages as usize) * 4096 < stride * H || (back_pages as usize) * 4096 < W * H * 4 {
         return Err("a buffer is too small");
     }
-    let mut p = Panel { stride, bpp, ctl: ctl * 0x200, flush, buffers: 1, active: 0 };
+    let mut p = Panel { stride, bpp, ctl: ctl * 0x200, flush, buffers: 1, active: 0, back: false, shown0: 0, generation: (ticks() << 8 | 1) & 0x7FFF_FFFF | 1 };
     for b in 1..MAX_BUFFERS {
         if mem_map(7 + b as u64 - 1, FB_VA + b * FB_STRIDE, true) != 0 {
             break;
         }
         p.buffers = b + 1;
     }
+    // the compositor's second buffer for tty 0, where the machine has one (it has the tty buffers too)
+    if mem_map(BACK_SLOT, BACK_VA, true) == 0 {
+        let (s, _, pages, _) = cap_info(BACK_SLOT);
+        p.back = s == 0 && (pages as usize) * 4096 >= W * H * 4;
+    }
     // from here on the screen is this driver's: the kernel stops drawing its log on it
     // SAFETY: the first word of the command page mapped above.
     unsafe { write_volatile(va(CMD_VA) as *mut u32, TAKEN) };
-    println!("[gpu] {W}x{H} panel, {bpp} bytes a pixel, {stride} a row; CTL_{ctl}, flush bits {flush:#x}; {} buffer(s)", p.buffers);
+    println!("[gpu] {W}x{H} panel, {bpp} bytes a pixel, {stride} a row; CTL_{ctl}, flush bits {flush:#x}; {} buffer(s){}", p.buffers, if p.back { ", second buffer for tty 0" } else { "" });
     Ok(p)
 }
 
@@ -187,11 +201,21 @@ pub fn gpu_driver() -> ! {
     let mut bound = [(u16::MAX, 0u8); 8];
     let unpack = |v: u64| (v as usize & 0xffff, (v >> 16) as usize & 0xffff, (v >> 32) as usize & 0xffff, (v >> 48) as usize);
     let valid = |&(x, y, w, h): &(usize, usize, usize, usize)| w != 0 && h != 0 && x + w <= W && y + h <= H;
+    // the fence the presenting task asked for (`GPU_FENCE`, a slot of this task's table; 0: none) and how many async presents have been taken
+    let (mut fence, mut frames) = (0u64, 0u64);
     loop {
         let m = recv(0);
         let (op, mut buffer) = (m.w[0] & 0xFF, (m.w[0] >> BUFFER_SHIFT) as usize & 0xFF);
         if let Some(b) = bound.iter().find(|b| b.0 as u64 == m.sender) {
             buffer = b.1 as usize;
+        }
+        // another client's present of tty 0's own buffer after a flip: the screen goes back to that buffer first, all of it (a greeter after the desktop ended)
+        if (op == GPU_FLUSH || op == GPU_FLUSH2) && buffer == 0 && p.shown0 != 0 {
+            p.shown0 = 0;
+            if p.active == 0 {
+                p.copy(0, 0, 0, W, H);
+                p.kick();
+            }
         }
         match op {
             GPU_FLUSH | GPU_FLUSH2 if buffer >= p.buffers => {
@@ -213,10 +237,18 @@ pub fn gpu_driver() -> ! {
                     reply([1, 0, 0]);
                     continue;
                 }
+                // an async present is answered now and the fence says when the copying is done (without a fence: as always, after it)
+                let n = if m.w[0] & PRESENT_ASYNC != 0 && fence != 0 {
+                    frames += 1;
+                    reply([0, frames, 0]);
+                    frames
+                } else {
+                    0
+                };
                 if buffer == p.active {
                     let t0 = counter();
                     for r in rects.iter().filter(|r| valid(r)) {
-                        p.copy(buffer, r.0, r.1, r.2, r.3);
+                        p.copy(if buffer == 0 { p.shown0 } else { buffer }, r.0, r.1, r.2, r.3);
                     }
                     let t1 = counter();
                     p.kick();
@@ -224,7 +256,73 @@ pub fn gpu_driver() -> ! {
                     let r = rects.iter().find(|r| valid(r)).copied().unwrap_or((0, 0, 0, 0));
                     p.log_timing(r.0, r.1, r.2, r.3, t0, t1, t2);
                 }
-                reply([0, 0, 0]);
+                if n == 0 {
+                    reply([0, 0, 0]);
+                } else if fence_signal(fence, n) < 0 {
+                    fence = 0; // (the fence is gone, or was never ours to raise: from now on presents are answered when done)
+                }
+            }
+            GPU_FLIP => {
+                let role = sysinfo_at(3, m.sender)[5];
+                if m.sender != 0 && role != 13 {
+                    reply([2, 0, 0]);
+                    continue;
+                }
+                // (the buffer is named, not looked up: a task bound to another tty's buffer cannot flip)
+                let named = (m.w[0] >> BUFFER_SHIFT) as usize & 0xFF;
+                if !p.back || (named != 0 && named as u64 != BACK_BUFFER) || bound.iter().any(|b| b.0 as u64 == m.sender && b.1 != 0) {
+                    reply([1, 0, 0]);
+                    continue;
+                }
+                if (m.w[0] >> 32) != p.generation {
+                    reply([4, p.generation, 0]);
+                    continue;
+                }
+                let rects = [unpack(m.w[1]), unpack(m.w[2])];
+                if rects.iter().any(|r| (r.2 != 0 || r.3 != 0) && !valid(r)) {
+                    reply([1, 0, 0]);
+                    continue;
+                }
+                let n = if m.w[0] & PRESENT_ASYNC != 0 && fence != 0 {
+                    frames += 1;
+                    reply([0, frames, 0]);
+                    frames
+                } else {
+                    0
+                };
+                // The picture the screen shows is what the last flip left in the scanned-out buffer, and the buffer drawn in holds that picture with this frame's damage on it
+                // (the client sees to that), so the rectangles are all that has to be copied. With another tty in front nothing is copied: its return copies the whole buffer.
+                let src = if named == 0 { 0 } else { BACK_ID };
+                if p.active == 0 {
+                    let mut any = false;
+                    for r in rects.iter().filter(|r| valid(r)) {
+                        p.copy(src, r.0, r.1, r.2, r.3);
+                        any = true;
+                    }
+                    if any {
+                        p.kick();
+                    }
+                }
+                p.shown0 = src;
+                if n == 0 {
+                    reply([0, 0, 0]);
+                } else if fence_signal(fence, n) < 0 {
+                    fence = 0;
+                }
+            }
+            GPU_FENCE => {
+                let role = sysinfo_at(3, m.sender)[5];
+                if m.sender != 0 && role != 13 && role != 22 {
+                    reply([2, 0, 0]);
+                    continue;
+                }
+                // (a raise to 0 changes nothing: it only finds out that the slot is a fence this task may signal)
+                if m.w[1] != 0 && fence_signal(m.w[1], 0) >= 0 {
+                    fence = m.w[1];
+                    reply([0, 0, 0]);
+                } else {
+                    reply([1, 0, 0]);
+                }
             }
             GPU_HELLO => {
                 reply(if m.w[1] == crate::proto::gpu::VERSION as u64 { [0, crate::proto::gpu::VERSION as u64, 0] } else { [crate::proto::HELLO_VERSION, crate::proto::gpu::VERSION as u64, 0] });
@@ -250,7 +348,7 @@ pub fn gpu_driver() -> ! {
                 reply([0, 0, 0]);
             }
             GPU_ACTIVE => {
-                reply([p.active as u64, p.buffers as u64, 0]);
+                reply([p.active as u64, p.buffers as u64, if p.shown0 == 0 { 1 } else { BACK_BUFFER + 1 }]);
             }
             GPU_BIND => {
                 // only the conductor binds; w2 = BIND_NONE frees the task's entry
