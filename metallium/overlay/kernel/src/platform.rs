@@ -323,7 +323,20 @@ pub fn map_log() -> bool {
 
 /// Which part of the conductor's work a machine runs (QEMU's `opt/metallium/only`): the phone runs everything, except in a FAJITA_TTY_TEST build, which runs
 /// the ttys and flip test (15: `make tty-test`'s) with the buffers it needs.
-static ONLY: AtomicU64 = AtomicU64::new(if option_env!("FAJITA_TTY_TEST").is_some() { 15 } else { 0 });
+static ONLY: AtomicU64 = AtomicU64::new(if option_env!("FAJITA_TTY_TEST").is_some() { 15 } else { parse_only(option_env!("FAJITA_ONLY")) });
+
+/// `FAJITA_ONLY=<n>` at build time: QEMU's `opt/metallium/only` (the conductor runs one group of its work: 17 the disk benchmark, 18 the canvas benchmark, ...).
+const fn parse_only(s: Option<&str>) -> u64 {
+    let Some(s) = s else { return 0 };
+    let b = s.as_bytes();
+    let mut i = 0;
+    let mut n = 0u64;
+    while i < b.len() {
+        n = n * 10 + (b[i] - b'0') as u64;
+        i += 1;
+    }
+    n
+}
 static ZERO: AtomicU64 = AtomicU64::new(0);
 
 pub fn only() -> u64 {
