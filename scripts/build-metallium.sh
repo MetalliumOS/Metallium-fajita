@@ -37,6 +37,17 @@ assemble() { # assemble <kernel|user>
 assemble kernel
 assemble user
 
+# The GPU's GMU firmware (linux-firmware's a630_gmu.bin, proprietary: never committed here). A build with FAJITA_GPU_PROBE=1 needs it
+# (GMU_FW=<file> or the system's /usr/lib/firmware/qcom/a630_gmu.bin[.zst]); any other build gets an empty file, which the probe refuses.
+GMU_BIN="$STAGE/kernel/src/platform/a630_gmu.bin"
+: > "$GMU_BIN"
+if [ "${FAJITA_GPU_PROBE:-0}" != 0 ]; then
+    if [ -n "${GMU_FW:-}" ]; then cp "$GMU_FW" "$GMU_BIN"
+    elif [ -f /usr/lib/firmware/qcom/a630_gmu.bin.zst ]; then zstd -dcq /usr/lib/firmware/qcom/a630_gmu.bin.zst > "$GMU_BIN"
+    elif [ -f /usr/lib/firmware/qcom/a630_gmu.bin ]; then cp /usr/lib/firmware/qcom/a630_gmu.bin "$GMU_BIN"
+    else echo "FAJITA_GPU_PROBE=1 needs the GMU firmware: set GMU_FW=<a630_gmu.bin>" >&2; exit 1; fi
+fi
+
 # the link address: exactly the expected occurrences, or the general tree changed and this script must be looked at
 patch() { # patch <file> <from> <to> <count>
     local n
