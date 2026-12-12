@@ -93,3 +93,5 @@ The display's scanout buffer is mapped as normal cached memory and each copied r
 
 
 `FAJITA_GPU3D=1` (with `ZAP_FW=<the phone's own a630_zap.elf>`): the kernel brings the Adreno 630 up at boot and leaves it on; the display driver task gets its ring and register page and proves it with a fence of its own.
+
+With `FAJITA_GPU3D=1` the display driver also fills rectangles of its buffers with the GPU's 2D engine (`GPU_FILL`, op 41); `FAJITA_GPU2D=<n>` (debug) sends only part of the fill's command list.

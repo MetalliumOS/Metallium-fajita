@@ -589,6 +589,9 @@ static BACK_PAGES: AtomicUsize = AtomicUsize::new(0);
 
 static GPU3D_UP: AtomicBool = AtomicBool::new(false);
 static CMD_PAGE: AtomicUsize = AtomicUsize::new(0);
+/// The display's back buffers (tty 0's two): where the GPU may draw (`gpu3d`), 0 when there is none.
+static FB0_PA: AtomicUsize = AtomicUsize::new(0);
+static FB_TWIN_PA: AtomicUsize = AtomicUsize::new(0);
 
 /// A build with `FAJITA_GPU3D=1`: bring the Adreno 630 up (`adreno.rs`) and give the display driver its ring.
 fn gpu3d() {
@@ -596,14 +599,24 @@ fn gpu3d() {
     if option_env!("FAJITA_GPU3D").is_none() || cmd == 0 {
         return;
     }
-    match adreno::service() {
+    let len = BACK_PAGES.load(Relaxed) * mem::PAGE;
+    let (fb0, twin) = (FB0_PA.load(Relaxed), FB_TWIN_PA.load(Relaxed));
+    let mut regions = [(0usize, 0usize); 2];
+    let mut n = 0;
+    for pa in [fb0, twin] {
+        if pa != 0 {
+            regions[n] = (pa, len);
+            n += 1;
+        }
+    }
+    match adreno::service(&regions[..n]) {
         Ok(g) => {
             let pages = adreno::RING_DWORDS as usize * 4 / mem::PAGE + 1 + adreno::SURFACE_PAGES;
             set(OBJ_GPU3D_REGS, ObjKind::Mmio, adreno::REGS_PAGE, 1, 0);
             set(OBJ_GPU3D_RBBM, ObjKind::Mmio, 0x0500_0000, 1, 0);
             set(OBJ_GPU3D_CB0, ObjKind::Mmio, adreno::CB0_PAGE, 1, 0);
             set(OBJ_GPU3D_RING, ObjKind::Dma, g.ring, pages, 0);
-            for (i, v) in [GPU3D_MAGIC, g.ring as u32, g.wptr, adreno::RING_DWORDS].iter().enumerate() {
+            for (i, v) in [GPU3D_MAGIC, g.ring as u32, g.wptr, adreno::RING_DWORDS, fb0 as u32, twin as u32].iter().enumerate() {
                 // SAFETY: the display driver's command page (a RAM frame the kernel allocated in `display`); the words lie at `GPU3D_INFO`.. inside it.
                 unsafe { core::ptr::write_volatile((crate::frame::phys::va(cmd) + GPU3D_INFO + 4 * i) as *mut u32, *v) };
             }
@@ -699,6 +712,7 @@ fn display() {
     set(OBJ_GPU_FB, ObjKind::Dma, back, back_pages, 0); // what the console draws into
     fbcon::set_handover_page(cmd);
     CMD_PAGE.store(cmd, Relaxed);
+    FB0_PA.store(back, Relaxed);
     if interactive() || only() == 15 {
         // the other ttys' buffers (Ctrl+Alt+F2..F4)
         for t in 1..tty_buffers() {
@@ -709,7 +723,10 @@ fn display() {
         }
         // the compositor's second buffer for tty 0 (stage 7c; the screen task is given it where it exists)
         match mem::alloc_contig(back_pages, mem::OWNER_KERNEL) {
-            Some(fb) => set(OBJ_GPU_FB_BACK, ObjKind::Dma, fb, back_pages, 0),
+            Some(fb) => {
+                    FB_TWIN_PA.store(fb, Relaxed);
+                    set(OBJ_GPU_FB_BACK, ObjKind::Dma, fb, back_pages, 0)
+                }
             None => kprintln!("[dev] no memory for the second scanout buffer"),
         }
     }

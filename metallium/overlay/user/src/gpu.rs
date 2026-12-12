@@ -222,6 +222,9 @@ fn pkt4(reg: u32, count: u32) -> u32 {
 }
 
 struct Gpu3d {
+    /// The display buffers' physical addresses: tty 0's (0) and its twin (0 if none).
+    fb: [u64; 2],
+    seq: u32,
     ring_pa: u64,
     size: u32,
     wptr: u32,
@@ -232,7 +235,7 @@ impl Gpu3d {
         if cmd32(G3D_INFO) != G3D_MAGIC || mem_map(14, G3D_REGS_VA, true) != 0 || mem_map(30, G3D_RING_VA, true) != 0 {
             return None;
         }
-        Some(Gpu3d { ring_pa: cmd32(G3D_INFO + 4) as u64, wptr: cmd32(G3D_INFO + 8), size: cmd32(G3D_INFO + 12) })
+        Some(Gpu3d { fb: [cmd32(G3D_INFO + 16) as u64, cmd32(G3D_INFO + 20) as u64], seq: 0, ring_pa: cmd32(G3D_INFO + 4) as u64, wptr: cmd32(G3D_INFO + 8), size: cmd32(G3D_INFO + 12) })
     }
 
     /// What the GPU says about itself (debug windows: slot 12 the RBBM page, slot 13 the SMMU context bank): status words and the SMMU's fault registers.
@@ -294,7 +297,7 @@ impl Gpu3d {
 
     /// The 2D engine's solid fill (Mesa `fd6_clear_surface`, `emit_blit_setup`, `emit_blit_fini`): a rectangle of an RGBA8 linear surface at GPU address `dst`
     /// (rows `pitch` bytes apart) in `rgba` (bytes in memory order). Returns whether the CP read it all.
-    fn fill(&mut self, dst: u64, pitch: u32, (x, y, w, h): (u32, u32, u32, u32), rgba: [u8; 4], seq: u64) -> bool {
+    fn fill(&mut self, dst: u64, pitch: u32, (x, y, w, h): (u32, u32, u32, u32), rgba: [u8; 4]) -> bool {
         const FMT_8888_UNORM: u32 = 48;
         const R2D_UNORM8: u32 = 16;
         let blit_cntl = 0xF << 20 | FMT_8888_UNORM << 8 | R2D_UNORM8 << 24 | 1 << 7; // mask, colour format, ifmt, solid colour
@@ -320,7 +323,8 @@ impl Gpu3d {
                 }
             }
         }
-        let mark_at = dst - 4096 + 32; // (the scratch page before the surface: words 8, 10, 12, 14)
+        let scratch = self.ring_pa + self.size as u64 * 4;
+        let mark_at = scratch + 32; // (words 8, 10, 12, 14 of the scratch page)
         let mut k = Cmds { c: [0; 128], n: 0 };
         // flush and invalidate the colour and depth caches (the CCU), wait for the engine, set the CCU's layout (sysmem, 2 CCUs of 64 KiB)
         for ev in [25u32, 24] {
@@ -352,30 +356,69 @@ impl Gpu3d {
         k.reg(0x8E04, &[0x0410_0000]);
         k.mark(mark_at + 24, 0xD4);
         // the engine wrote through the colour cache (CCU): flush it to memory, then the GPU's other caches (events with a timestamp write a word when done)
-        let fence = dst - (dst & 0xFFF) - 4096 + 16; // (the scratch page before the surface)
+        let fence = scratch + 16;
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
         for (ev, at) in [(29u32, fence), (CACHE_FLUSH_TS, fence + 8)] {
             k.put(pkt7(CP_EVENT_WRITE, 4));
             k.put(ev);
             k.put(at as u32);
             k.put((at >> 32) as u32);
-            k.put(seq as u32);
+            k.put(seq);
         }
+        k.mark(scratch + 64, seq); // (the completion word `fill` waits for)
         let (c, n) = (k.c, k.n);
-        let marks = [m0, m1, m2];
-                let upto = match STEP {
-            1 => 0,
-            2 => marks[0],
-            3 => marks[1],
-            4 => marks[2],
-            _ => n,
-        };
-        println!("[gpu3d] fill: {} of {n} dwords go to the ring (step {STEP})", upto);
-        if upto == 0 {
-            return true;
+        let _ = (m0, m1, m2);
+        let w = self.submit(&c[..n]);
+        if !self.idle(w) {
+            return false;
         }
-        let w = self.submit(&c[..upto]);
-        println!("[gpu3d] fill: submitted, write pointer {w}");
-        self.idle(w)
+        // the completion mark lands after the GPU has run the blit and flushed its caches
+        let word = (va(G3D_RING_VA) + self.size as usize * 4 + 64) as *const u32;
+        let start = counter();
+        loop {
+            metallium_driver_rt::dma::flush(word as usize, 4);
+            // SAFETY: a word of the scratch page, inside slot 30's mapping.
+            if unsafe { read_volatile(word) } == seq {
+                return true;
+            }
+            if counter() - start > 1_920_000 {
+                return false;
+            }
+        }
+    }
+
+    /// Fill a rectangle of display buffer `buffer` (0 or `BACK_ID`; `fb` holds their physical addresses, which are also GPU addresses) with `argb` (0xAARRGGBB). The screen's rows are 4320 bytes
+    /// and the engine's pitch is in units of 64, so the even rows and the odd rows are filled separately as surfaces of 8640 bytes a row.
+    fn fill_rect(&mut self, buffer: usize, (x, y, w, h): (usize, usize, usize, usize), argb: u32) -> bool {
+        let pa = match buffer {
+            0 => self.fb[0],
+            BACK_ID => self.fb[1],
+            _ => 0,
+        };
+        let base = if buffer == BACK_ID { va(BACK_VA) } else { va(FB_VA) };
+        if pa == 0 || w == 0 || h == 0 || x + w > W || y + h > H {
+            return false;
+        }
+        // the CPU's cached copy of the rectangle must not hide, or later overwrite, what the GPU writes
+        for r in y..y + h {
+            metallium_driver_rt::dma::flush(base + (r * W + x) * 4, w * 4);
+        }
+        let [a, rr, g, b] = [(argb >> 24) as u8, (argb >> 16) as u8, (argb >> 8) as u8, argb as u8];
+        let mut ok = true;
+        for parity in 0..2 {
+            let r0 = y + (y + parity) % 2; // the first row of this parity at or below `y`
+            let r0 = if r0 % 2 == parity { r0 } else { r0 + 1 };
+            if r0 >= y + h {
+                continue;
+            }
+            let rows = (y + h - r0).div_ceil(2);
+            ok &= self.fill(pa + (r0 * W * 4) as u64, 2 * W as u32 * 4, (x as u32, 0, w as u32, rows as u32), [b, g, rr, a]);
+        }
+        for r in y..y + h {
+            metallium_driver_rt::dma::flush(base + (r * W + x) * 4, w * 4);
+        }
+        ok
     }
 
     /// A fence: flush the GPU's caches, then write `value` at `iova` (inside the scratch page after the ring).
@@ -420,7 +463,7 @@ pub fn gpu_driver() -> ! {
         // (the surface starts zeroed; the CPU's lines must not hide what the GPU writes)
         metallium_driver_rt::dma::flush(va(G3D_RING_VA) + surf_off, 65536);
         println!("[gpu3d] 2D fill test starting (surface at {surf:#x})");
-        let ok = g.fill(surf, SURF_PITCH, (8, 4, 32, 16), [0x11, 0x22, 0x33, 0xFF], 1);
+        let ok = g.fill(surf, SURF_PITCH, (8, 4, 32, 16), [0x11, 0x22, 0x33, 0xFF]);
         println!("[gpu3d] 2D fill: the CP {} the commands", if ok { "read" } else { "did NOT read" });
         let start = counter();
         let (mut inside, mut outside) = (0, 0);
@@ -452,6 +495,24 @@ pub fn gpu_driver() -> ! {
         g.report("after the fill");
         println!("[gpu3d] 2D fill: marks after the CCU layout {:#x}, the setup {:#x}, the markers {:#x}, the blit {:#x} (wanted 0xa1, 0xb2, 0xc3, 0xd4); CCU-flush fence {:#x}, cache-flush fence {:#x}; {count} non-zero words in the surface, first at byte {}", scratch_word(32), scratch_word(40), scratch_word(48), scratch_word(56), scratch_word(16), scratch_word(24), first as isize);
         println!("[gpu3d] 2D fill {}: pixel inside {inside:#x} (wanted 0xff332211), outside {outside:#x} (wanted 0), ring read {} of {}", if ok && inside == 0xFF33_2211 && outside == 0 { "ok" } else { "FAILED" }, g.reg(CP_RB_RPTR), g.wptr);
+    }
+    // a rectangle of the real display buffer, through `fill_rect` (odd and even rows, an odd first row)
+    if let Some(g) = g3d.as_mut() {
+        let at = |x: usize, y: usize| (va(FB_VA) + (y * W + x) * 4) as *const u32;
+        let (rx, ry, rw, rh) = (100, 101, 200, 50);
+        let colour = 0xFF33_6699u32;
+        // SAFETY: pixels inside the 1080x2340 buffer mapped in `init`.
+        let before = unsafe { [read_volatile(at(rx - 1, ry + 5)), read_volatile(at(rx + rw, ry + 5)), read_volatile(at(rx + 5, ry - 1)), read_volatile(at(rx + 5, ry + rh))] };
+        let ok = g.fill_rect(0, (rx, ry, rw, rh), colour);
+        // SAFETY: as above.
+        let (inside, outside) = unsafe {
+            let ins = [read_volatile(at(rx, ry)), read_volatile(at(rx + rw - 1, ry + rh - 1)), read_volatile(at(rx + 7, ry + 1)), read_volatile(at(rx + 7, ry + 2))];
+            let out = [read_volatile(at(rx - 1, ry + 5)), read_volatile(at(rx + rw, ry + 5)), read_volatile(at(rx + 5, ry - 1)), read_volatile(at(rx + 5, ry + rh))];
+            (ins, out)
+        };
+        let good = ok && inside.iter().all(|&p| p == colour) && outside == before;
+        println!("[gpu3d] display-buffer fill {}: inside {inside:x?} (wanted {colour:#x}), outside {outside:x?} (was {before:x?})", if good { "ok" } else { "FAILED" });
+        g.report("after the display-buffer fill");
     }
     // which buffer a task is bound to (`GPU_BIND`): its presents go to that buffer whatever they name
     let mut bound = [(u16::MAX, 0u8); 8];
@@ -579,6 +640,11 @@ pub fn gpu_driver() -> ! {
                 } else {
                     reply([1, 0, 0]);
                 }
+            }
+            GPU_FILL => {
+                let r = unpack(m.w[1]);
+                let done = valid(&r) && g3d.as_mut().is_some_and(|g| g.fill_rect(buffer, r, m.w[2] as u32));
+                reply([if done { 0 } else { 1 }, 0, 0]);
             }
             GPU_HELLO => {
                 reply(if m.w[1] == crate::proto::gpu::VERSION as u64 { [0, crate::proto::gpu::VERSION as u64, 0] } else { [crate::proto::HELLO_VERSION, crate::proto::gpu::VERSION as u64, 0] });

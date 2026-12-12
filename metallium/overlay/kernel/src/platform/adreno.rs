@@ -672,7 +672,14 @@ static KEEP: AtomicBool = AtomicBool::new(false);
 static RING_PA: AtomicUsize = AtomicUsize::new(0);
 static WPTR: AtomicUsize = AtomicUsize::new(0);
 
-pub fn service() -> Result<Gpu, &'static str> {
+/// Memory the GPU may also reach (the display's buffers): (physical address, length), mapped one to one in its context bank.
+static EXTRA: [AtomicUsize; 8] = [const { AtomicUsize::new(0) }; 8];
+
+pub fn service(extra: &[(usize, usize)]) -> Result<Gpu, &'static str> {
+    for (i, &(pa, len)) in extra.iter().take(4).enumerate() {
+        EXTRA[2 * i].store(pa, Ordering::Relaxed);
+        EXTRA[2 * i + 1].store(len, Ordering::Relaxed);
+    }
     KEEP.store(true, Ordering::Relaxed);
     probe()?;
     match RING_PA.load(Ordering::Relaxed) {
@@ -727,7 +734,26 @@ fn stage4b() -> Result<(), &'static str> {
     }
     crate::cache::clean(pa, total * 4096);
     // the GPU's stream 0 (user), through its own context bank 0
-    smmu_bank(0, &[(0, 0)], &[sqe, ring, pa + total * 4096 - 1])?;
+    let mut blocks = [0usize; 32];
+    let mut n = 0;
+    for a in [sqe, ring, pa + total * 4096 - 1] {
+        blocks[n] = a;
+        n += 1;
+    }
+    for i in 0..4 {
+        let (at, len) = (EXTRA[2 * i].load(Ordering::Relaxed), EXTRA[2 * i + 1].load(Ordering::Relaxed));
+        let mut a = at;
+        while len != 0 && a < at + len && n < blocks.len() {
+            blocks[n] = a;
+            n += 1;
+            a += 2 << 20;
+        }
+        if len != 0 && n < blocks.len() {
+            blocks[n] = at + len - 1;
+            n += 1;
+        }
+    }
+    smmu_bank(0, &[(0, 0)], &blocks[..n])?;
     // a6xx hw_init, the parts a command needs
     for reg in [0x842usize, 0xC01, 0x8601, 0x8E05, 0x9E01, 0xBE05, 0xA601, 0x9601, 0xE00, 0xAE01, 0xB601, 0xF810] {
         gpu_w(reg, 1); // 64-bit addressing for every block
