@@ -204,34 +204,7 @@ const PERF_HIGH: u32 = 7;
 const PERF_IDLE_TICKS: u64 = 1_920_000;
 const CP_RB_RPTR: usize = 0x18;
 const CP_RB_WPTR: usize = 0x1C;
-const CP_EVENT_WRITE: u32 = 70;
-const CACHE_FLUSH_TS: u32 = 4;
-const CP_WAIT_FOR_IDLE: u32 = 38;
-/// Debug (`FAJITA_GPU2D=<n>`): how much of the fill's command list is sent (1 none: only the memory side is exercised, 2 the cache events and the CCU layout, 3 the blit's setup,
-/// 4 the end markers and the blit-mode switch, 5 and up all of it). A hung GPU can reset the phone without a log, so a step at a time.
-const STEP: u32 = match option_env!("FAJITA_GPU2D") {
-    Some(s) => (s.as_bytes()[0] - b'0') as u32,
-    None => 5,
-};
-const CP_BLIT: u32 = 44;
-
-/// The CP's packet header: opcode and dword count, each with its odd-parity bit (`pkt7_hdr`).
-fn pkt7(opcode: u32, count: u32) -> u32 {
-    let parity = |v: u32| !v.count_ones() & 1;
-    0x7000_0000 | count & 0x3FFF | parity(count) << 15 | (opcode & 0x7F) << 16 | parity(opcode) << 23
-}
-
-/// A register write packet: `count` values for the registers from `reg`.
-fn pkt4(reg: u32, count: u32) -> u32 {
-    let parity = |v: u32| !v.count_ones() & 1;
-    0x4000_0000 | count | parity(count) << 7 | (reg & 0x3FFFF) << 8 | parity(reg) << 27
-}
-
-/// The engine ignores the low 6 bits of a surface's address: round it down and say how many pixels (4 bytes) the surface's x origin moves.
-fn align64(addr: u64) -> (u64, u32) {
-    (addr & !63, (addr & 63) as u32 / 4)
-}
-
+use metallium_a6xx as a6xx;
 struct Gpu3d {
     /// The display buffers' physical addresses: tty 0's (0) and its twin (0 if none).
     fb: [u64; 2],
@@ -335,7 +308,7 @@ impl Gpu3d {
         if self.wptr + n > self.size {
             let pad = self.size - self.wptr; // (one NOP packet filling up to the end)
             // SAFETY: indices below `size` dwords, inside the ring mapped in `init`.
-            unsafe { write_volatile(ring.add(self.wptr as usize), pkt7(16, pad - 1)) };
+            unsafe { write_volatile(ring.add(self.wptr as usize), a6xx::pkt7(a6xx::op::CP_NOP, pad - 1)) };
             for i in 1..pad {
                 unsafe { write_volatile(ring.add((self.wptr + i) as usize), 0) };
             }
@@ -363,110 +336,23 @@ impl Gpu3d {
         true
     }
 
-    /// The 2D engine's solid fill (Mesa `fd6_clear_surface`, `emit_blit_setup`, `emit_blit_fini`): a rectangle of an RGBA8 linear surface at GPU address `dst`
-    /// (rows `pitch` bytes apart) in `rgba` (bytes in memory order). Returns whether the CP read it all.
-    fn fill(&mut self, dst: u64, pitch: u32, rect: (u32, u32, u32, u32), rgba: [u8; 4]) -> bool {
-        self.blit2d(dst, pitch, rect, Some(rgba), None)
-    }
-
-    /// The 2D engine's copy (Mesa `emit_blit_texture`): the rectangle `(sx, sy)` of the surface at `src` (same pitch) to `rect` of the one at `dst`, same size, no scaling.
-    fn copy(&mut self, dst: u64, pitch: u32, rect: (u32, u32, u32, u32), src: u64, (sx, sy): (u32, u32)) -> bool {
-        self.blit2d(dst, pitch, rect, None, Some((src, sx, sy)))
-    }
-
-    /// One 2D-engine operation: a solid fill (`solid`) or a copy from `src` = (address, x, y), into the rectangle `(x, y, w, h)` of the surface at `dst`.
-    fn blit2d(&mut self, dst: u64, pitch: u32, (x, y, w, h): (u32, u32, u32, u32), solid: Option<[u8; 4]>, src: Option<(u64, u32, u32)>) -> bool {
-        const FMT_8888_UNORM: u32 = 48;
-        const R2D_UNORM8: u32 = 16;
-        let blit_cntl = 0xF << 20 | FMT_8888_UNORM << 8 | R2D_UNORM8 << 24 | if solid.is_some() { 1 << 7 } else { 0 }; // mask, colour format, ifmt, solid colour
-        let rgba = solid.unwrap_or([0; 4]);
-        struct Cmds {
-            c: [u32; 128],
-            n: usize,
-        }
-        impl Cmds {
-            fn put(&mut self, v: u32) {
-                self.c[self.n] = v;
-                self.n += 1;
-            }
-            /// A progress mark: the CP writes `v` at GPU address `at` once everything before it has run.
-            fn mark(&mut self, at: u64, v: u32) {
-                for w in [pkt7(CP_EVENT_WRITE, 4), CACHE_FLUSH_TS, at as u32, (at >> 32) as u32, v] {
-                    self.put(w);
-                }
-            }
-            fn reg(&mut self, reg: u32, vals: &[u32]) {
-                self.put(pkt4(reg, vals.len() as u32));
-                for &v in vals {
-                    self.put(v);
-                }
-            }
-        }
-        let scratch = self.ring_pa + self.size as u64 * 4;
-        let mark_at = scratch + 32; // (words 8, 10, 12, 14 of the scratch page)
-        let mut k = Cmds { c: [0; 128], n: 0 };
-        // flush and invalidate the colour and depth caches (the CCU), wait for the engine, set the CCU's layout (sysmem, 2 CCUs of 64 KiB)
-        for ev in [25u32, 24] {
-            k.put(pkt7(CP_EVENT_WRITE, 1));
-            k.put(ev);
-        }
-        if src.is_some() {
-            k.put(pkt7(CP_EVENT_WRITE, 1));
-            k.put(49); // CACHE_INVALIDATE: the texture cache must not hold the source's old contents
-        }
-        k.put(pkt7(CP_WAIT_FOR_IDLE, 0));
-        k.reg(0x8E07, &[0x1000_0000]); // RB_CCU_CNTL: colour cache at 128 KiB, full size
-        k.mark(mark_at, 0xA1);
-        let m0 = k.n;
-        k.reg(0x8405, &[x | y << 16, (x + w - 1) | (y + h - 1) << 16]); // GRAS_2D_DST_TL, _BR
-        if let Some((_, sx, sy)) = src {
-            k.reg(0x8401, &[sx << 8, (sx + w - 1) << 8, sy << 8, (sy + h - 1) << 8]); // GRAS_2D_SRC_TL_X, BR_X, TL_Y, BR_Y
-        }
-        if solid.is_some() {
-            k.reg(0x8C2C, &[rgba[0] as u32, rgba[1] as u32, rgba[2] as u32, rgba[3] as u32]); // RB_2D_SRC_SOLID_C0..3
-        }
-        k.reg(0x8C00, &[blit_cntl]); // RB_2D_BLIT_CNTL
-        k.reg(0x8400, &[blit_cntl]); // GRAS_2D_BLIT_CNTL
-        k.reg(0xACC0, &[1 | FMT_8888_UNORM << 3 | 0xF << 12]); // SP_2D_DST_FORMAT: normalised, format, mask
-        k.reg(0x8C01, &[0]); // RB_2D_UNKNOWN_8C01
-        if let Some((sa, _, sy)) = src {
-            // SP_PS_2D_SRC_INFO (format, "unk20", "unk22"), _SIZE (width, height), _SRC (64 bit), _PITCH (in units of 64 bytes, from bit 9)
-            k.reg(0xB4C0, &[FMT_8888_UNORM | 1 << 20 | 1 << 22, pitch / 4 | (sy + h) << 15, sa as u32, (sa >> 32) as u32, (pitch >> 6) << 9]);
-        }
-        k.reg(0x8C17, &[FMT_8888_UNORM, dst as u32, (dst >> 32) as u32, pitch >> 6]); // (the pitch in units of 64 bytes) // RB_2D_DST_INFO, RB_2D_DST (64 bit), RB_2D_DST_PITCH
-        k.mark(mark_at + 8, 0xB2);
-        let m1 = k.n;
-        k.put(pkt7(CP_EVENT_WRITE, 1));
-        k.put(63); // LABEL
-        k.put(pkt7(CP_WAIT_FOR_IDLE, 0));
-        k.reg(0x8E04, &[0x0510_0000]); // RB_DBG_ECO_CNTL for blits (a630)
-        k.mark(mark_at + 16, 0xC3);
-        let m2 = k.n;
-        k.put(pkt7(CP_BLIT, 1));
-        k.put(3); // BLIT_OP_SCALE
-        k.put(pkt7(CP_WAIT_FOR_IDLE, 0));
-        k.reg(0x8E04, &[0x0410_0000]);
-        k.mark(mark_at + 24, 0xD4);
-        // the engine wrote through the colour cache (CCU): flush it to memory, then the GPU's other caches (events with a timestamp write a word when done)
-        let fence = scratch + 16;
+    /// Build a command list with `build` (given the scratch page for its fences and a fresh sequence number), put it on the ring and wait until the GPU says it is done: the
+    /// completion word `metallium_a6xx` ends every list with.
+    fn run(&mut self, build: impl FnOnce(&mut a6xx::CmdBuf<96>, &a6xx::Scratch, u32) -> Result<(), a6xx::Error>) -> bool {
+        let scratch = a6xx::Scratch { addr: self.ring_pa + self.size as u64 * 4 };
         self.seq = self.seq.wrapping_add(1);
         let seq = self.seq;
-        for (ev, at) in [(29u32, fence), (CACHE_FLUSH_TS, fence + 8)] {
-            k.put(pkt7(CP_EVENT_WRITE, 4));
-            k.put(ev);
-            k.put(at as u32);
-            k.put((at >> 32) as u32);
-            k.put(seq);
+        let mut c = a6xx::CmdBuf::<96>::new();
+        if build(&mut c, &scratch, seq).is_err() {
+            return false;
         }
-        k.mark(scratch + 64, seq); // (the completion word `fill` waits for)
-        let (c, n) = (k.c, k.n);
-        let _ = (m0, m1, m2);
-        let w = self.submit(&c[..n]);
+        let Ok(words) = c.words() else { return false };
+        let w = self.submit(words);
         if !self.idle(w) {
             return false;
         }
-        // the completion mark lands after the GPU has run the blit and flushed its caches
-        let word = (va(G3D_RING_VA) + self.size as usize * 4 + 64) as *const u32;
+        // the completion word lands after the GPU has run the operation and flushed its caches
+        let word = (va(G3D_RING_VA) + self.size as usize * 4 + a6xx::COMPLETION_OFFSET as usize) as *const u32;
         let start = counter();
         loop {
             metallium_driver_rt::dma::flush(word as usize, 4);
@@ -478,6 +364,16 @@ impl Gpu3d {
                 return false;
             }
         }
+    }
+
+    /// The 2D engine's solid fill of `rect` of `dst`, in `rgba` (bytes in memory order).
+    fn fill(&mut self, dst: a6xx::Surface, rect: a6xx::Rect, rgba: [u8; 4]) -> bool {
+        self.run(|c, s, q| a6xx::fill(c, s, q, &dst, rect, rgba))
+    }
+
+    /// The 2D engine's copy of the rectangle at `src_xy` of `src` to `rect` of `dst`.
+    fn copy(&mut self, dst: a6xx::Surface, rect: a6xx::Rect, src: a6xx::Surface, src_xy: (u32, u32)) -> bool {
+        self.run(|c, s, q| a6xx::copy(c, s, q, &dst, rect, &src, src_xy))
     }
 
     /// Fill a rectangle of display buffer `buffer` (0 or `BACK_ID`; `fb` holds their physical addresses, which are also GPU addresses) with `argb` (0xAARRGGBB). The screen's rows are 4320 bytes
@@ -501,15 +397,13 @@ impl Gpu3d {
         let [a, rr, g, b] = [(argb >> 24) as u8, (argb >> 16) as u8, (argb >> 8) as u8, argb as u8];
         let t1 = counter();
         let mut ok = true;
-        for parity in 0..2 {
-            let r0 = y + (y + parity) % 2; // the first row of this parity at or below `y`
-            let r0 = if r0 % 2 == parity { r0 } else { r0 + 1 };
-            if r0 >= y + h {
-                continue;
+        match a6xx::row_groups(pa, (W * 4) as u32, y as u32, h as u32) {
+            Ok(groups) => {
+                for gr in groups.iter().flatten() {
+                    ok &= self.fill(gr.surface, a6xx::Rect { x: x as u32 + gr.x_off, y: 0, w: w as u32, h: gr.rows }, [b, g, rr, a]);
+                }
             }
-            let rows = (y + h - r0).div_ceil(2);
-            let (base, off) = align64(pa + (r0 * W * 4) as u64);
-            ok &= self.fill(base, 2 * W as u32 * 4, (x as u32 + off, 0, w as u32, rows as u32), [b, g, rr, a]);
+            Err(_) => ok = false,
         }
         let t2 = counter();
         for r in y..y + h {
@@ -546,14 +440,15 @@ impl Gpu3d {
         }
         let t1 = counter();
         let mut ok = true;
-        for g in 0..2 {
-            if h <= g {
-                continue;
+        match (a6xx::row_groups(spa, (W * 4) as u32, sy as u32, h as u32), a6xx::row_groups(dpa, (W * 4) as u32, dy as u32, h as u32)) {
+            (Ok(sg), Ok(dg)) => {
+                for (s, d) in sg.iter().zip(dg.iter()) {
+                    if let (Some(s), Some(d)) = (s, d) {
+                        ok &= self.copy(d.surface, a6xx::Rect { x: dx as u32 + d.x_off, y: 0, w: w as u32, h: d.rows }, s.surface, (sx as u32 + s.x_off, 0));
+                    }
+                }
             }
-            let rows = (h - g).div_ceil(2);
-            let (dbase, doff) = align64(dpa + ((dy + g) * W * 4) as u64);
-            let (sbase, soff) = align64(spa + ((sy + g) * W * 4) as u64);
-            ok &= self.copy(dbase, 2 * W as u32 * 4, (dx as u32 + doff, 0, w as u32, rows as u32), sbase, (sx as u32 + soff, 0));
+            _ => ok = false,
         }
         let t2 = counter();
         for r in 0..h {
@@ -567,7 +462,10 @@ impl Gpu3d {
 
     /// A fence: flush the GPU's caches, then write `value` at `iova` (inside the scratch page after the ring).
     fn fence(&mut self, iova: u64, value: u32) -> bool {
-        let w = self.submit(&[pkt7(CP_EVENT_WRITE, 4), CACHE_FLUSH_TS, iova as u32, (iova >> 32) as u32, value]);
+        let mut c = a6xx::CmdBuf::<8>::new();
+        c.event_ts(a6xx::event::CACHE_FLUSH_TS, iova, value);
+        let Ok(words) = c.words() else { return false };
+        let w = self.submit(words);
         self.idle(w)
     }
 }
@@ -607,7 +505,7 @@ pub fn gpu_driver() -> ! {
         // (the surface starts zeroed; the CPU's lines must not hide what the GPU writes)
         metallium_driver_rt::dma::flush(va(G3D_RING_VA) + surf_off, 65536);
         println!("[gpu3d] 2D fill test starting (surface at {surf:#x})");
-        let ok = g.fill(surf, SURF_PITCH, (8, 4, 32, 16), [0x11, 0x22, 0x33, 0xFF]);
+        let ok = g.fill(a6xx::Surface { addr: surf, pitch: SURF_PITCH }, a6xx::Rect { x: 8, y: 4, w: 32, h: 16 }, [0x11, 0x22, 0x33, 0xFF]);
         println!("[gpu3d] 2D fill: the CP {} the commands", if ok { "read" } else { "did NOT read" });
         let start = counter();
         let (mut inside, mut outside) = (0, 0);
@@ -637,7 +535,7 @@ pub fn gpu_driver() -> ! {
             }
         }
         g.report("after the fill");
-        println!("[gpu3d] 2D fill: marks after the CCU layout {:#x}, the setup {:#x}, the markers {:#x}, the blit {:#x} (wanted 0xa1, 0xb2, 0xc3, 0xd4); CCU-flush fence {:#x}, cache-flush fence {:#x}; {count} non-zero words in the surface, first at byte {}", scratch_word(32), scratch_word(40), scratch_word(48), scratch_word(56), scratch_word(16), scratch_word(24), first as isize);
+        println!("[gpu3d] 2D fill: CCU-flush fence {:#x}, cache-flush fence {:#x}, completion word {:#x}; {count} non-zero words in the surface, first at byte {}", scratch_word(16), scratch_word(24), scratch_word(a6xx::COMPLETION_OFFSET as usize), first as isize);
         println!("[gpu3d] 2D fill {}: pixel inside {inside:#x} (wanted 0xff332211), outside {outside:#x} (wanted 0), ring read {} of {}", if ok && inside == 0xFF33_2211 && outside == 0 { "ok" } else { "FAILED" }, g.reg(CP_RB_RPTR), g.wptr);
     }
     // a rectangle of the real display buffer, through `fill_rect` (odd and even rows, an odd first row)

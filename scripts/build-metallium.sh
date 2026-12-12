@@ -127,6 +127,12 @@ for part in kernel user; do
     sed -i "s#path = \"\.\./#path = \"$GENERAL/$part/../#g" "$STAGE/$part/Cargo.toml"
     grep -q '^\[workspace\]' "$STAGE/$part/Cargo.toml" || printf '\n[workspace]\n' >> "$STAGE/$part/Cargo.toml"
 done
+# the Adreno command-stream crate (MIT/Apache, in the graphics repository next to this one): the display driver builds its GPU commands with it
+GFX="${METALLIUM_GRAPHICS:-$HERE/../Metallium-graphics}"
+if [ -d "$GFX/crates/metallium-a6xx" ]; then
+    GFX="$(cd "$GFX" && pwd)"
+    sed -i "/^metallium-surface = /a metallium-a6xx = { path = \"$GFX/crates/metallium-a6xx\" }" "$STAGE/user/Cargo.toml"
+fi
 # the general tree's sibling repositories, if they are checked out somewhere else than next to it
 [ -n "${METALLIUM_NET:-}" ] && sed -i "s#path = \"[^\"]*/Metallium-networking#path = \"$(cd "$METALLIUM_NET" && pwd)#" "$STAGE/user/Cargo.toml"
 [ -n "${METALLIUM_ENTROPY:-}" ] && sed -i "s#path = \"[^\"]*/Metallium-entropy#path = \"$(cd "$METALLIUM_ENTROPY" && pwd)#" "$STAGE/user/Cargo.toml"
