@@ -560,6 +560,9 @@ pub const OBJ_GPU3D_RING: u16 = 55;
 /// Debug windows (slots 12, 13): the GPU's first register page (RBBM) and its SMMU context bank 0 (fault status).
 pub const OBJ_GPU3D_RBBM: u16 = 56;
 pub const OBJ_GPU3D_CB0: u16 = 57;
+/// The GMU's registers the driver uses to lower and raise the GPU's performance level (slots 24 and 25): the page with the DCVS words, and the one with the interrupt words.
+pub const OBJ_GPU3D_GMU_DCVS: u16 = 58;
+pub const OBJ_GPU3D_GMU_INTR: u16 = 59;
 pub const GPU3D_INFO: usize = 0x140;
 pub const GPU3D_MAGIC: u32 = 0x4433_5047;
 
@@ -569,6 +572,8 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
         grant(30, Kind::Memory, OBJ_GPU3D_RING, R_MAP | R_WRITE | R_INFO);
         grant(12, Kind::Memory, OBJ_GPU3D_RBBM, R_MAP | R_WRITE | R_INFO);
         grant(13, Kind::Memory, OBJ_GPU3D_CB0, R_MAP | R_WRITE | R_INFO);
+        grant(24, Kind::Memory, OBJ_GPU3D_GMU_DCVS, R_MAP | R_WRITE | R_INFO);
+        grant(25, Kind::Memory, OBJ_GPU3D_GMU_INTR, R_MAP | R_WRITE | R_INFO);
     }
     if role == 14 {
         grant(12, Kind::Memory, OBJ_TOUCH_I2C, R_MAP | R_WRITE | R_INFO);
@@ -615,6 +620,8 @@ fn gpu3d() {
             set(OBJ_GPU3D_REGS, ObjKind::Mmio, adreno::REGS_PAGE, 1, 0);
             set(OBJ_GPU3D_RBBM, ObjKind::Mmio, 0x0500_0000, 1, 0);
             set(OBJ_GPU3D_CB0, ObjKind::Mmio, adreno::CB0_PAGE, 1, 0);
+            set(OBJ_GPU3D_GMU_DCVS, ObjKind::Mmio, 0x0507_2000, 1, 0);
+            set(OBJ_GPU3D_GMU_INTR, ObjKind::Mmio, 0x0507_E000, 1, 0);
             set(OBJ_GPU3D_RING, ObjKind::Dma, g.ring, pages, 0);
             for (i, v) in [GPU3D_MAGIC, g.ring as u32, g.wptr, adreno::RING_DWORDS, fb0 as u32, twin as u32].iter().enumerate() {
                 // SAFETY: the display driver's command page (a RAM frame the kernel allocated in `display`); the words lie at `GPU3D_INFO`.. inside it.

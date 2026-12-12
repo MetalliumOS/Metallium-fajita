@@ -196,6 +196,12 @@ const G3D_REGS_VA: usize = 0x8024_0000;
 const G3D_RING_VA: usize = 0x8030_0000;
 const G3D_RBBM_VA: usize = 0x8026_0000;
 const G3D_CB0_VA: usize = 0x8028_0000;
+const G3D_GMU_DCVS_VA: usize = 0x802A_0000;
+const G3D_GMU_INTR_VA: usize = 0x802C_0000;
+/// GPU performance levels (indexes into the GMU's frequency table: 1 is 257 MHz, 7 is 710 MHz) and how long the GPU may sit unused at the high one (100 ms in counter ticks).
+const PERF_LOW: u32 = 1;
+const PERF_HIGH: u32 = 7;
+const PERF_IDLE_TICKS: u64 = 1_920_000;
 const CP_RB_RPTR: usize = 0x18;
 const CP_RB_WPTR: usize = 0x1C;
 const CP_EVENT_WRITE: u32 = 70;
@@ -230,6 +236,10 @@ struct Gpu3d {
     /// The display buffers' physical addresses: tty 0's (0) and its twin (0 if none).
     fb: [u64; 2],
     seq: u32,
+    /// Whether the GPU is at `PERF_HIGH`, and when it was last used.
+    high: bool,
+    last_use: u64,
+    switches: u32,
     /// Debug: microseconds spent in cache maintenance and in the GPU (submit to fence) by `fill_rect`.
     t_cache: u64,
     t_gpu: u64,
@@ -240,10 +250,60 @@ struct Gpu3d {
 
 impl Gpu3d {
     fn init() -> Option<Gpu3d> {
-        if cmd32(G3D_INFO) != G3D_MAGIC || mem_map(14, G3D_REGS_VA, true) != 0 || mem_map(30, G3D_RING_VA, true) != 0 {
+        if cmd32(G3D_INFO) != G3D_MAGIC || mem_map(14, G3D_REGS_VA, true) != 0 || mem_map(30, G3D_RING_VA, true) != 0 || mem_map(24, G3D_GMU_DCVS_VA, true) != 0 || mem_map(25, G3D_GMU_INTR_VA, true) != 0 {
             return None;
         }
-        Some(Gpu3d { fb: [cmd32(G3D_INFO + 16) as u64, cmd32(G3D_INFO + 20) as u64], seq: 0, t_cache: 0, t_gpu: 0, ring_pa: cmd32(G3D_INFO + 4) as u64, wptr: cmd32(G3D_INFO + 8), size: cmd32(G3D_INFO + 12) })
+        Some(Gpu3d { fb: [cmd32(G3D_INFO + 16) as u64, cmd32(G3D_INFO + 20) as u64], seq: 0, high: true, last_use: counter(), switches: 0, t_cache: 0, t_gpu: 0, ring_pa: cmd32(G3D_INFO + 4) as u64, wptr: cmd32(G3D_INFO + 8), size: cmd32(G3D_INFO + 12) })
+    }
+
+    /// Ask the GMU for performance level `index` (`a6xx_gmu_set_freq`, legacy GMU: the DCVS words, then the out-of-band request bit 23, acknowledged in bit 31 of the interrupt
+    /// status and cleared by writing bit 31). Returns whether it was acknowledged within 10 ms.
+    fn set_perf(&mut self, index: u32) -> bool {
+        let rd = |base: usize, off: usize| {
+            // SAFETY: the GMU register pages mapped in `init`; the offsets are words inside them.
+            unsafe { read_volatile((va(base) + off) as *const u32) }
+        };
+        let wr = |base: usize, off: usize, v: u32| {
+            // SAFETY: as above.
+            unsafe { write_volatile((va(base) + off) as *mut u32, v) }
+        };
+        // (GMU register numbers 0x1CBFC.. are at byte 0x72FF0.. from the GPU's base: the DCVS page holds them at 0xFF0; the interrupt words 0x1F991, 0x1F992, 0x1F994 at 0x644, 0x648, 0x650 of the other)
+        wr(G3D_GMU_DCVS_VA, 0xFF0, 0); // GMU_DCVS_ACK_OPTION
+        wr(G3D_GMU_DCVS_VA, 0xFF4, 3 << 28 | index); // GMU_DCVS_PERF_SETTING
+        wr(G3D_GMU_DCVS_VA, 0xFF8, 0xFF); // GMU_DCVS_BW_SETTING: the firmware chooses
+        wr(G3D_GMU_INTR_VA, 0x650, 1 << 23); // GMU_HOST2GMU_INTR_SET: DCVS_SET
+        let start = counter();
+        let mut ok = false;
+        while counter() - start < 192_000 {
+            if rd(G3D_GMU_INTR_VA, 0x648) & 1 << 31 != 0 {
+                ok = true;
+                break;
+            }
+        }
+        wr(G3D_GMU_INTR_VA, 0x644, 1 << 31); // GMU_GMU2HOST_INTR_CLR
+        wr(G3D_GMU_INTR_VA, 0x650, 1 << 31); // clear the request
+        let ret = rd(G3D_GMU_DCVS_VA, 0xFFC); // GMU_DCVS_RETURN
+        if self.switches < 6 {
+            println!("[gpu3d] performance level {index}: {} in {} us, GMU answers {ret}", if ok { "acknowledged" } else { "NOT acknowledged" }, (counter() - start) / 19);
+        }
+        self.switches += 1;
+        ok
+    }
+
+    /// Before GPU work: back to the high level if it was lowered.
+    fn wake(&mut self) {
+        if !self.high && self.set_perf(PERF_HIGH) {
+            self.high = true;
+        }
+        self.last_use = counter();
+    }
+
+    /// After a while without GPU work, lower the level. Returns whether it is lowered (or already was).
+    fn doze(&mut self) -> bool {
+        if self.high && counter() - self.last_use > PERF_IDLE_TICKS && self.set_perf(PERF_LOW) {
+            self.high = false;
+        }
+        !self.high
     }
 
     /// What the GPU says about itself (debug windows: slot 12 the RBBM page, slot 13 the SMMU context bank): status words and the SMMU's fault registers.
@@ -432,6 +492,7 @@ impl Gpu3d {
         if pa == 0 || w == 0 || h == 0 || x + w > W || y + h > H {
             return false;
         }
+        self.wake();
         // the CPU's cached copy of the rectangle must not hide, or later overwrite, what the GPU writes
         let t0 = counter();
         for r in y..y + h {
@@ -456,6 +517,7 @@ impl Gpu3d {
         }
         self.t_cache += (t1 - t0 + counter() - t2) / 19;
         self.t_gpu += (t2 - t1) / 19;
+        self.last_use = counter();
         ok
     }
 
@@ -474,6 +536,7 @@ impl Gpu3d {
         if sbuf == dbuf && sx < dx + w && dx < sx + w && sy < dy + h && dy < sy + h {
             return false;
         }
+        self.wake();
         let va_of = |b: usize| if b == BACK_ID { va(BACK_VA) } else { va(FB_VA) };
         // the GPU reads what the CPU wrote (write it back) and writes where the CPU may hold lines (drop them)
         let t0 = counter();
@@ -498,6 +561,7 @@ impl Gpu3d {
         }
         self.t_cache += (t1 - t0 + counter() - t2) / 19;
         self.t_gpu += (t2 - t1) / 19;
+        self.last_use = counter();
         ok
     }
 
@@ -631,6 +695,22 @@ pub fn gpu_driver() -> ! {
             let cpu = (counter() - t1) / 19;
             println!("[gpu3d] copy {name}: GPU {gpu} us (cache work {} us, GPU {} us; {}), CPU {cpu} us (cached stores, not yet written back)", g.t_cache, g.t_gpu, if ok { "ok" } else { "FAILED" });
         }
+        // the idle governor: lower the level, then time a full-screen fill (which raises it again first), and one more at the high level
+        {
+            let lowered = g.set_perf(PERF_LOW);
+            // (for the measurement: a fill that stays at the low level, by telling the driver the level is high so that `wake` leaves it)
+            g.high = true;
+            (g.t_cache, g.t_gpu) = (0, 0);
+            let ok = g.fill_rect(0, (0, 0, W, H), 0xFF20_4060);
+            println!("[gpu3d] full-screen fill staying at the low level: GPU {} us ({})", g.t_gpu, if ok { "ok" } else { "FAILED" });
+            g.high = !lowered;
+            for pass in 0..2 {
+                (g.t_cache, g.t_gpu) = (0, 0);
+                let t0 = counter();
+                let ok = g.fill_rect(0, (0, 0, W, H), 0xFF20_4060);
+                println!("[gpu3d] full-screen fill, {}: {} us in all (cache work {} us, GPU {} us; {})", if pass == 0 { "from the low level (includes raising it)" } else { "at the high level" }, (counter() - t0) / 19, g.t_cache, g.t_gpu, if ok { "ok" } else { "FAILED" });
+            }
+        }
         // how fast: a whole screen, and a small rectangle, by the GPU and by the CPU (microseconds)
         for (name, (w, h)) in [("full screen", (W, H)), ("540x400", (540, 400)), ("100x40", (100, 40))] {
             (g.t_cache, g.t_gpu) = (0, 0);
@@ -654,7 +734,17 @@ pub fn gpu_driver() -> ! {
     // the fence the presenting task asked for (`GPU_FENCE`, a slot of this task's table; 0: none) and how many async presents have been taken
     let (mut fence, mut frames) = (0u64, 0u64);
     loop {
-        let m = recv(0);
+        // while the GPU is at its high level, look for requests without blocking so that it can be lowered when unused for a while; otherwise sleep in `recv`
+        let m = loop {
+            match g3d.as_mut().filter(|g| g.high) {
+                Some(g) => match try_recv(0) {
+                    Some(m) => break m,
+                    None if g.doze() => {}
+                    None => sleep_us(5000),
+                },
+                None => break recv(0),
+            }
+        };
         let (op, mut buffer) = (m.w[0] & 0xFF, (m.w[0] >> BUFFER_SHIFT) as usize & 0xFF);
         if let Some(b) = bound.iter().find(|b| b.0 as u64 == m.sender) {
             buffer = b.1 as usize;
