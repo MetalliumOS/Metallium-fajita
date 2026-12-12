@@ -86,6 +86,40 @@ pub fn address(name: &[u8]) -> Option<u32> {
     None
 }
 
+/// The auxiliary data of resource `name` in the command database (`cmd_db_read_aux_data`): up to `out.len()` little-endian 16-bit words (the ARC
+/// level lists of "cx.lvl", "gfx.lvl", "mx.lvl"). Returns how many the database holds (0 if the resource is not there).
+pub fn aux_u16(name: &[u8], out: &mut [u16]) -> usize {
+    if name.len() > 8 || [byte(CMD_DB + 4), byte(CMD_DB + 5), byte(CMD_DB + 6), byte(CMD_DB + 7)] != [0xDB, 0x30, 0x03, 0x0C] {
+        return 0;
+    }
+    let data = CMD_DB + 0x90;
+    for i in 0..8u64 {
+        let h = CMD_DB + 8 + 16 * i;
+        if le(h, 2) == 0 {
+            break;
+        }
+        let (first, cnt, data_off) = (data + le(h + 2, 2), le(h + 6, 2), le(h + 4, 2));
+        for k in 0..cnt {
+            let e = first + 24 * k;
+            if e + 24 > CMD_DB + CMD_DB_SIZE {
+                return 0;
+            }
+            if (0..8).all(|j| byte(e + j as u64) == name.get(j).copied().unwrap_or(0)) {
+                let (len, off) = (le(e + 20, 2), le(e + 22, 2));
+                let at = data + data_off + off;
+                if at + len > CMD_DB + CMD_DB_SIZE {
+                    return 0;
+                }
+                for (n, o) in out.iter_mut().enumerate().take((len / 2) as usize) {
+                    *o = le(at + 2 * n as u64, 2) as u16;
+                }
+                return (len / 2) as usize;
+            }
+        }
+    }
+    0
+}
+
 fn now() -> u64 {
     let c: u64;
     // SAFETY: reads the generic counter (the build makes this the virtual one); no memory is accessed.

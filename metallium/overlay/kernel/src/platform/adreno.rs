@@ -27,7 +27,8 @@ static GMU_FW: &[u8] = include_bytes!("a630_gmu.bin");
 const CBCR_ENABLE: u32 = 1;
 const CBCR_OFF: u32 = 1 << 31;
 /// (name, GCC branch register, is the status bit a vote -- then it is not polled).
-const GCC_CLOCKS: [(&str, usize, bool); 4] = [
+const GCC_CLOCKS: [(&str, usize, bool); 5] = [
+    ("gcc_ddrss_gpu_axi", 0x44038, true),
     ("gcc_gpu_cfg_ahb", 0x71004, false),
     ("gcc_gpu_iref", 0x8C010, false),
     ("gcc_gpu_memnoc_gfx", 0x7100C, true),
@@ -268,27 +269,77 @@ fn micros_wait(mut done: impl FnMut() -> bool, us: u64) -> bool {
     }
 }
 
-/// Stage 2b: the GMU's boot (`a6xx_gmu_fw_start`): its SMMU streams to bypass, memory for its HFI table and log, the registers Linux sets before
-/// the start, the M3 out of reset, and the wait for the firmware's "initialised" word. The GX domain and the HFI messages are not touched.
-fn stage2b() -> Result<(), &'static str> {
+/// This SMMU does not take "bypass" (a bypass S2CR reads back as fault), so the GMU's streams get a stage-1 context bank (translation, 4 KiB granule,
+/// 32-bit input) whose page table identity-maps the 2 MiB blocks holding the memory handed to the M3 (`a6xx_gmu_memory_alloc` + the arm-smmu setup).
+fn gmu_context_bank(a: usize, b: usize) -> Result<(), &'static str> {
     use crate::{frame::phys, mem};
-    // the GMU's two streams (4 user, 5 kernel) bypass the translation: stream-match groups 3 and 4, which are unused (S2CR type 2 = fault)
+    const CB: usize = 3;
+    let idr1 = r(SMMU + 0x24);
+    let ncb = (idr1 & 0xFF) as usize;
+    let page = if idr1 >> 31 != 0 { 0x10000 } else { 0x1000 };
+    let numpage = 1usize << ((idr1 >> 28 & 7) + 1);
+    let cb = SMMU + numpage * page + CB * page;
+    crate::kprintln!("[gpu] SMMU IDR1 {idr1:#x}: {ncb} context banks, page {page:#x}, {numpage} global pages: context bank {CB} at {cb:#x}");
+    if CB >= ncb {
+        return Err("no such SMMU context bank");
+    }
+    // the page table: level 1 (4 entries used), level 2 (the two 2 MiB blocks)
+    let tables = mem::alloc_contig(2, mem::OWNER_KERNEL).ok_or("no memory for the GMU's page table")?;
+    let (l1, l2) = (tables, tables + 4096);
+    let mut blocks = [0usize; 2];
+    for (i, addr) in [a, b].into_iter().enumerate() {
+        blocks[i] = addr & !0x1F_FFFF;
+        let (i1, i2) = (addr >> 30 & 3, addr >> 21 & 511);
+        if addr >> 32 != 0 {
+            return Err("GMU memory above 4 GiB");
+        }
+        phys::write_u64(l1 + 8 * i1, l2 as u64 | 3); // table descriptor (one level-2 table: all our blocks share a GiB)
+        // block descriptor: valid block, attribute 0, unprivileged access allowed (the M3 is not privileged), inner shareable, access flag
+        phys::write_u64(l2 + 8 * i2, blocks[i] as u64 | 1 | 1 << 6 | 3 << 8 | 1 << 10);
+    }
+    if blocks[0] >> 30 != blocks[1] >> 30 {
+        return Err("the GMU's memory spans two GiB");
+    }
+    crate::cache::clean(tables, 8192);
+    // the context bank's configuration, then the stream mapping
+    w(SMMU + 0x1000 + 4 * CB, 1 << 16); // CBAR: stage 1 translation, stage 2 bypass
+    w(SMMU + 0x1800 + 4 * CB, 1); // CBA2R: AArch64
+    w(cb + 0x30, 32 | 3 << 12 | 1 << 23); // TCR: T0SZ 32, inner shareable, non-cacheable walks, 4 KiB granule, TTBR1 off
+    w(cb + 0x10, 2 | 1 << 4 | 7 << 15); // TCR2: 40-bit output, 64-bit, sign-extension bit "upstream" (else bit 31 of 0xC...... picks the disabled TTBR1)
+    w(cb + 0x20, l1 as u32);
+    w(cb + 0x24, (l1 >> 32) as u32);
+    w(cb + 0x38, 0x44); // MAIR0: attribute 0 normal, non-cacheable
+    w(cb + 0x34, 0);
+    w(cb + 0x618, 0); // TLBIALL
+    w(cb + 0x7F0, 0);
+    w(cb, 1 << 6 | 1 << 5 | 1 << 2 | 1 << 1 | 1); // SCTLR: fault reporting, access flag, TRE, MMU on
     for (grp, sid) in [(3usize, 4u32), (4, 5)] {
         w(SMMU + 0x800 + 4 * grp, 1 << 31 | sid); // SMR: valid, id, mask 0
-        w(SMMU + 0xC00 + 4 * grp, 1 << 16); // S2CR: type 1, bypass
+        w(SMMU + 0xC00 + 4 * grp, CB as u32); // S2CR: translation through context bank CB
     }
     w(SMMU + SMMU_STLBIALL, 0);
     w(SMMU + SMMU_STLBGSYNC, 0);
     let synced = micros_wait(|| r(SMMU + SMMU_STLBGSTATUS) & 1 == 0, 1000);
-    crate::kprintln!("[gpu] SMMU streams 4 and 5 set to bypass (sync {}); SMR3 {:#x} S2CR3 {:#x} SMR4 {:#x} S2CR4 {:#x}", if synced { "done" } else { "timed out" }, r(SMMU + 0x80C), r(SMMU + 0xC0C), r(SMMU + 0x810), r(SMMU + 0xC10));
+    crate::kprintln!("[gpu] SMMU: context bank {CB} SCTLR {:#x} TTBR0 {:#x} TCR {:#x}; S2CR3 {:#x} S2CR4 {:#x} (sync {})", r(cb), r(cb + 0x20), r(cb + 0x30), r(SMMU + 0xC0C), r(SMMU + 0xC10), if synced { "done" } else { "timed out" });
+    Ok(())
+}
+
+/// Stage 2b: the GMU's boot (`a6xx_gmu_fw_start`): its SMMU streams to bypass, memory for its HFI table and log, the registers Linux sets before
+/// the start, the M3 out of reset, and the wait for the firmware's "initialised" word. The GX domain and the HFI messages are not touched.
+fn stage2b() -> Result<(), &'static str> {
+    use crate::{frame::phys, mem};
     let pages = HFI_PAGES + LOG_PAGES;
     let pa = mem::alloc_contig(pages, mem::OWNER_KERNEL).ok_or("no memory for the GMU")?;
+    let dbg = mem::alloc_contig(7, mem::OWNER_KERNEL).ok_or("no memory for the GMU's debug region")?;
+    DEBUG_PA.store(dbg, core::sync::atomic::Ordering::Relaxed);
+    gmu_context_bank(pa, dbg)?;
     if pa as u64 + (pages * 4096) as u64 > 1 << 32 {
         return Err("the GMU's memory is above 4 GiB");
     }
     let (hfi, log) = (pa as u32, (pa + HFI_PAGES * 4096) as u32);
     phys::zero(pa, pages * 4096);
-    crate::cache::clean(phys::va(pa), pages * 4096);
+    hfi_init(pa);
+    crate::cache::clean(pa, pages * 4096);
     crate::kprintln!("[gpu] GMU memory: HFI table {hfi:#x} ({} KiB), log {log:#x} (4 KiB)", HFI_PAGES * 4);
 
     gmu_w(0x1F9CC, 1); // GMU_GENERAL_7: keep the TCM contents through power collapse
@@ -329,5 +380,223 @@ fn stage2b() -> Result<(), &'static str> {
     crate::cache::invalidate(phys::va(pa), pages * 4096);
     crate::kprintln!("[gpu] GMU {}: FW_INIT_RESULT {:#x}, BOOT_CONFIG {:#x}, CM3_CFG {:#x}, SYSRESET {:#x}", if up { "FIRMWARE IS UP" } else { "firmware did not initialise" }, gmu(GMU_CM3_FW_INIT_RESULT), gmu(GMU_CM3_BOOT_CONFIG), gmu(GMU_CM3_CFG), gmu(GMU_CM3_SYSRESET));
     crate::kprintln!("[gpu] GMU interrupt status {:#x}, CX busy {:#x}, GENERAL_7 {:#x}, SPTPRAC {:#x}; log words {:#x} {:#x} {:#x} {:#x}", gmu(GMU_AO_HOST_INTERRUPT_STATUS), gmu(GMU_AO_GPU_CX_BUSY_STATUS), gmu(GMU_GENERAL_7), gmu(GMU_SPTPRAC_PWR_CLK_STATUS), phys::read_u32(log as usize), phys::read_u32(log as usize + 4), phys::read_u32(log as usize + 8), phys::read_u32(log as usize + 12));
-    if up { Ok(()) } else { Err("the GMU firmware did not report initialised") }
+    if !up {
+        return Err("the GMU firmware did not report initialised");
+    }
+    stage3(pa)
+}
+
+use core::sync::atomic::{AtomicUsize, Ordering};
+static DEBUG_PA: AtomicUsize = AtomicUsize::new(0);
+
+// ---- stage 3: HFI, the GX domain and the GMU's boot messages --------------------------------------------------------------------------------
+
+const GMU_HFI_CTRL_STATUS: usize = 0x1F980;
+const GMU_HFI_CTRL_INIT: usize = 0x1F986;
+const GMU_GMU2HOST_INTR_CLR: usize = 0x1F991;
+const GMU_GMU2HOST_INTR_INFO: usize = 0x1F992;
+const GMU_HOST2GMU_INTR_SET: usize = 0x1F994;
+const GMU_GX_SPTPRAC_POWER_CONTROL: usize = 0x1A881;
+const GMU_BOOT_SLUMBER_OPTION: usize = 0x1CBF8;
+const GMU_GX_VOTE_IDX: usize = 0x1CBF9;
+const GMU_MX_VOTE_IDX: usize = 0x1CBFA;
+/// The out-of-band request for "boot slumber" (legacy GMUs): the request bit, the acknowledge bit.
+const OOB_BOOT_SLUMBER: (u32, u32) = (22, 30);
+
+/// The GPU's and the GMU's frequencies in Hz, "off" first (`a6xx_gmu_build_freq_table`), and their RPMh levels (`sdm845.dtsi`'s OPP tables).
+const GPU_FREQS: [(u32, u32); 8] = [(0, 0), (257_000_000, 64), (342_000_000, 128), (414_000_000, 192), (520_000_000, 256), (596_000_000, 320), (675_000_000, 384), (710_000_000, 416)];
+const GMU_FREQS: [(u32, u32); 3] = [(0, 0), (200_000_000, 48), (400_000_000, 128)];
+
+const HFI_MSG_INIT: u32 = 0;
+const HFI_MSG_FW_VERSION: u32 = 1;
+const HFI_MSG_BW_TABLE: u32 = 3;
+const HFI_MSG_PERF_TABLE: u32 = 4;
+const HFI_MSG_TEST: u32 = 5;
+const HFI_QUEUE_BYTES: usize = 4096;
+
+fn hfi_w(pa: usize, dword: usize, v: u32) {
+    crate::frame::phys::write_u32(pa + 4 * dword, v);
+}
+
+fn hfi_r(pa: usize, dword: usize) -> u32 {
+    crate::frame::phys::read_u32(pa + 4 * dword)
+}
+
+/// `a6xx_hfi_init`: the queue table header, then the command queue's header (queue 0, data at +4 KiB) and the response queue's (queue 1, +8 KiB).
+fn hfi_init(pa: usize) {
+    let table = 6 + 2 * 12; // header words plus two 12-word queue headers
+    for (i, v) in [0u32, table as u32, 6, 12, 2, 2].into_iter().enumerate() {
+        hfi_w(pa, i, v);
+    }
+    for (q, id) in [(0usize, 0u32), (1, 4)] {
+        let h = 6 + 12 * q;
+        let iova = (pa + HFI_QUEUE_BYTES * (1 + q)) as u32;
+        for (i, v) in [1u32, iova, 10 << 8 | id, (HFI_QUEUE_BYTES / 4) as u32, 0, 0, 1, 1, 1, 0, 0, 0].into_iter().enumerate() {
+            hfi_w(pa, h + i, v); // status, iova, type, size, msg_size, dropped, rx_wm, tx_wm, rx_request, tx_request, read, write
+        }
+    }
+}
+
+/// Send one message on the command queue and wait for its acknowledgement on the response queue (`a6xx_hfi_send_msg`, `a6xx_hfi_wait_for_ack`).
+fn hfi_send(pa: usize, seq: &mut u32, id: u32, body: &mut [u32]) -> Result<[u32; 4], &'static str> {
+    use crate::cache;
+    *seq = *seq % 0xFFF + 1;
+    body[0] = *seq << 20 | (body.len() as u32) << 8 | id;
+    let (h0, d0) = (pa + 4 * 6, pa + HFI_QUEUE_BYTES);
+    let size = HFI_QUEUE_BYTES / 4;
+    let mut idx = hfi_r(pa, 6 + 11) as usize;
+    for &v in body.iter() {
+        crate::frame::phys::write_u32(d0 + 4 * idx, v);
+        idx = (idx + 1) % size;
+    }
+    hfi_w(pa, 6 + 11, idx as u32);
+    cache::clean(pa, 3 * 4096);
+    let _ = h0;
+    gmu_w(GMU_HOST2GMU_INTR_SET, 1);
+    if !micros_wait(|| gmu(GMU_GMU2HOST_INTR_INFO) & 1 != 0, 5_000) {
+        return Err("no response from the GMU");
+    }
+    gmu_w(GMU_GMU2HOST_INTR_CLR, 1);
+    cache::invalidate(pa, 3 * 4096);
+    let (rh, rd) = (6 + 12, pa + 2 * HFI_QUEUE_BYTES);
+    loop {
+        let (rd_i, wr_i) = (hfi_r(pa, rh + 10) as usize, hfi_r(pa, rh + 11) as usize);
+        if rd_i == wr_i {
+            return Err("the response queue is empty");
+        }
+        let word = |k: usize| crate::frame::phys::read_u32(rd + 4 * ((rd_i + k) % size));
+        let n = (word(0) >> 8 & 0xFF) as usize;
+        if n == 0 || n > 19 {
+            return Err("a malformed response");
+        }
+        let (kind, ret_header, error) = (word(0) & 0xFF, word(1), word(2));
+        let payload = [word(3), word(4), word(5), word(6)];
+        hfi_w(pa, rh + 10, ((rd_i + n) % size) as u32);
+        cache::clean(pa + 4 * rh, 48);
+        if kind == 100 {
+            crate::kprintln!("[gpu] GMU firmware error {}", word(1));
+            continue;
+        }
+        if ret_header >> 20 != *seq {
+            crate::kprintln!("[gpu] (response for message {} while waiting for {})", ret_header >> 20, *seq);
+            continue;
+        }
+        if error != 0 {
+            crate::kprintln!("[gpu] message {id} returned error {error}");
+            return Err("the GMU refused a message");
+        }
+        return Ok(payload);
+    }
+}
+
+/// A vote word for each frequency from the RPMh level lists (`a6xx_gmu_rpmh_arc_votes_init`): primary list `lvl`, secondary the MX list.
+fn arc_votes(freqs: &[(u32, u32)], lvl: &[u8], votes: &mut [u32]) -> Result<(), &'static str> {
+    let (mut pri, mut sec) = ([0u16; 16], [0u16; 16]);
+    let (np, mut ns) = (super::rpmh::aux_u16(lvl, &mut pri).min(16), 0);
+    for name in [&b"gmxc.lvl"[..], b"mx.lvl"] {
+        ns = super::rpmh::aux_u16(name, &mut sec).min(16);
+        if ns != 0 {
+            break;
+        }
+    }
+    crate::kprintln!("[gpu] RPMh levels {}: {:?}; MX: {:?}", core::str::from_utf8(lvl).unwrap_or("?"), &pri[..np], &sec[..ns]);
+    if np == 0 || ns == 0 {
+        return Err("the command database has no level list");
+    }
+    for (i, &(_, level)) in freqs.iter().enumerate() {
+        let pindex = pri[..np].iter().position(|&p| p as u32 >= level).ok_or("a level is not in the RPMh list")?;
+        let mut sindex = 0;
+        for (j, &s) in sec[..ns].iter().enumerate() {
+            if s as u32 >= level {
+                sindex = j;
+                break;
+            } else if s != 0 {
+                sindex = j;
+            }
+        }
+        votes[i] = (pri[pindex] as u32) << 16 | (sindex as u32) << 8 | pindex as u32;
+    }
+    Ok(())
+}
+
+fn oob_set(bits: (u32, u32)) -> bool {
+    gmu_w(GMU_HOST2GMU_INTR_SET, 1 << bits.0);
+    let ok = micros_wait(|| gmu(GMU_GMU2HOST_INTR_INFO) & 1 << bits.1 != 0, 10_000);
+    gmu_w(GMU_GMU2HOST_INTR_CLR, 1 << bits.1);
+    ok
+}
+
+/// Stage 3: with the firmware up, `a6xx_gmu_fw_start`'s remainder and the HFI exchange of `a6xx_hfi_start_v1`: the GX and MX level votes, the boot-slumber
+/// request (the GMU powers the GX domain), the SPTP power rail, the queue start, then init, version, performance table, bandwidth table and test messages.
+fn stage3(pa: usize) -> Result<(), &'static str> {
+    let (mut gx, mut cx) = ([0u32; 8], [0u32; 3]);
+    arc_votes(&GPU_FREQS, b"gfx.lvl", &mut gx)?;
+    arc_votes(&GMU_FREQS, b"cx.lvl", &mut cx)?;
+    crate::kprintln!("[gpu] GX votes {gx:x?} CX votes {cx:x?}");
+    // a6xx_gmu_gfx_rail_on
+    let top = gx[GPU_FREQS.len() - 1];
+    gmu_w(GMU_BOOT_SLUMBER_OPTION, 0);
+    gmu_w(GMU_GX_VOTE_IDX, top & 0xFF);
+    gmu_w(GMU_MX_VOTE_IDX, top >> 8 & 0xFF);
+    crate::kprintln!("[gpu] asking the GMU to power the GX domain (boot slumber)");
+    if !oob_set(OOB_BOOT_SLUMBER) {
+        crate::kprintln!("[gpu] boot slumber: no acknowledgement; interrupt info {:#x}, SPTPRAC {:#x}", gmu(GMU_GMU2HOST_INTR_INFO), gmu(GMU_SPTPRAC_PWR_CLK_STATUS));
+        return Err("the GMU did not acknowledge boot slumber");
+    }
+    crate::kprintln!("[gpu] boot slumber acknowledged; SPTPRAC status {:#x}", gmu(GMU_SPTPRAC_PWR_CLK_STATUS));
+    // a6xx_sptprac_enable (legacy)
+    gmu_w(GMU_GX_SPTPRAC_POWER_CONTROL, 0x77_8000);
+    let sp = micros_wait(|| gmu(GMU_SPTPRAC_PWR_CLK_STATUS) & 0x38 == 0x28, 100);
+    crate::kprintln!("[gpu] SPTPRAC {} (status {:#x})", if sp { "on" } else { "did not come on" }, gmu(GMU_SPTPRAC_PWR_CLK_STATUS));
+    // a6xx_gmu_hfi_start
+    crate::kprintln!("[gpu] reading HFI_CTRL_STATUS ({:#x})", GPU + GMU_HFI_CTRL_STATUS * 4);
+    crate::kprintln!("[gpu] HFI_CTRL_STATUS = {:#x}; writing HFI_CTRL_INIT", gmu(GMU_HFI_CTRL_STATUS));
+    gmu_w(GMU_HFI_CTRL_INIT, 1);
+    crate::kprintln!("[gpu] HFI_CTRL_INIT written");
+    if !micros_wait(|| gmu(GMU_HFI_CTRL_STATUS) & 1 != 0, 200_000) {
+        let cb = SMMU + 8 * 0x1000 + 3 * 0x1000;
+        crate::kprintln!("[gpu] HFI start failed: CTRL_STATUS {:#x}, GMU2HOST info {:#x}, SPTPRAC {:#x}, FW_INIT_RESULT {:#x}", gmu(GMU_HFI_CTRL_STATUS), gmu(GMU_GMU2HOST_INTR_INFO), gmu(GMU_SPTPRAC_PWR_CLK_STATUS), gmu(GMU_CM3_FW_INIT_RESULT));
+        crate::kprintln!("[gpu] SMMU: GFSR {:#x} GFSYNR0 {:#x}, context bank 3 FSR {:#x} FSYNR0 {:#x} FAR {:#x}", r(SMMU + 0x48), r(SMMU + 0x50), r(cb + 0x58), r(cb + 0x68), r(cb + 0x60));
+        crate::kprintln!("[gpu] HFI table in memory: {:#x} {:#x} {:#x} {:#x} {:#x} {:#x}; queue 0 header {:#x} {:#x} {:#x} {:#x}", hfi_r(pa, 0), hfi_r(pa, 1), hfi_r(pa, 2), hfi_r(pa, 3), hfi_r(pa, 4), hfi_r(pa, 5), hfi_r(pa, 6), hfi_r(pa, 7), hfi_r(pa, 8), hfi_r(pa, 9));
+        return Err("the HFI queues did not start");
+    }
+    crate::kprintln!("[gpu] HFI queues started");
+    let mut seq = 0;
+    let dbg = DEBUG_PA.load(Ordering::Relaxed) as u32;
+    hfi_send(pa, &mut seq, HFI_MSG_INIT, &mut [0, 0, dbg, 7 * 4096, 1])?; // seg_id 0, debug buffer, boot state: cold
+    crate::kprintln!("[gpu] HFI: init acknowledged");
+    let v = hfi_send(pa, &mut seq, HFI_MSG_FW_VERSION, &mut [0, 1 << 28 | 1 << 19 | 1 << 17])?;
+    crate::kprintln!("[gpu] HFI: firmware version {:#x}", v[0]);
+    let mut perf = [0u32; 3 + 32 + 8];
+    perf[1] = GPU_FREQS.len() as u32;
+    perf[2] = GMU_FREQS.len() as u32;
+    for (i, &(hz, _)) in GPU_FREQS.iter().enumerate() {
+        perf[3 + 2 * i] = gx[i];
+        perf[4 + 2 * i] = hz / 1000;
+    }
+    for (i, &(hz, _)) in GMU_FREQS.iter().enumerate() {
+        perf[35 + 2 * i] = cx[i];
+        perf[36 + 2 * i] = hz / 1000;
+    }
+    hfi_send(pa, &mut seq, HFI_MSG_PERF_TABLE, &mut perf)?;
+    crate::kprintln!("[gpu] HFI: performance table acknowledged");
+    // a6xx_build_bw_table: one "off" level (the 630's GMU does no bus scaling)
+    let mut bw = [0u32; 160];
+    bw[1] = 1; // bw_level_num
+    bw[2] = 3; // cnoc_cmds_num
+    bw[3] = 3; // ddr_cmds_num
+    bw[4] = 0x05; // cnoc_wait_bitmask
+    bw[5] = 0x07; // ddr_wait_bitmask
+    bw[6..9].copy_from_slice(&[0x50034, 0x5007C, 0x5004C]); // cnoc_cmds_addrs[6]
+    bw[12..15].copy_from_slice(&[0x4000_0000, 0, 0x4000_0000]); // cnoc_cmds_data[0]
+    bw[18..21].copy_from_slice(&[0x6000_0001, 0x2000_0001, 0x6000_0001]); // cnoc_cmds_data[1]
+    bw[24..27].copy_from_slice(&[0x50000, 0x5005C, 0x5000C]); // ddr_cmds_addrs[8]
+    bw[32..35].copy_from_slice(&[0x4000_0000; 3]); // ddr_cmds_data[0]
+    hfi_send(pa, &mut seq, HFI_MSG_BW_TABLE, &mut bw)?;
+    crate::kprintln!("[gpu] HFI: bandwidth table acknowledged");
+    let _ = hfi_send(pa, &mut seq, HFI_MSG_TEST, &mut [0]);
+    // the GMU leaves its special boot mode
+    gmu_w(GMU_HOST2GMU_INTR_SET, 1 << OOB_BOOT_SLUMBER.1);
+    crate::kprintln!("[gpu] stage 3 done: GX powered by the GMU, SPTPRAC status {:#x}, GX_HM bits in status {:#x}", gmu(GMU_SPTPRAC_PWR_CLK_STATUS), gmu(GMU_SPTPRAC_PWR_CLK_STATUS) >> 6 & 3);
+    Ok(())
 }
