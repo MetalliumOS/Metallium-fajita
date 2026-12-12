@@ -625,11 +625,32 @@ fn gpu_read_logged(name: &str, reg: usize) -> u32 {
 
 /// Stage 4a: with GX powered and the GMU told to keep it on, read the GPU's status registers and clear what Linux clears first (the GBIF halts and
 /// the secure-video trust window). Nothing is started: the CP's microcode and the ringbuffer need the GPU's own SMMU context bank (4b).
+const GMU_DCVS_ACK_OPTION: usize = 0x1CBFC;
+const GMU_DCVS_PERF_SETTING: usize = 0x1CBFD;
+const GMU_DCVS_BW_SETTING: usize = 0x1CBFE;
+const GMU_DCVS_RETURN: usize = 0x1CBFF;
+/// The out-of-band request for a new performance level (`GMU_OOB_DCVS_SET`): the request bit and the acknowledge bit (which is also cleared to finish).
+const OOB_DCVS_SET: (u32, u32) = (23, 31);
+
+/// `a6xx_gmu_set_freq` for a legacy GMU: ask for GPU performance level `index` (an index into `GPU_FREQS`) and let the firmware choose the memory bandwidth vote
+/// (an invalid index, 0xff). The GMU raises the GX rail and the GPU clock itself.
+fn set_perf(index: usize) {
+    gmu_w(GMU_DCVS_ACK_OPTION, 0);
+    gmu_w(GMU_DCVS_PERF_SETTING, 3 << 28 | index as u32);
+    gmu_w(GMU_DCVS_BW_SETTING, 0xFF);
+    let ok = oob_set(OOB_DCVS_SET);
+    gmu_w(GMU_HOST2GMU_INTR_SET, 1 << OOB_DCVS_SET.1);
+    crate::kprintln!("[gpu] performance level {index} ({} MHz) asked for: {}; the GMU answers {}", GPU_FREQS[index].0 / 1_000_000, if ok { "acknowledged" } else { "NOT acknowledged" }, gmu(GMU_DCVS_RETURN));
+}
+
 fn stage4a() -> Result<(), &'static str> {
     if !oob_set(OOB_GPU_SET) {
         return Err("the GMU did not acknowledge GPU_SET");
     }
     crate::kprintln!("[gpu] GMU keeps the GPU on (GPU_SET acknowledged)");
+    if option_env!("FAJITA_GPU_NOFREQ").is_none() {
+        set_perf(GPU_FREQS.len() - 1);
+    }
     let status = gpu_read_logged("RBBM_STATUS", 0x210);
     gpu_read_logged("RBBM_STATUS3", 0x213);
     gpu_read_logged("RBBM_INT_0_STATUS", 0x201);

@@ -225,6 +225,9 @@ struct Gpu3d {
     /// The display buffers' physical addresses: tty 0's (0) and its twin (0 if none).
     fb: [u64; 2],
     seq: u32,
+    /// Debug: microseconds spent in cache maintenance and in the GPU (submit to fence) by `fill_rect`.
+    t_cache: u64,
+    t_gpu: u64,
     ring_pa: u64,
     size: u32,
     wptr: u32,
@@ -235,7 +238,7 @@ impl Gpu3d {
         if cmd32(G3D_INFO) != G3D_MAGIC || mem_map(14, G3D_REGS_VA, true) != 0 || mem_map(30, G3D_RING_VA, true) != 0 {
             return None;
         }
-        Some(Gpu3d { fb: [cmd32(G3D_INFO + 16) as u64, cmd32(G3D_INFO + 20) as u64], seq: 0, ring_pa: cmd32(G3D_INFO + 4) as u64, wptr: cmd32(G3D_INFO + 8), size: cmd32(G3D_INFO + 12) })
+        Some(Gpu3d { fb: [cmd32(G3D_INFO + 16) as u64, cmd32(G3D_INFO + 20) as u64], seq: 0, t_cache: 0, t_gpu: 0, ring_pa: cmd32(G3D_INFO + 4) as u64, wptr: cmd32(G3D_INFO + 8), size: cmd32(G3D_INFO + 12) })
     }
 
     /// What the GPU says about itself (debug windows: slot 12 the RBBM page, slot 13 the SMMU context bank): status words and the SMMU's fault registers.
@@ -401,10 +404,12 @@ impl Gpu3d {
             return false;
         }
         // the CPU's cached copy of the rectangle must not hide, or later overwrite, what the GPU writes
+        let t0 = counter();
         for r in y..y + h {
             metallium_driver_rt::dma::flush(base + (r * W + x) * 4, w * 4);
         }
         let [a, rr, g, b] = [(argb >> 24) as u8, (argb >> 16) as u8, (argb >> 8) as u8, argb as u8];
+        let t1 = counter();
         let mut ok = true;
         for parity in 0..2 {
             let r0 = y + (y + parity) % 2; // the first row of this parity at or below `y`
@@ -415,9 +420,12 @@ impl Gpu3d {
             let rows = (y + h - r0).div_ceil(2);
             ok &= self.fill(pa + (r0 * W * 4) as u64, 2 * W as u32 * 4, (x as u32, 0, w as u32, rows as u32), [b, g, rr, a]);
         }
+        let t2 = counter();
         for r in y..y + h {
             metallium_driver_rt::dma::flush(base + (r * W + x) * 4, w * 4);
         }
+        self.t_cache += (t1 - t0 + counter() - t2) / 19;
+        self.t_gpu += (t2 - t1) / 19;
         ok
     }
 
@@ -513,6 +521,21 @@ pub fn gpu_driver() -> ! {
         let good = ok && inside.iter().all(|&p| p == colour) && outside == before;
         println!("[gpu3d] display-buffer fill {}: inside {inside:x?} (wanted {colour:#x}), outside {outside:x?} (was {before:x?})", if good { "ok" } else { "FAILED" });
         g.report("after the display-buffer fill");
+        // how fast: a whole screen, and a small rectangle, by the GPU and by the CPU (microseconds)
+        for (name, (w, h)) in [("full screen", (W, H)), ("540x400", (540, 400)), ("100x40", (100, 40))] {
+            (g.t_cache, g.t_gpu) = (0, 0);
+            let t0 = counter();
+            let ok = g.fill_rect(0, (0, 0, w, h), 0xFF10_2030);
+            let gpu = (counter() - t0) / 19;
+            let t1 = counter();
+            for r in 0..h {
+                // SAFETY: row `r`, `w` pixels, inside the buffer mapped in `init`.
+                let row = unsafe { core::slice::from_raw_parts_mut((va(FB_VA) + r * W * 4) as *mut u32, w) };
+                row.fill(0xFF40_5060);
+            }
+            let cpu = (counter() - t1) / 19;
+            println!("[gpu3d] fill {name}: GPU {gpu} us (cache work {} us, GPU {} us; {}), CPU {cpu} us (cached stores, not yet written back)", g.t_cache, g.t_gpu, if ok { "ok" } else { "FAILED" });
+        }
     }
     // which buffer a task is bound to (`GPU_BIND`): its presents go to that buffer whatever they name
     let mut bound = [(u16::MAX, 0u8); 8];
