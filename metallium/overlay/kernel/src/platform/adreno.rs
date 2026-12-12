@@ -662,7 +662,11 @@ pub struct Gpu {
 
 /// The page of GPU registers holding CP_RB_RPTR (+0x18) and CP_RB_WPTR (+0x1C).
 pub const REGS_PAGE: usize = 0x0500_2000;
+/// The GPU's SMMU context bank 0 (`smmu_bank`: SMMU + 8 pages of 4 KiB).
+pub const CB0_PAGE: usize = SMMU + 8 * 0x1000;
 pub const RING_DWORDS: u32 = (RING_BYTES / 4) as u32;
+/// A drawing surface after the scratch page (the driver's 2D fill tests): 64 KiB, which the GPU's context bank maps with the ring.
+pub const SURFACE_PAGES: usize = 16;
 
 static KEEP: AtomicBool = AtomicBool::new(false);
 static RING_PA: AtomicUsize = AtomicUsize::new(0);
@@ -709,9 +713,10 @@ fn stage4b() -> Result<(), &'static str> {
     let ucode = &SQE_FW[4..]; // (`adreno_fw_create_bo`: the first dword is not part of the image)
     let ucode_pages = ucode.len().div_ceil(4096);
     let ring_pages = RING_BYTES / 4096;
-    let pa = mem::alloc_contig(ucode_pages + ring_pages + 1, mem::OWNER_KERNEL).ok_or("no memory for the GPU")?;
+    let total = ucode_pages + ring_pages + 1 + SURFACE_PAGES;
+    let pa = mem::alloc_contig(total, mem::OWNER_KERNEL).ok_or("no memory for the GPU")?;
     let (sqe, ring, scratch) = (pa, pa + ucode_pages * 4096, pa + (ucode_pages + ring_pages) * 4096);
-    phys::zero(pa, (ucode_pages + ring_pages + 1) * 4096);
+    phys::zero(pa, total * 4096);
     phys::copy_to(sqe, ucode);
     let v0 = u32::from_le_bytes([ucode[0], ucode[1], ucode[2], ucode[3]]);
     let v2 = u32::from_le_bytes([ucode[8], ucode[9], ucode[10], ucode[11]]);
@@ -720,9 +725,9 @@ fn stage4b() -> Result<(), &'static str> {
     if !ok {
         return Err("the CP microcode is too old");
     }
-    crate::cache::clean(pa, (ucode_pages + ring_pages + 1) * 4096);
+    crate::cache::clean(pa, total * 4096);
     // the GPU's stream 0 (user), through its own context bank 0
-    smmu_bank(0, &[(0, 0)], &[sqe, ring])?;
+    smmu_bank(0, &[(0, 0)], &[sqe, ring, pa + total * 4096 - 1])?;
     // a6xx hw_init, the parts a command needs
     for reg in [0x842usize, 0xC01, 0x8601, 0x8E05, 0x9E01, 0xBE05, 0xA601, 0x9601, 0xE00, 0xAE01, 0xB601, 0xF810] {
         gpu_w(reg, 1); // 64-bit addressing for every block

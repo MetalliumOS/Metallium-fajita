@@ -557,6 +557,9 @@ pub const OBJ_TOUCH_PIN: u16 = 53;
 /// GPU's command queue (`user/src/gpu.rs`). Slots 14 and 30 of its table (15 is the console's); the ring's address and write pointer are in its command page at `GPU3D_INFO`.
 pub const OBJ_GPU3D_REGS: u16 = 54;
 pub const OBJ_GPU3D_RING: u16 = 55;
+/// Debug windows (slots 12, 13): the GPU's first register page (RBBM) and its SMMU context bank 0 (fault status).
+pub const OBJ_GPU3D_RBBM: u16 = 56;
+pub const OBJ_GPU3D_CB0: u16 = 57;
 pub const GPU3D_INFO: usize = 0x140;
 pub const GPU3D_MAGIC: u32 = 0x4433_5047;
 
@@ -564,6 +567,8 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
     if role == 12 && GPU3D_UP.load(Relaxed) {
         grant(14, Kind::Memory, OBJ_GPU3D_REGS, R_MAP | R_WRITE | R_INFO);
         grant(30, Kind::Memory, OBJ_GPU3D_RING, R_MAP | R_WRITE | R_INFO);
+        grant(12, Kind::Memory, OBJ_GPU3D_RBBM, R_MAP | R_WRITE | R_INFO);
+        grant(13, Kind::Memory, OBJ_GPU3D_CB0, R_MAP | R_WRITE | R_INFO);
     }
     if role == 14 {
         grant(12, Kind::Memory, OBJ_TOUCH_I2C, R_MAP | R_WRITE | R_INFO);
@@ -593,8 +598,10 @@ fn gpu3d() {
     }
     match adreno::service() {
         Ok(g) => {
-            let pages = adreno::RING_DWORDS as usize * 4 / mem::PAGE + 1;
+            let pages = adreno::RING_DWORDS as usize * 4 / mem::PAGE + 1 + adreno::SURFACE_PAGES;
             set(OBJ_GPU3D_REGS, ObjKind::Mmio, adreno::REGS_PAGE, 1, 0);
+            set(OBJ_GPU3D_RBBM, ObjKind::Mmio, 0x0500_0000, 1, 0);
+            set(OBJ_GPU3D_CB0, ObjKind::Mmio, adreno::CB0_PAGE, 1, 0);
             set(OBJ_GPU3D_RING, ObjKind::Dma, g.ring, pages, 0);
             for (i, v) in [GPU3D_MAGIC, g.ring as u32, g.wptr, adreno::RING_DWORDS].iter().enumerate() {
                 // SAFETY: the display driver's command page (a RAM frame the kernel allocated in `display`); the words lie at `GPU3D_INFO`.. inside it.

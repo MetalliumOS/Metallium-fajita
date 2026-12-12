@@ -194,15 +194,31 @@ const G3D_INFO: usize = 0x140;
 const G3D_MAGIC: u32 = 0x4433_5047;
 const G3D_REGS_VA: usize = 0x8024_0000;
 const G3D_RING_VA: usize = 0x8030_0000;
+const G3D_RBBM_VA: usize = 0x8026_0000;
+const G3D_CB0_VA: usize = 0x8028_0000;
 const CP_RB_RPTR: usize = 0x18;
 const CP_RB_WPTR: usize = 0x1C;
 const CP_EVENT_WRITE: u32 = 70;
 const CACHE_FLUSH_TS: u32 = 4;
+const CP_WAIT_FOR_IDLE: u32 = 38;
+/// Debug (`FAJITA_GPU2D=<n>`): how much of the fill's command list is sent (1 none: only the memory side is exercised, 2 the cache events and the CCU layout, 3 the blit's setup,
+/// 4 the end markers and the blit-mode switch, 5 and up all of it). A hung GPU can reset the phone without a log, so a step at a time.
+const STEP: u32 = match option_env!("FAJITA_GPU2D") {
+    Some(s) => (s.as_bytes()[0] - b'0') as u32,
+    None => 5,
+};
+const CP_BLIT: u32 = 44;
 
 /// The CP's packet header: opcode and dword count, each with its odd-parity bit (`pkt7_hdr`).
 fn pkt7(opcode: u32, count: u32) -> u32 {
     let parity = |v: u32| !v.count_ones() & 1;
     0x7000_0000 | count & 0x3FFF | parity(count) << 15 | (opcode & 0x7F) << 16 | parity(opcode) << 23
+}
+
+/// A register write packet: `count` values for the registers from `reg`.
+fn pkt4(reg: u32, count: u32) -> u32 {
+    let parity = |v: u32| !v.count_ones() & 1;
+    0x4000_0000 | count | parity(count) << 7 | (reg & 0x3FFFF) << 8 | parity(reg) << 27
 }
 
 struct Gpu3d {
@@ -217,6 +233,23 @@ impl Gpu3d {
             return None;
         }
         Some(Gpu3d { ring_pa: cmd32(G3D_INFO + 4) as u64, wptr: cmd32(G3D_INFO + 8), size: cmd32(G3D_INFO + 12) })
+    }
+
+    /// What the GPU says about itself (debug windows: slot 12 the RBBM page, slot 13 the SMMU context bank): status words and the SMMU's fault registers.
+    fn report(&self, what: &str) {
+        let (a, b) = (mem_map(12, G3D_RBBM_VA, true), mem_map(13, G3D_CB0_VA, true));
+        if a != 0 || b != 0 {
+            println!("[gpu3d] {what}: the debug windows did not map ({a}, {b})");
+            return;
+        }
+        let rd = |base: usize, off: usize| {
+            // SAFETY: device pages mapped just above, offsets inside them.
+            unsafe { read_volatile((va(base) + off) as *const u32) }
+        };
+        println!(
+            "[gpu3d] {what}: RBBM_STATUS {:#x}, RBBM_STATUS3 {:#x}, INT_0 {:#x}, CP_HW_FAULT {:#x}; SMMU FSR {:#x}, FAR {:#x}, FSYNR0 {:#x}",
+            rd(G3D_RBBM_VA, 0x840), rd(G3D_RBBM_VA, 0x84C), rd(G3D_RBBM_VA, 0x804), self.reg(0x84), rd(G3D_CB0_VA, 0x58), rd(G3D_CB0_VA, 0x60), rd(G3D_CB0_VA, 0x68)
+        );
     }
 
     fn reg(&self, off: usize) -> u32 {
@@ -259,6 +292,92 @@ impl Gpu3d {
         true
     }
 
+    /// The 2D engine's solid fill (Mesa `fd6_clear_surface`, `emit_blit_setup`, `emit_blit_fini`): a rectangle of an RGBA8 linear surface at GPU address `dst`
+    /// (rows `pitch` bytes apart) in `rgba` (bytes in memory order). Returns whether the CP read it all.
+    fn fill(&mut self, dst: u64, pitch: u32, (x, y, w, h): (u32, u32, u32, u32), rgba: [u8; 4], seq: u64) -> bool {
+        const FMT_8888_UNORM: u32 = 48;
+        const R2D_UNORM8: u32 = 16;
+        let blit_cntl = 0xF << 20 | FMT_8888_UNORM << 8 | R2D_UNORM8 << 24 | 1 << 7; // mask, colour format, ifmt, solid colour
+        struct Cmds {
+            c: [u32; 128],
+            n: usize,
+        }
+        impl Cmds {
+            fn put(&mut self, v: u32) {
+                self.c[self.n] = v;
+                self.n += 1;
+            }
+            /// A progress mark: the CP writes `v` at GPU address `at` once everything before it has run.
+            fn mark(&mut self, at: u64, v: u32) {
+                for w in [pkt7(CP_EVENT_WRITE, 4), CACHE_FLUSH_TS, at as u32, (at >> 32) as u32, v] {
+                    self.put(w);
+                }
+            }
+            fn reg(&mut self, reg: u32, vals: &[u32]) {
+                self.put(pkt4(reg, vals.len() as u32));
+                for &v in vals {
+                    self.put(v);
+                }
+            }
+        }
+        let mark_at = dst - 4096 + 32; // (the scratch page before the surface: words 8, 10, 12, 14)
+        let mut k = Cmds { c: [0; 128], n: 0 };
+        // flush and invalidate the colour and depth caches (the CCU), wait for the engine, set the CCU's layout (sysmem, 2 CCUs of 64 KiB)
+        for ev in [25u32, 24] {
+            k.put(pkt7(CP_EVENT_WRITE, 1));
+            k.put(ev);
+        }
+        k.put(pkt7(CP_WAIT_FOR_IDLE, 0));
+        k.reg(0x8E07, &[0x1000_0000]); // RB_CCU_CNTL: colour cache at 128 KiB, full size
+        k.mark(mark_at, 0xA1);
+        let m0 = k.n;
+        k.reg(0x8405, &[x | y << 16, (x + w - 1) | (y + h - 1) << 16]); // GRAS_2D_DST_TL, _BR
+        k.reg(0x8C2C, &[rgba[0] as u32, rgba[1] as u32, rgba[2] as u32, rgba[3] as u32]); // RB_2D_SRC_SOLID_C0..3
+        k.reg(0x8C00, &[blit_cntl]); // RB_2D_BLIT_CNTL
+        k.reg(0x8400, &[blit_cntl]); // GRAS_2D_BLIT_CNTL
+        k.reg(0xACC0, &[1 | FMT_8888_UNORM << 3 | 0xF << 12]); // SP_2D_DST_FORMAT: normalised, format, mask
+        k.reg(0x8C01, &[0]); // RB_2D_UNKNOWN_8C01
+        k.reg(0x8C17, &[FMT_8888_UNORM, dst as u32, (dst >> 32) as u32, pitch >> 6]); // (the pitch in units of 64 bytes) // RB_2D_DST_INFO, RB_2D_DST (64 bit), RB_2D_DST_PITCH
+        k.mark(mark_at + 8, 0xB2);
+        let m1 = k.n;
+        k.put(pkt7(CP_EVENT_WRITE, 1));
+        k.put(63); // LABEL
+        k.put(pkt7(CP_WAIT_FOR_IDLE, 0));
+        k.reg(0x8E04, &[0x0510_0000]); // RB_DBG_ECO_CNTL for blits (a630)
+        k.mark(mark_at + 16, 0xC3);
+        let m2 = k.n;
+        k.put(pkt7(CP_BLIT, 1));
+        k.put(3); // BLIT_OP_SCALE
+        k.put(pkt7(CP_WAIT_FOR_IDLE, 0));
+        k.reg(0x8E04, &[0x0410_0000]);
+        k.mark(mark_at + 24, 0xD4);
+        // the engine wrote through the colour cache (CCU): flush it to memory, then the GPU's other caches (events with a timestamp write a word when done)
+        let fence = dst - (dst & 0xFFF) - 4096 + 16; // (the scratch page before the surface)
+        for (ev, at) in [(29u32, fence), (CACHE_FLUSH_TS, fence + 8)] {
+            k.put(pkt7(CP_EVENT_WRITE, 4));
+            k.put(ev);
+            k.put(at as u32);
+            k.put((at >> 32) as u32);
+            k.put(seq as u32);
+        }
+        let (c, n) = (k.c, k.n);
+        let marks = [m0, m1, m2];
+                let upto = match STEP {
+            1 => 0,
+            2 => marks[0],
+            3 => marks[1],
+            4 => marks[2],
+            _ => n,
+        };
+        println!("[gpu3d] fill: {} of {n} dwords go to the ring (step {STEP})", upto);
+        if upto == 0 {
+            return true;
+        }
+        let w = self.submit(&c[..upto]);
+        println!("[gpu3d] fill: submitted, write pointer {w}");
+        self.idle(w)
+    }
+
     /// A fence: flush the GPU's caches, then write `value` at `iova` (inside the scratch page after the ring).
     fn fence(&mut self, iova: u64, value: u32) -> bool {
         let w = self.submit(&[pkt7(CP_EVENT_WRITE, 4), CACHE_FLUSH_TS, iova as u32, (iova >> 32) as u32, value]);
@@ -291,6 +410,48 @@ pub fn gpu_driver() -> ! {
             got = unsafe { read_volatile(word) };
         }
         println!("[gpu3d] fence from the driver task: {} (wrote {got:#x}), ring read {} of {}", if ok && got == 0xFEED_0001 { "ok" } else { "FAILED" }, g.reg(CP_RB_RPTR), g.wptr);
+    }
+    // the 2D engine: fill a rectangle of the test surface and look at the pixels
+    if let Some(g) = g3d.as_mut() {
+        const SURF_PITCH: u32 = 1024; // 256 pixels
+        let surf_off = g.size as usize * 4 + 4096;
+        let surf = g.ring_pa + surf_off as u64;
+        let px = |x: usize, y: usize| (va(G3D_RING_VA) + surf_off + y * SURF_PITCH as usize + x * 4) as *const u32;
+        // (the surface starts zeroed; the CPU's lines must not hide what the GPU writes)
+        metallium_driver_rt::dma::flush(va(G3D_RING_VA) + surf_off, 65536);
+        println!("[gpu3d] 2D fill test starting (surface at {surf:#x})");
+        let ok = g.fill(surf, SURF_PITCH, (8, 4, 32, 16), [0x11, 0x22, 0x33, 0xFF], 1);
+        println!("[gpu3d] 2D fill: the CP {} the commands", if ok { "read" } else { "did NOT read" });
+        let start = counter();
+        let (mut inside, mut outside) = (0, 0);
+        while inside != 0xFF33_2211 && counter() - start < 1_920_000 {
+            metallium_driver_rt::dma::flush(va(G3D_RING_VA) + surf_off, 65536);
+            // SAFETY: inside the 64 KiB surface mapped with slot 30.
+            unsafe {
+                inside = read_volatile(px(20, 10));
+                outside = read_volatile(px(40, 10)) | read_volatile(px(20, 3)) | read_volatile(px(7, 10)) | read_volatile(px(20, 20));
+            }
+        }
+        // where did the fences land, and did anything at all reach the surface?
+        let scratch_word = |o: usize| {
+            metallium_driver_rt::dma::flush(va(G3D_RING_VA) + g.size as usize * 4, 4096);
+            // SAFETY: the scratch page, in slot 30's mapping.
+            unsafe { read_volatile((va(G3D_RING_VA) + g.size as usize * 4 + o) as *const u32) }
+        };
+        let (mut first, mut count) = (usize::MAX, 0);
+        for i in 0..65536 / 4 {
+            // SAFETY: inside the 64 KiB surface.
+            let v = unsafe { read_volatile((va(G3D_RING_VA) + surf_off + i * 4) as *const u32) };
+            if v != 0 {
+                count += 1;
+                if first == usize::MAX {
+                    first = i * 4;
+                }
+            }
+        }
+        g.report("after the fill");
+        println!("[gpu3d] 2D fill: marks after the CCU layout {:#x}, the setup {:#x}, the markers {:#x}, the blit {:#x} (wanted 0xa1, 0xb2, 0xc3, 0xd4); CCU-flush fence {:#x}, cache-flush fence {:#x}; {count} non-zero words in the surface, first at byte {}", scratch_word(32), scratch_word(40), scratch_word(48), scratch_word(56), scratch_word(16), scratch_word(24), first as isize);
+        println!("[gpu3d] 2D fill {}: pixel inside {inside:#x} (wanted 0xff332211), outside {outside:#x} (wanted 0), ring read {} of {}", if ok && inside == 0xFF33_2211 && outside == 0 { "ok" } else { "FAILED" }, g.reg(CP_RB_RPTR), g.wptr);
     }
     // which buffer a task is bound to (`GPU_BIND`): its presents go to that buffer whatever they name
     let mut bound = [(u16::MAX, 0u8); 8];
