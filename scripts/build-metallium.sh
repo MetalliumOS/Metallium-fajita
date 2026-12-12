@@ -47,6 +47,15 @@ if [ "${FAJITA_GPU_PROBE:-0}" != 0 ]; then
     elif [ -f /usr/lib/firmware/qcom/a630_gmu.bin ]; then cp /usr/lib/firmware/qcom/a630_gmu.bin "$GMU_BIN"
     else echo "FAJITA_GPU_PROBE=1 needs the GMU firmware: set GMU_FW=<a630_gmu.bin>" >&2; exit 1; fi
 fi
+# ... and the CP's microcode (a630_sqe.fw, same rules: SQE_FW=<file> or the system's copy)
+SQE_BIN="$STAGE/kernel/src/platform/a630_sqe.fw"
+: > "$SQE_BIN"
+if [ "${FAJITA_GPU_PROBE:-0}" != 0 ]; then
+    if [ -n "${SQE_FW:-}" ]; then cp "$SQE_FW" "$SQE_BIN"
+    elif [ -f /usr/lib/firmware/qcom/a630_sqe.fw.zst ]; then zstd -dcq /usr/lib/firmware/qcom/a630_sqe.fw.zst > "$SQE_BIN"
+    elif [ -f /usr/lib/firmware/qcom/a630_sqe.fw ]; then cp /usr/lib/firmware/qcom/a630_sqe.fw "$SQE_BIN"
+    else echo "FAJITA_GPU_PROBE=1 needs the CP microcode: set SQE_FW=<a630_sqe.fw>" >&2; exit 1; fi
+fi
 
 # the link address: exactly the expected occurrences, or the general tree changed and this script must be looked at
 patch() { # patch <file> <from> <to> <count>

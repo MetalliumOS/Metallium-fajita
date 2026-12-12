@@ -23,6 +23,8 @@ const PDC_SEQ: usize = 0x0B48_0000;
 const SMMU: usize = 0x0504_0000;
 /// linux-firmware's GMU image (empty unless the build was made with `FAJITA_GPU_PROBE=1`; see `scripts/build-metallium.sh`).
 static GMU_FW: &[u8] = include_bytes!("a630_gmu.bin");
+/// linux-firmware's CP microcode (empty unless built with `FAJITA_GPU_PROBE=1`).
+static SQE_FW: &[u8] = include_bytes!("a630_sqe.fw");
 
 const CBCR_ENABLE: u32 = 1;
 const CBCR_OFF: u32 = 1 << 31;
@@ -269,41 +271,36 @@ fn micros_wait(mut done: impl FnMut() -> bool, us: u64) -> bool {
     }
 }
 
-/// This SMMU does not take "bypass" (a bypass S2CR reads back as fault), so the GMU's streams get a stage-1 context bank (translation, 4 KiB granule,
-/// 32-bit input) whose page table identity-maps the 2 MiB blocks holding the memory handed to the M3 (`a6xx_gmu_memory_alloc` + the arm-smmu setup).
-fn gmu_context_bank(a: usize, b: usize) -> Result<(), &'static str> {
+/// This SMMU does not take "bypass" (a bypass S2CR reads back as fault), so a master's streams get a stage-1 context bank (translation, 4 KiB granule,
+/// 32-bit input) whose page table identity-maps the 2 MiB blocks holding the memory handed to it (`a6xx_gmu_memory_alloc` + the arm-smmu setup).
+/// `streams` are (stream-match group, stream id) pairs; all of `memory` must lie in one GiB.
+fn smmu_bank(cb_index: usize, streams: &[(usize, u32)], memory: &[usize]) -> Result<(), &'static str> {
     use crate::{frame::phys, mem};
-    const CB: usize = 3;
     let idr1 = r(SMMU + 0x24);
     let ncb = (idr1 & 0xFF) as usize;
     let page = if idr1 >> 31 != 0 { 0x10000 } else { 0x1000 };
     let numpage = 1usize << ((idr1 >> 28 & 7) + 1);
-    let cb = SMMU + numpage * page + CB * page;
-    crate::kprintln!("[gpu] SMMU IDR1 {idr1:#x}: {ncb} context banks, page {page:#x}, {numpage} global pages: context bank {CB} at {cb:#x}");
-    if CB >= ncb {
+    let cb = SMMU + numpage * page + cb_index * page;
+    crate::kprintln!("[gpu] SMMU IDR1 {idr1:#x}: {ncb} context banks, page {page:#x}, {numpage} global pages: context bank {cb_index} at {cb:#x}");
+    if cb_index >= ncb {
         return Err("no such SMMU context bank");
     }
-    // the page table: level 1 (4 entries used), level 2 (the two 2 MiB blocks)
-    let tables = mem::alloc_contig(2, mem::OWNER_KERNEL).ok_or("no memory for the GMU's page table")?;
+    // the page table: level 1 (4 entries used), level 2 (the 2 MiB blocks)
+    let tables = mem::alloc_contig(2, mem::OWNER_KERNEL).ok_or("no memory for the page table")?;
     let (l1, l2) = (tables, tables + 4096);
-    let mut blocks = [0usize; 2];
-    for (i, addr) in [a, b].into_iter().enumerate() {
-        blocks[i] = addr & !0x1F_FFFF;
-        let (i1, i2) = (addr >> 30 & 3, addr >> 21 & 511);
-        if addr >> 32 != 0 {
-            return Err("GMU memory above 4 GiB");
+    let gib = memory[0] >> 30;
+    for &addr in memory {
+        if addr >> 32 != 0 || addr >> 30 != gib {
+            return Err("the memory is above 4 GiB or spans two GiB");
         }
-        phys::write_u64(l1 + 8 * i1, l2 as u64 | 3); // table descriptor (one level-2 table: all our blocks share a GiB)
-        // block descriptor: valid block, attribute 0, unprivileged access allowed (the M3 is not privileged), inner shareable, access flag
-        phys::write_u64(l2 + 8 * i2, blocks[i] as u64 | 1 | 1 << 6 | 3 << 8 | 1 << 10);
-    }
-    if blocks[0] >> 30 != blocks[1] >> 30 {
-        return Err("the GMU's memory spans two GiB");
+        phys::write_u64(l1 + 8 * (addr >> 30 & 3), l2 as u64 | 3); // table descriptor
+        // block descriptor: valid block, attribute 0, unprivileged access allowed (the masters are not privileged), inner shareable, access flag
+        phys::write_u64(l2 + 8 * (addr >> 21 & 511), (addr & !0x1F_FFFF) as u64 | 1 | 1 << 6 | 3 << 8 | 1 << 10);
     }
     crate::cache::clean(tables, 8192);
     // the context bank's configuration, then the stream mapping
-    w(SMMU + 0x1000 + 4 * CB, 1 << 16); // CBAR: stage 1 translation, stage 2 bypass
-    w(SMMU + 0x1800 + 4 * CB, 1); // CBA2R: AArch64
+    w(SMMU + 0x1000 + 4 * cb_index, 1 << 16); // CBAR: stage 1 translation, stage 2 bypass
+    w(SMMU + 0x1800 + 4 * cb_index, 1); // CBA2R: AArch64
     w(cb + 0x30, 32 | 3 << 12 | 1 << 23); // TCR: T0SZ 32, inner shareable, non-cacheable walks, 4 KiB granule, TTBR1 off
     w(cb + 0x10, 2 | 1 << 4 | 7 << 15); // TCR2: 40-bit output, 64-bit, sign-extension bit "upstream" (else bit 31 of 0xC...... picks the disabled TTBR1)
     w(cb + 0x20, l1 as u32);
@@ -313,15 +310,19 @@ fn gmu_context_bank(a: usize, b: usize) -> Result<(), &'static str> {
     w(cb + 0x618, 0); // TLBIALL
     w(cb + 0x7F0, 0);
     w(cb, 1 << 6 | 1 << 5 | 1 << 2 | 1 << 1 | 1); // SCTLR: fault reporting, access flag, TRE, MMU on
-    for (grp, sid) in [(3usize, 4u32), (4, 5)] {
+    for &(grp, sid) in streams {
         w(SMMU + 0x800 + 4 * grp, 1 << 31 | sid); // SMR: valid, id, mask 0
-        w(SMMU + 0xC00 + 4 * grp, CB as u32); // S2CR: translation through context bank CB
+        w(SMMU + 0xC00 + 4 * grp, cb_index as u32); // S2CR: translation through the context bank
     }
     w(SMMU + SMMU_STLBIALL, 0);
     w(SMMU + SMMU_STLBGSYNC, 0);
     let synced = micros_wait(|| r(SMMU + SMMU_STLBGSTATUS) & 1 == 0, 1000);
-    crate::kprintln!("[gpu] SMMU: context bank {CB} SCTLR {:#x} TTBR0 {:#x} TCR {:#x}; S2CR3 {:#x} S2CR4 {:#x} (sync {})", r(cb), r(cb + 0x20), r(cb + 0x30), r(SMMU + 0xC0C), r(SMMU + 0xC10), if synced { "done" } else { "timed out" });
+    crate::kprintln!("[gpu] SMMU: context bank {cb_index} SCTLR {:#x} TTBR0 {:#x} TCR {:#x} (sync {})", r(cb), r(cb + 0x20), r(cb + 0x30), if synced { "done" } else { "timed out" });
     Ok(())
+}
+
+fn gmu_context_bank(a: usize, b: usize) -> Result<(), &'static str> {
+    smmu_bank(3, &[(3, 4), (4, 5)], &[a, b])
 }
 
 /// Stage 2b: the GMU's boot (`a6xx_gmu_fw_start`): its SMMU streams to bypass, memory for its HFI table and log, the registers Linux sets before
@@ -641,6 +642,95 @@ fn stage4a() -> Result<(), &'static str> {
         let _ = r(gpu_reg(reg));
     }
     crate::kprintln!("[gpu] stage 4a done: the GPU answers (RBBM_STATUS {status:#x})");
+    let r = stage4b();
     gmu_w(GMU_HOST2GMU_INTR_SET, 1 << OOB_GPU_SET.1);
-    Ok(())
+    r
+}
+
+// ---- stage 4b: microcode, ringbuffer, CP start -------------------------------------------------------------------------------------------
+
+fn gpu_w(reg: usize, v: u32) {
+    w(gpu_reg(reg), v)
+}
+
+fn gpu_w64(reg: usize, v: u64) {
+    gpu_w(reg, v as u32);
+    gpu_w(reg + 1, (v >> 32) as u32);
+}
+
+/// A type-7 packet header (`pkt7_hdr`): opcode and dword count, each with its odd-parity bit.
+fn pkt7(opcode: u32, count: u32) -> u32 {
+    let parity = |v: u32| (!v.count_ones() & 1) as u32;
+    0x7000_0000 | count & 0x3FFF | parity(count) << 15 | (opcode & 0x7F) << 16 | parity(opcode) << 23
+}
+
+const CP_ME_INIT: u32 = 72;
+const CP_SET_SECURE_MODE: u32 = 102;
+const RING_BYTES: usize = 32768;
+
+/// Stage 4b: the GPU's SMMU context bank, the CP's microcode in memory, the setup registers `hw_init` writes before the CP starts (the clock-gating,
+/// access-protection and UBWC tables are left out: not needed to run commands), the ringbuffer, and the CP's first packet (`CP_ME_INIT`).
+/// The GPU is still in secure mode: the zap shader is the next step.
+fn stage4b() -> Result<(), &'static str> {
+    use crate::{frame::phys, mem};
+    if SQE_FW.len() < 4096 {
+        return Err("no CP microcode in this build");
+    }
+    let ucode = &SQE_FW[4..]; // (`adreno_fw_create_bo`: the first dword is not part of the image)
+    let ucode_pages = ucode.len().div_ceil(4096);
+    let ring_pages = RING_BYTES / 4096;
+    let pa = mem::alloc_contig(ucode_pages + ring_pages + 1, mem::OWNER_KERNEL).ok_or("no memory for the GPU")?;
+    let (sqe, ring, scratch) = (pa, pa + ucode_pages * 4096, pa + (ucode_pages + ring_pages) * 4096);
+    phys::zero(pa, (ucode_pages + ring_pages + 1) * 4096);
+    phys::copy_to(sqe, ucode);
+    let v0 = u32::from_le_bytes([ucode[0], ucode[1], ucode[2], ucode[3]]);
+    let v2 = u32::from_le_bytes([ucode[8], ucode[9], ucode[10], ucode[11]]);
+    let ok = (v0 & 0xF == 0xA && v2 & 0xF >= 1) || v0 & 0xFFF >= 0x190;
+    crate::kprintln!("[gpu] CP microcode: {} bytes at {sqe:#x}, version word {v0:#x} (patched or >= 1.90: {})", ucode.len(), if ok { "yes" } else { "NO" });
+    if !ok {
+        return Err("the CP microcode is too old");
+    }
+    crate::cache::clean(pa, (ucode_pages + ring_pages + 1) * 4096);
+    // the GPU's stream 0 (user), through its own context bank 0
+    smmu_bank(0, &[(0, 0)], &[sqe, ring])?;
+    // a6xx hw_init, the parts a command needs
+    for reg in [0x842usize, 0xC01, 0x8601, 0x8E05, 0x9E01, 0xBE05, 0xA601, 0x9601, 0xE00, 0xAE01, 0xB601, 0xF810] {
+        gpu_w(reg, 1); // 64-bit addressing for every block
+    }
+    gpu_w(0x10, 3); // RBBM_VBIF_CLIENT_QOS_CNTL
+    gpu_w(0x302A, 9); // VBIF_GATE_OFF_WRREQ_EN (A630)
+    gpu_w(0x50B, 0xFFFF_FFFF); // RBBM_PERFCTR_GPU_BUSY_MASKED
+    gpu_w64(0xE05, 0x0001_FFFF_FFFF_FFC0); // UCHE_WRITE_RANGE_MAX
+    gpu_w64(0xE09, 0x0001_FFFF_FFFF_F000); // UCHE_TRAP_BASE
+    gpu_w64(0xE07, 0x0001_FFFF_FFFF_F000); // UCHE_WRITE_THRU_BASE
+    gpu_w64(0xE0B, 0x10_0000); // UCHE_GMEM_RANGE_MIN: GMEM at 1 MiB ...
+    gpu_w64(0xE0D, 0x10_0000 + 0x10_0000 - 1); // ... 1 MiB of it (the 630's)
+    gpu_w(0xE18, 0x804); // UCHE_FILTER_CNTL
+    gpu_w(0xE17, 4); // UCHE_CACHE_WAYS
+    gpu_w(0x8C2, 0x010000C0); // CP_ROQ_THRESHOLDS_2
+    gpu_w(0x8C1, 0x8040362C); // CP_ROQ_THRESHOLDS_1
+    gpu_w(0x8C3, 128); // CP_MEM_POOL_SIZE
+    gpu_w(0x9E00, 0x0018_0000); // PC_DBG_ECO_CNTL: the 630's primitive FIFO threshold
+    gpu_w(0x98D, 1); // CP_AHB_CNTL: default slave response "error"
+    gpu_w(0x500, 1); // RBBM_PERFCTR_CNTL
+    gpu_w(0x1F, 1 << 30 | 0x1F_FFFF); // RBBM_INTERFACE_HANG_INT_CNTL
+    gpu_w(0xE19, 1 << 7 | 1); // UCHE_CLIENT_PF
+    gpu_w(0x38, 0); // RBBM_INT_0_MASK: no interrupts (this stage polls)
+    crate::kprintln!("[gpu] GPU setup registers written");
+    gpu_w64(0x830, sqe as u64); // CP_SQE_INSTR_BASE
+    gpu_w64(0x800, ring as u64); // CP_RB_BASE
+    gpu_w(0x802, 12 | 2 << 8 | 0x0800_0000); // CP_RB_CNTL: 32 KiB, 32-byte blocks, no read-pointer write-back
+    crate::kprintln!("[gpu] ring {ring:#x}, scratch {scratch:#x}; starting the CP's SQE");
+    gpu_w(0x808, 1); // CP_SQE_CNTL: run
+    // CP_ME_INIT
+    let init = [pkt7(CP_ME_INIT, 8), 0x2F, 3, 0x2000_0000, 0, 0, 0, 0, 0];
+    for (i, v) in init.into_iter().enumerate() {
+        phys::write_u32(ring + 4 * i, v);
+    }
+    crate::cache::clean(ring, 4096);
+    gpu_w(0x807, init.len() as u32); // CP_RB_WPTR
+    let done = micros_wait(|| r(gpu_reg(0x806)) == init.len() as u32, 100_000);
+    crate::kprintln!("[gpu] CP_ME_INIT {}: RPTR {} WPTR {}, RBBM_STATUS {:#x}, INT_0_STATUS {:#x}, CP_HW_FAULT {:#x}, CP_STATUS_1 {:#x}", if done { "consumed" } else { "NOT consumed" }, r(gpu_reg(0x806)), r(gpu_reg(0x807)), r(gpu_reg(0x210)), r(gpu_reg(0x201)), r(gpu_reg(0x821)), r(gpu_reg(0x825)));
+    let _ = CP_SET_SECURE_MODE;
+    if done { Ok(()) } else { Err("the CP did not consume its first packet") }
 }
