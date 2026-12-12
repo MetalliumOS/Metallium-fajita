@@ -41,7 +41,7 @@ assemble user
 # (GMU_FW=<file> or the system's /usr/lib/firmware/qcom/a630_gmu.bin[.zst]); any other build gets an empty file, which the probe refuses.
 GMU_BIN="$STAGE/kernel/src/platform/a630_gmu.bin"
 : > "$GMU_BIN"
-if [ "${FAJITA_GPU_PROBE:-0}" != 0 ]; then
+if [ "${FAJITA_GPU_PROBE:-0}" != 0 ] || [ "${FAJITA_GPU3D:-0}" != 0 ]; then
     if [ -n "${GMU_FW:-}" ]; then cp "$GMU_FW" "$GMU_BIN"
     elif [ -f /usr/lib/firmware/qcom/a630_gmu.bin.zst ]; then zstd -dcq /usr/lib/firmware/qcom/a630_gmu.bin.zst > "$GMU_BIN"
     elif [ -f /usr/lib/firmware/qcom/a630_gmu.bin ]; then cp /usr/lib/firmware/qcom/a630_gmu.bin "$GMU_BIN"
@@ -50,7 +50,7 @@ fi
 # ... and the CP's microcode (a630_sqe.fw, same rules: SQE_FW=<file> or the system's copy)
 SQE_BIN="$STAGE/kernel/src/platform/a630_sqe.fw"
 : > "$SQE_BIN"
-if [ "${FAJITA_GPU_PROBE:-0}" != 0 ]; then
+if [ "${FAJITA_GPU_PROBE:-0}" != 0 ] || [ "${FAJITA_GPU3D:-0}" != 0 ]; then
     if [ -n "${SQE_FW:-}" ]; then cp "$SQE_FW" "$SQE_BIN"
     elif [ -f /usr/lib/firmware/qcom/a630_sqe.fw.zst ]; then zstd -dcq /usr/lib/firmware/qcom/a630_sqe.fw.zst > "$SQE_BIN"
     elif [ -f /usr/lib/firmware/qcom/a630_sqe.fw ]; then cp /usr/lib/firmware/qcom/a630_sqe.fw "$SQE_BIN"
@@ -60,7 +60,7 @@ fi
 # (linux-firmware's sdm845/a630_zap.mbn is the fallback, and the secure side refuses it on a retail phone.)
 ZAP_BIN="$STAGE/kernel/src/platform/a630_zap.mbn"
 : > "$ZAP_BIN"
-if [ "${FAJITA_GPU_PROBE:-0}" != 0 ]; then
+if [ "${FAJITA_GPU_PROBE:-0}" != 0 ] || [ "${FAJITA_GPU3D:-0}" != 0 ]; then
     if [ -n "${ZAP_FW:-}" ]; then cp "$ZAP_FW" "$ZAP_BIN"
     elif [ -f /usr/lib/firmware/qcom/sdm845/a630_zap.mbn.zst ]; then zstd -dcq /usr/lib/firmware/qcom/sdm845/a630_zap.mbn.zst > "$ZAP_BIN"
     elif [ -f /usr/lib/firmware/qcom/sdm845/a630_zap.mbn ]; then cp /usr/lib/firmware/qcom/sdm845/a630_zap.mbn "$ZAP_BIN"

@@ -91,3 +91,5 @@ pstore zone at 0xAC440000). `FAJITA_WFE_IDLE=1` brings back the old `wfe` workar
 
 The display's scanout buffer is mapped as normal cached memory and each copied row is cleaned to memory (`gpu.rs`); as device memory a full-screen copy was far too slow.
 
+
+`FAJITA_GPU3D=1` (with `ZAP_FW=<the phone's own a630_zap.elf>`): the kernel brings the Adreno 630 up at boot and leaves it on; the display driver task gets its ring and register page and proves it with a fence of its own.

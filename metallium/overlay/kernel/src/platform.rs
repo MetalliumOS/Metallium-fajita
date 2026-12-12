@@ -553,7 +553,18 @@ pub const OBJ_TOUCH_I2C: u16 = 52;
 pub const OBJ_TOUCH_PIN: u16 = 53;
 
 /// The input task (role 14) gets the touchscreen: the I2C engine in slot 12, the interrupt pin's page in slot 13 (`user/src/touch.rs`).
+/// The GPU's register page (CP read and write pointers) and its ring with the scratch page after it, for the display driver (role 12), which owns the
+/// GPU's command queue (`user/src/gpu.rs`). Slots 14 and 30 of its table (15 is the console's); the ring's address and write pointer are in its command page at `GPU3D_INFO`.
+pub const OBJ_GPU3D_REGS: u16 = 54;
+pub const OBJ_GPU3D_RING: u16 = 55;
+pub const GPU3D_INFO: usize = 0x140;
+pub const GPU3D_MAGIC: u32 = 0x4433_5047;
+
 pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
+    if role == 12 && GPU3D_UP.load(Relaxed) {
+        grant(14, Kind::Memory, OBJ_GPU3D_REGS, R_MAP | R_WRITE | R_INFO);
+        grant(30, Kind::Memory, OBJ_GPU3D_RING, R_MAP | R_WRITE | R_INFO);
+    }
     if role == 14 {
         grant(12, Kind::Memory, OBJ_TOUCH_I2C, R_MAP | R_WRITE | R_INFO);
         grant(13, Kind::Memory, OBJ_TOUCH_PIN, R_MAP | R_WRITE | R_INFO);
@@ -571,9 +582,35 @@ const SCREEN: (usize, usize) = (1080, 2340);
 
 static BACK_PAGES: AtomicUsize = AtomicUsize::new(0);
 
+static GPU3D_UP: AtomicBool = AtomicBool::new(false);
+static CMD_PAGE: AtomicUsize = AtomicUsize::new(0);
+
+/// A build with `FAJITA_GPU3D=1`: bring the Adreno 630 up (`adreno.rs`) and give the display driver its ring.
+fn gpu3d() {
+    let cmd = CMD_PAGE.load(Relaxed);
+    if option_env!("FAJITA_GPU3D").is_none() || cmd == 0 {
+        return;
+    }
+    match adreno::service() {
+        Ok(g) => {
+            let pages = adreno::RING_DWORDS as usize * 4 / mem::PAGE + 1;
+            set(OBJ_GPU3D_REGS, ObjKind::Mmio, adreno::REGS_PAGE, 1, 0);
+            set(OBJ_GPU3D_RING, ObjKind::Dma, g.ring, pages, 0);
+            for (i, v) in [GPU3D_MAGIC, g.ring as u32, g.wptr, adreno::RING_DWORDS].iter().enumerate() {
+                // SAFETY: the display driver's command page (a RAM frame the kernel allocated in `display`); the words lie at `GPU3D_INFO`.. inside it.
+                unsafe { core::ptr::write_volatile((crate::frame::phys::va(cmd) + GPU3D_INFO + 4 * i) as *mut u32, *v) };
+            }
+            GPU3D_UP.store(true, Relaxed);
+            kprintln!("[gpu3d] the Adreno is up: ring {:#x}, write pointer {}", g.ring, g.wptr);
+        }
+        Err(e) => kprintln!("[gpu3d] not started: {e}"),
+    }
+}
+
 pub fn probe_devices() {
     ram_disk();
     display();
+    gpu3d();
     // The input task: the general registry starts it for a keyboard device, so the keyboard's objects exist (as empty pages: the virtio
     // keyboard it looks for first is not there), and the touchscreen's are added. It must run even when no input device answers: the
     // greeter asks it whether there is a touch screen before it draws anything (first greeter run on the phone: it waited for ever).
@@ -654,6 +691,7 @@ fn display() {
     set(OBJ_GPU_CMD, ObjKind::Dma, cmd, 1, 0);
     set(OBJ_GPU_FB, ObjKind::Dma, back, back_pages, 0); // what the console draws into
     fbcon::set_handover_page(cmd);
+    CMD_PAGE.store(cmd, Relaxed);
     if interactive() || only() == 15 {
         // the other ttys' buffers (Ctrl+Alt+F2..F4)
         for t in 1..tty_buffers() {

@@ -188,6 +188,84 @@ fn init() -> Result<Panel, &'static str> {
     Ok(p)
 }
 
+/// The Adreno's command queue, when the kernel brought the GPU up (`FAJITA_GPU3D` builds: slot 14 the page holding CP_RB_RPTR/WPTR, slot 30 the ring
+/// and the scratch page after it; the ring's physical address, the write pointer and the ring size are in the command page at `G3D_INFO`).
+const G3D_INFO: usize = 0x140;
+const G3D_MAGIC: u32 = 0x4433_5047;
+const G3D_REGS_VA: usize = 0x8024_0000;
+const G3D_RING_VA: usize = 0x8030_0000;
+const CP_RB_RPTR: usize = 0x18;
+const CP_RB_WPTR: usize = 0x1C;
+const CP_EVENT_WRITE: u32 = 70;
+const CACHE_FLUSH_TS: u32 = 4;
+
+/// The CP's packet header: opcode and dword count, each with its odd-parity bit (`pkt7_hdr`).
+fn pkt7(opcode: u32, count: u32) -> u32 {
+    let parity = |v: u32| !v.count_ones() & 1;
+    0x7000_0000 | count & 0x3FFF | parity(count) << 15 | (opcode & 0x7F) << 16 | parity(opcode) << 23
+}
+
+struct Gpu3d {
+    ring_pa: u64,
+    size: u32,
+    wptr: u32,
+}
+
+impl Gpu3d {
+    fn init() -> Option<Gpu3d> {
+        if cmd32(G3D_INFO) != G3D_MAGIC || mem_map(14, G3D_REGS_VA, true) != 0 || mem_map(30, G3D_RING_VA, true) != 0 {
+            return None;
+        }
+        Some(Gpu3d { ring_pa: cmd32(G3D_INFO + 4) as u64, wptr: cmd32(G3D_INFO + 8), size: cmd32(G3D_INFO + 12) })
+    }
+
+    fn reg(&self, off: usize) -> u32 {
+        // SAFETY: the GPU register page (slot 14, device memory) mapped in `init`; `off` is 0x18 or 0x1C.
+        unsafe { read_volatile((va(G3D_REGS_VA) + off) as *const u32) }
+    }
+
+    /// Put `words` on the ring and tell the CP (wraps with NOPs when they do not fit before the end). Returns the new write pointer.
+    fn submit(&mut self, words: &[u32]) -> u32 {
+        let ring = va(G3D_RING_VA) as *mut u32;
+        let n = words.len() as u32;
+        if self.wptr + n > self.size {
+            let pad = self.size - self.wptr; // (one NOP packet filling up to the end)
+            // SAFETY: indices below `size` dwords, inside the ring mapped in `init`.
+            unsafe { write_volatile(ring.add(self.wptr as usize), pkt7(16, pad - 1)) };
+            for i in 1..pad {
+                unsafe { write_volatile(ring.add((self.wptr + i) as usize), 0) };
+            }
+            self.wptr = 0;
+        }
+        for (i, &w) in words.iter().enumerate() {
+            // SAFETY: as above: `wptr + n <= size`.
+            unsafe { write_volatile(ring.add(self.wptr as usize + i), w) };
+        }
+        metallium_driver_rt::dma::clean(va(G3D_RING_VA) + self.wptr as usize * 4, words.len() * 4);
+        self.wptr += n;
+        // SAFETY: CP_RB_WPTR in the register page mapped in `init`; the clean above ended with a barrier, so the CP sees the packets first.
+        unsafe { write_volatile((va(G3D_REGS_VA) + CP_RB_WPTR) as *mut u32, self.wptr) };
+        self.wptr
+    }
+
+    /// Wait (at most 100 ms) until the CP has read everything up to `wptr`.
+    fn idle(&self, wptr: u32) -> bool {
+        let start = counter();
+        while self.reg(CP_RB_RPTR) != wptr {
+            if counter() - start > 1_920_000 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// A fence: flush the GPU's caches, then write `value` at `iova` (inside the scratch page after the ring).
+    fn fence(&mut self, iova: u64, value: u32) -> bool {
+        let w = self.submit(&[pkt7(CP_EVENT_WRITE, 4), CACHE_FLUSH_TS, iova as u32, (iova >> 32) as u32, value]);
+        self.idle(w)
+    }
+}
+
 pub fn gpu_driver() -> ! {
     println!("[gpu] driver starting (OnePlus 6T panel)");
     let mut p = match init() {
@@ -197,6 +275,23 @@ pub fn gpu_driver() -> ! {
             exit(1)
         }
     };
+    // the Adreno (builds with FAJITA_GPU3D): prove the queue works from here, then keep it for the clients
+    let mut g3d = Gpu3d::init();
+    if let Some(g) = g3d.as_mut() {
+        let scratch = g.ring_pa + g.size as u64 * 4;
+        let word = (va(G3D_RING_VA) + g.size as usize * 4 + 64) as *const u32;
+        metallium_driver_rt::dma::flush(word as usize, 4);
+        let ok = g.fence(scratch + 64, 0xFEED_0001);
+        // the fence's write lands after the CP has read the packet (the cache flush comes first): poll for it, at most 100 ms
+        let start = counter();
+        let mut got = 0;
+        while got != 0xFEED_0001 && counter() - start < 1_920_000 {
+            metallium_driver_rt::dma::flush(word as usize, 4);
+            // SAFETY: a word of the scratch page, inside slot 30's mapping.
+            got = unsafe { read_volatile(word) };
+        }
+        println!("[gpu3d] fence from the driver task: {} (wrote {got:#x}), ring read {} of {}", if ok && got == 0xFEED_0001 { "ok" } else { "FAILED" }, g.reg(CP_RB_RPTR), g.wptr);
+    }
     // which buffer a task is bound to (`GPU_BIND`): its presents go to that buffer whatever they name
     let mut bound = [(u16::MAX, 0u8); 8];
     let unpack = |v: u64| (v as usize & 0xffff, (v >> 16) as usize & 0xffff, (v >> 32) as usize & 0xffff, (v >> 48) as usize);

@@ -390,7 +390,7 @@ fn stage2b() -> Result<(), &'static str> {
     stage3(pa)
 }
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 static DEBUG_PA: AtomicUsize = AtomicUsize::new(0);
 
 // ---- stage 3: HFI, the GX domain and the GMU's boot messages --------------------------------------------------------------------------------
@@ -646,8 +646,35 @@ fn stage4a() -> Result<(), &'static str> {
     }
     crate::kprintln!("[gpu] stage 4a done: the GPU answers (RBBM_STATUS {status:#x})");
     let r = stage4b();
-    gmu_w(GMU_HOST2GMU_INTR_SET, 1 << OOB_GPU_SET.1);
+    // (a service keeps the GMU's "GPU_SET" request: the GPU stays powered for the driver that now owns the ring)
+    if !(KEEP.load(Ordering::Relaxed) && r.is_ok()) {
+        gmu_w(GMU_HOST2GMU_INTR_SET, 1 << OOB_GPU_SET.1);
+    }
     r
+}
+
+/// Run the whole bring-up for a driver task and leave the GPU on: the ring the CP reads (its first `wptr` dwords are consumed), and the scratch page
+/// after it (`ring + RING_BYTES`; the kernel's own self-test used its first 16 bytes), both inside the 2 MiB the GPU's SMMU context bank maps.
+pub struct Gpu {
+    pub ring: usize,
+    pub wptr: u32,
+}
+
+/// The page of GPU registers holding CP_RB_RPTR (+0x18) and CP_RB_WPTR (+0x1C).
+pub const REGS_PAGE: usize = 0x0500_2000;
+pub const RING_DWORDS: u32 = (RING_BYTES / 4) as u32;
+
+static KEEP: AtomicBool = AtomicBool::new(false);
+static RING_PA: AtomicUsize = AtomicUsize::new(0);
+static WPTR: AtomicUsize = AtomicUsize::new(0);
+
+pub fn service() -> Result<Gpu, &'static str> {
+    KEEP.store(true, Ordering::Relaxed);
+    probe()?;
+    match RING_PA.load(Ordering::Relaxed) {
+        0 => Err("the GPU did not report its ring"),
+        ring => Ok(Gpu { ring, wptr: WPTR.load(Ordering::Relaxed) as u32 }),
+    }
 }
 
 // ---- stage 4b: microcode, ringbuffer, CP start -------------------------------------------------------------------------------------------
@@ -774,7 +801,13 @@ fn stage4b() -> Result<(), &'static str> {
     }, 100_000);
     let cb0 = SMMU + 8 * 0x1000;
     crate::kprintln!("[gpu] commands {}: mem-write word {:#x} (wanted {MAGIC:#x}), fence word {:#x} (wanted {FENCE:#x}); RPTR {} WPTR {}, RBBM_STATUS {:#x}, CP_HW_FAULT {:#x}, INT_0_STATUS {:#x}; SMMU context bank 0 FSR {:#x} FAR {:#x}", if done { "consumed" } else { "NOT consumed" }, got.0, got.1, r(gpu_reg(0x806)), r(gpu_reg(0x807)), r(gpu_reg(0x210)), r(gpu_reg(0x821)), r(gpu_reg(0x201)), r(cb0 + 0x58), r(cb0 + 0x60));
-    if done && got.0 == MAGIC && got.1 == FENCE { Ok(()) } else { Err("the GPU did not write to memory") }
+    if done && got.0 == MAGIC && got.1 == FENCE {
+        RING_PA.store(ring, Ordering::Relaxed);
+        WPTR.store(at + cmds.len(), Ordering::Relaxed);
+        Ok(())
+    } else {
+        Err("the GPU did not write to memory")
+    }
 }
 
 // ---- the zap shader --------------------------------------------------------------------------------------------------------------------------
