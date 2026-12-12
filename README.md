@@ -67,7 +67,7 @@ restart is LineageOS as before.
 ## Debug builds
 `FAJITA_SCREENLOG=1` keeps the kernel log on the screen for the whole run (a restart cannot carry the log out: the phone resets cold and the pstore header decays, so LineageOS
 discards it). `FAJITA_TOUCH_STATUS=1` prints a status line of the touch driver every 5 s (reads, finger samples, how often it is polled, how long a sleep really takes);
-`FAJITA_GPU_PROBE=1` runs stage 1 of the Adreno 630 driver at boot (`platform/adreno.rs`: GPU power domain and clocks, then a read-back of the GMU's registers; each step is logged before the next block is touched, so the last line says where a hang stopped); `FAJITA_GPU_TIMING=1` prints one line every 5 s from the display driver (presents, slowest copy and kick). `FAJITA_WATCHDOG=<seconds>` restarts the phone after that time.
+`FAJITA_GPU_PROBE=1` runs stage 1 of the Adreno 630 driver at boot (`platform/adreno.rs`: GPU power domain and clocks, the GMU's firmware and boot, the HFI exchange, the GPU's SMMU context bank, the CP's microcode and ring, the zap shader (`ZAP_FW=<the phone's own a630_zap.elf>`) and a command that writes memory; each step is logged before the next block is touched, so the last line says where a hang stopped); `FAJITA_GPU_TIMING=1` prints one line every 5 s from the display driver (presents, slowest copy and kick). `FAJITA_WATCHDOG=<seconds>` restarts the phone after that time.
 
 ## Reading the log without a screen photo
 `FAJITA_WATCHDOG=20 FAJITA_CRASH_DUMP=<seconds>` runs the image for that long, then stops the phone in Qualcomm crash dump mode on purpose; `scripts/read-dump-log.sh` then reads the whole kernel log

@@ -56,6 +56,16 @@ if [ "${FAJITA_GPU_PROBE:-0}" != 0 ]; then
     elif [ -f /usr/lib/firmware/qcom/a630_sqe.fw ]; then cp /usr/lib/firmware/qcom/a630_sqe.fw "$SQE_BIN"
     else echo "FAJITA_GPU_PROBE=1 needs the CP microcode: set SQE_FW=<a630_sqe.fw>" >&2; exit 1; fi
 fi
+# ... and the zap shader. It is signed for one device: use the phone's own (adb root; adb pull /vendor/firmware/a630_zap.elf) as ZAP_FW=<file>.
+# (linux-firmware's sdm845/a630_zap.mbn is the fallback, and the secure side refuses it on a retail phone.)
+ZAP_BIN="$STAGE/kernel/src/platform/a630_zap.mbn"
+: > "$ZAP_BIN"
+if [ "${FAJITA_GPU_PROBE:-0}" != 0 ]; then
+    if [ -n "${ZAP_FW:-}" ]; then cp "$ZAP_FW" "$ZAP_BIN"
+    elif [ -f /usr/lib/firmware/qcom/sdm845/a630_zap.mbn.zst ]; then zstd -dcq /usr/lib/firmware/qcom/sdm845/a630_zap.mbn.zst > "$ZAP_BIN"
+    elif [ -f /usr/lib/firmware/qcom/sdm845/a630_zap.mbn ]; then cp /usr/lib/firmware/qcom/sdm845/a630_zap.mbn "$ZAP_BIN"
+    else echo "FAJITA_GPU_PROBE=1 needs the zap shader: set ZAP_FW=<a630_zap.mbn>" >&2; exit 1; fi
+fi
 
 # the link address: exactly the expected occurrences, or the general tree changed and this script must be looked at
 patch() { # patch <file> <from> <to> <count>

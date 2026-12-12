@@ -25,6 +25,9 @@ const SMMU: usize = 0x0504_0000;
 static GMU_FW: &[u8] = include_bytes!("a630_gmu.bin");
 /// linux-firmware's CP microcode (empty unless built with `FAJITA_GPU_PROBE=1`).
 static SQE_FW: &[u8] = include_bytes!("a630_sqe.fw");
+/// The zap shader: a signed Qualcomm ELF, which the secure side checks against the device's fused keys, so it must be the phone's own
+/// (`/vendor/firmware/a630_zap.elf`; linux-firmware's is signed for development boards and is refused). Empty unless built with `FAJITA_GPU_PROBE=1`.
+static ZAP_FW: &[u8] = include_bytes!("a630_zap.mbn");
 
 const CBCR_ENABLE: u32 = 1;
 const CBCR_OFF: u32 = 1 << 31;
@@ -731,6 +734,151 @@ fn stage4b() -> Result<(), &'static str> {
     gpu_w(0x807, init.len() as u32); // CP_RB_WPTR
     let done = micros_wait(|| r(gpu_reg(0x806)) == init.len() as u32, 100_000);
     crate::kprintln!("[gpu] CP_ME_INIT {}: RPTR {} WPTR {}, RBBM_STATUS {:#x}, INT_0_STATUS {:#x}, CP_HW_FAULT {:#x}, CP_STATUS_1 {:#x}", if done { "consumed" } else { "NOT consumed" }, r(gpu_reg(0x806)), r(gpu_reg(0x807)), r(gpu_reg(0x210)), r(gpu_reg(0x201)), r(gpu_reg(0x821)), r(gpu_reg(0x825)));
-    let _ = CP_SET_SECURE_MODE;
-    if done { Ok(()) } else { Err("the CP did not consume its first packet") }
+    if !done {
+        return Err("the CP did not consume its first packet");
+    }
+    zap_shader()?;
+    // the CP leaves secure mode (`hw_init`: CP_SET_SECURE_MODE 0, flush, idle)
+    let at = init.len();
+    for (i, v) in [pkt7(CP_SET_SECURE_MODE, 1), 0].into_iter().enumerate() {
+        phys::write_u32(ring + 4 * (at + i), v);
+    }
+    crate::cache::clean(ring, 4096);
+    gpu_w(0x807, (at + 2) as u32);
+    let done = micros_wait(|| r(gpu_reg(0x806)) == (at + 2) as u32, 100_000);
+    crate::kprintln!("[gpu] CP_SET_SECURE_MODE 0 {}: RPTR {} WPTR {}, RBBM_SECVID_TRUST_CNTL {:#x}, RBBM_STATUS {:#x}, CP_HW_FAULT {:#x}", if done { "consumed" } else { "NOT consumed" }, r(gpu_reg(0x806)), r(gpu_reg(0x807)), r(gpu_reg(0xF400)), r(gpu_reg(0x210)), r(gpu_reg(0x821)));
+    if !done {
+        return Err("the CP did not leave secure mode");
+    }
+    // the first real work: the CP writes a word into memory (CP_MEM_WRITE: address low, address high, data), and the host reads it back
+    const CP_MEM_WRITE: u32 = 61;
+    const MAGIC: u32 = 0xC0FF_EE42;
+    let at = at + 2;
+    // then the fence Linux uses: CP_EVENT_WRITE with CACHE_FLUSH_TS (flush the GPU's caches, then write the value), to the next word
+    const CP_EVENT_WRITE: u32 = 70;
+    const CACHE_FLUSH_TS: u32 = 4;
+    const FENCE: u32 = 0x1234_5678;
+    let fence_at = scratch + 8;
+    let cmds = [pkt7(CP_MEM_WRITE, 3), scratch as u32, (scratch >> 32) as u32, MAGIC, pkt7(CP_EVENT_WRITE, 4), CACHE_FLUSH_TS, fence_at as u32, (fence_at >> 32) as u32, FENCE];
+    for (i, v) in cmds.into_iter().enumerate() {
+        phys::write_u32(ring + 4 * (at + i), v);
+    }
+    crate::cache::clean(ring, 4096);
+    gpu_w(0x807, (at + cmds.len()) as u32);
+    let done = micros_wait(|| r(gpu_reg(0x806)) == (at + cmds.len()) as u32, 100_000);
+    let mut got = (0, 0);
+    micros_wait(|| {
+        crate::cache::invalidate(scratch, 4096);
+        got = (phys::read_u32(scratch), phys::read_u32(fence_at));
+        got.1 == FENCE
+    }, 100_000);
+    let cb0 = SMMU + 8 * 0x1000;
+    crate::kprintln!("[gpu] commands {}: mem-write word {:#x} (wanted {MAGIC:#x}), fence word {:#x} (wanted {FENCE:#x}); RPTR {} WPTR {}, RBBM_STATUS {:#x}, CP_HW_FAULT {:#x}, INT_0_STATUS {:#x}; SMMU context bank 0 FSR {:#x} FAR {:#x}", if done { "consumed" } else { "NOT consumed" }, got.0, got.1, r(gpu_reg(0x806)), r(gpu_reg(0x807)), r(gpu_reg(0x210)), r(gpu_reg(0x821)), r(gpu_reg(0x201)), r(cb0 + 0x58), r(cb0 + 0x60));
+    if done && got.0 == MAGIC && got.1 == FENCE { Ok(()) } else { Err("the GPU did not write to memory") }
+}
+
+// ---- the zap shader --------------------------------------------------------------------------------------------------------------------------
+
+/// A secure-monitor call, standard convention (`qcom_scm_call`, ARM64 SMCCC): function id from service and command, `arginfo` in x1, up to 4 arguments
+/// in x2..x5. Returns (error, results 1..3); a call the monitor interrupted (error 1) is repeated.
+fn scm(svc: u64, cmd: u64, arginfo: u64, args: [u64; 4]) -> (i64, [u64; 3]) {
+    scm_with(0x4200_0000, svc, cmd, arginfo, args) // standard call, SMC64, owner SIP
+}
+
+fn scm_with(base: u64, svc: u64, cmd: u64, arginfo: u64, args: [u64; 4]) -> (i64, [u64; 3]) {
+    let mut fid = base | svc << 8 | cmd;
+    loop {
+        let (mut a0, mut a1, mut a2, mut a3) = (fid, arginfo, args[0], args[1]);
+        let (mut a4, mut a5) = (args[2], args[3]);
+        // SAFETY: an SMC to the secure monitor with the SMCCC register convention: x0..x5 in, x0..x3 out; the clobber list covers x6..x17.
+        unsafe {
+            core::arch::asm!("smc #0", inout("x0") a0, inout("x1") a1, inout("x2") a2, inout("x3") a3, inout("x4") a4, inout("x5") a5,
+                lateout("x6") _, lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x10") _, lateout("x11") _, lateout("x12") _,
+                lateout("x13") _, lateout("x14") _, lateout("x15") _, lateout("x16") _, lateout("x17") _, options(nostack));
+        }
+        let _ = (a4, a5);
+        if a0 as i64 == 1 {
+            fid = a0; // QCOM_SCM_INTERRUPTED: call again with x0 = 1 (`__scm_smc_do_quirk`)
+            continue;
+        }
+        return (a0 as i64, [a1, a2, a3]);
+    }
+}
+
+const PAS_ID_GPU: u64 = 13;
+const SVC_PIL: u64 = 2;
+/// DRAM the kernel does not manage and the firmware has not reserved (0x97D0_0000..0x9D40_0000 is free), reached through the device-mapped window
+/// (so nothing caches or speculates into it): the buffer the secure side protects while it checks the image's metadata.
+const SCM_BUF: u64 = 0x9800_0000;
+/// The phone's GPU region (`/reserved-memory/gpu_region@0x8c415000`, 8 KiB, no-map): where the zap shader's code is loaded.
+const ZAP_REGION: u64 = 0x8C41_5000;
+
+fn le32(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+}
+
+/// Load the zap shader the way `qcom_mdt_load` and `adreno_zap_shader_load` do: the metadata (ELF header, program headers, hash segment) to the secure
+/// side, memory setup for the region, the code segment into the region, then authenticate and release it. After it the GPU may leave secure mode.
+fn zap_shader() -> Result<(), &'static str> {
+    use super::fdt::low_ptr;
+    let fw = ZAP_FW;
+    if fw.len() < 52 + 32 || &fw[..4] != b"\x7fELF" {
+        return Err("no zap shader in this build");
+    }
+    let (phoff, phentsize, phnum) = (le32(fw, 0x1C) as usize, u16::from_le_bytes([fw[0x2A], fw[0x2B]]) as usize, u16::from_le_bytes([fw[0x2C], fw[0x2D]]) as usize);
+    let ph = |i: usize| -> [u32; 8] {
+        let mut v = [0u32; 8];
+        for (k, x) in v.iter_mut().enumerate() {
+            *x = le32(fw, phoff + i * phentsize + 4 * k); // type, offset, vaddr, paddr, filesz, memsz, flags, align
+        }
+        v
+    };
+    let (mut hash, mut code, mut min_addr, mut max_addr) = (None, None, u32::MAX, 0u32);
+    for i in 0..phnum {
+        let p = ph(i);
+        if p[0] != 1 || p[6] & 0x0700_0000 == 0x0200_0000 {
+            if p[6] & 0x0700_0000 == 0x0200_0000 {
+                hash = Some(p); // the hash segment (QCOM_MDT_TYPE_HASH)
+            }
+            continue;
+        }
+        code = Some(p);
+        min_addr = min_addr.min(p[3] & !0xFFF);
+        max_addr = max_addr.max((p[3] + p[5] + 0xFFF) & !0xFFF);
+    }
+    let (hash, code) = (hash.ok_or("no hash segment in the zap shader")?, code.ok_or("no code segment in the zap shader")?);
+    let head = ph(0)[4] as usize; // the first segment's file size: the ELF header and the program headers
+    let meta_len = head + hash[4] as usize;
+    if code[4] > code[5] || code[3] < min_addr || (code[3] - min_addr + code[5]) as u64 > 0x2000 || code[1] as usize + code[4] as usize > fw.len() || hash[1] as usize + hash[4] as usize > fw.len() {
+        return Err("a malformed zap shader image");
+    }
+    crate::kprintln!("[gpu] zap shader: {} bytes; metadata {meta_len:#x} bytes, code {:#x} bytes at {:#x}, region size {:#x}", fw.len(), code[4], code[3], max_addr - min_addr);
+    // the metadata into the unmanaged DRAM, byte by byte through the device window
+    let buf = low_ptr(SCM_BUF) as *mut u8;
+    for (i, &b) in fw[..head].iter().chain(&fw[hash[1] as usize..hash[1] as usize + hash[4] as usize]).enumerate() {
+        // SAFETY: SCM_BUF..+meta_len lies in DRAM nothing else uses (checked against the memory map), mapped through the device window.
+        unsafe { core::ptr::write_volatile(buf.add(i), b) };
+    }
+    let (e, res) = scm(SVC_PIL, 0x01, 0x82, [PAS_ID_GPU, SCM_BUF, 0, 0]); // PAS_INIT_IMAGE: ARGS(2, VAL, RW)
+    crate::kprintln!("[gpu] SCM PAS_INIT_IMAGE: error {e:#x}, result {:x?}", res);
+    if e != 0 || res[0] != 0 {
+        return Err("the secure monitor refused the zap shader's metadata");
+    }
+    let (e, res) = scm(SVC_PIL, 0x02, 0x3, [PAS_ID_GPU, ZAP_REGION, (max_addr - min_addr) as u64, 0]); // PAS_MEM_SETUP
+    crate::kprintln!("[gpu] SCM PAS_MEM_SETUP: error {e}, result {:x?}", res);
+    if e != 0 || res[0] != 0 {
+        return Err("the secure monitor refused the zap shader's memory");
+    }
+    let dst = low_ptr(ZAP_REGION + (code[3] - min_addr) as u64) as *mut u8;
+    for (i, &b) in fw[code[1] as usize..code[1] as usize + code[4] as usize].iter().enumerate() {
+        // SAFETY: inside the 8 KiB GPU region (size checked above), mapped through the device window.
+        unsafe { core::ptr::write_volatile(dst.add(i), b) };
+    }
+    let (e, res) = scm(SVC_PIL, 0x05, 0x1, [PAS_ID_GPU, 0, 0, 0]); // PAS_AUTH_AND_RESET
+    crate::kprintln!("[gpu] SCM PAS_AUTH_AND_RESET: error {e}, result {:x?}", res);
+    if e != 0 || res[0] != 0 {
+        return Err("the secure monitor did not authenticate the zap shader");
+    }
+    crate::kprintln!("[gpu] zap shader authenticated and released");
+    Ok(())
 }
