@@ -13,6 +13,7 @@
 //! 0xC000_0000 virtual GiB. So the kernel manages RAM from `RAM_BASE` = 0xC000_0000 (its identity-mapped GiB is then the fourth one, which
 //! every address space shares) to the end of DRAM, and leaves the first GiB of DRAM alone. That GiB is reached, as device memory and only by
 //! the kernel, through the window `LOW_WINDOW_VA`: the tree, the initrd, the splash framebuffer and the pstore area live there.
+pub mod adreno;
 pub mod fbcon;
 pub mod fdt;
 pub mod font5x9; // (copied from the general tree's libs/metallium-gfx/src/font.rs by scripts/build-metallium.sh)
@@ -501,6 +502,13 @@ pub fn init_devices() {
     match if skip { Err("skipped") } else { touch::power_on() } {
         Ok(()) => kprintln!("[touch] powered: I2C engine 12 clocked, pins set, 1.8 V and 2.8 V on"),
         Err(e) => kprintln!("[touch] not powered: {e} (the input driver still starts; it retries the chip)"),
+    }
+    // (debug builds: FAJITA_GPU_PROBE=1 runs stage 1 of the GPU driver: power, clocks, GMU register read-back; see adreno.rs)
+    if option_env!("FAJITA_GPU_PROBE").is_some() {
+        match adreno::probe() {
+            Ok(()) => {}
+            Err(e) => kprintln!("[gpu] probe stopped: {e}"),
+        }
     }
     if !usb::smmu_report() {
         kprintln!("[usb] left alone: its DMA is not mapped by the SMMU (no USB keyboard until the SMMU is programmed for stream 0x740)");

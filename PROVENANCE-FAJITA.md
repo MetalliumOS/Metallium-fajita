@@ -13,6 +13,7 @@ Everything here is GPL-2.0-only (`LICENSE`). Update this table whenever a file i
 | `…/platform/spmi.rs` | Linux `drivers/spmi/spmi-pmic-arb.c`, `drivers/pinctrl/qcom/pinctrl-spmi-gpio.c`; key wiring from `sdm845-oneplus-common.dtsi` and the phone's tree | GPL-2.0 sources |
 | `…/platform/usb.rs` | GCC offsets from Linux `drivers/clk/qcom/gcc-sdm845.c` and `gdsc.c`; DWC3 registers from `drivers/usb/dwc3/core.h`; wrapper bits from `drivers/usb/dwc3/dwc3-qcom.c`; SMMU registers from the Arm SMMU v2 architecture | GPL-2.0 sources |
 | `…/platform/wdog.rs` | Linux `drivers/watchdog/qcom-wdt.c` | GPL-2.0 source |
+| `…/platform/adreno.rs` | GPUCC and GCC clock and GDSC offsets from Linux `drivers/clk/qcom/gpucc-sdm845.c`, `gcc-sdm845.c`, `gdsc.c`; GMU register numbers from `drivers/gpu/drm/msm/adreno/a6xx_gmu.xml.h` (read as Mesa's `a6xx_gmu.xml`); addresses from the phone's tree (`qcom,kgsl-3d0`, `qcom,gmu`, `qcom,gpucc`) | GPL-2.0 sources |
 | `metallium/overlay/user/src/gpu.rs` | original, following the general tree's `user/src/gpu.rs` protocol (`proto::gpu`) | |
 | `metallium/overlay/user/src/blk.rs` | original, after the ROCK 3C port's RAM-disk driver (same author) | |
 | `boot/fajita.dts` | original; ids and addresses from the phone's tree and mainline `sdm845.dtsi` / `sdm845-oneplus-fajita.dts` (GPL-2.0 OR BSD-3-Clause) | |
