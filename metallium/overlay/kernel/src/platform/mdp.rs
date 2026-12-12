@@ -56,6 +56,8 @@ static FLUSH_BITS: AtomicU32 = AtomicU32::new(0);
 static FORMAT: AtomicU32 = AtomicU32::new(0);
 static AUTOREFRESH: AtomicU32 = AtomicU32::new(0);
 static LAST_KICK: AtomicU64 = AtomicU64::new(0);
+/// The register block of the one pipe that reads the screen (0: none, or more than one: the picture is then not flipped).
+static PIPE_BLOCK: AtomicUsize = AtomicUsize::new(0);
 
 fn r32(off: usize) -> u32 {
     // SAFETY: `off` is one of the MDSS register offsets above; the MDSS sits in the device block `map_devices` maps (identity, first GiB), and
@@ -107,6 +109,11 @@ pub fn probe() -> Option<Screen> {
     }
     // Two pipes side by side may split one screen (each reads half of every row): the screen starts at the lowest address, and its width
     // reaches the right edge of the pipe that ends furthest right.
+    if n == 1 {
+        if let Some(&(off, _, _)) = SSPP.iter().find(|&&(off, _, _)| r32(off + SSPP_SRC0_ADDR) as usize == pipes[0].0) {
+            PIPE_BLOCK.store(MDSS + off, Relaxed);
+        }
+    }
     let first = *pipes[..n].iter().min_by_key(|p| p.0)?;
     let (pa, stride) = (first.0, first.3);
     let bpp = if stride >= first.1 * 4 { 4 } else { 3 };
@@ -151,6 +158,13 @@ pub fn screen() -> Option<Screen> {
 pub fn ctl() -> Option<(usize, u32)> {
     let c = CTL_IDX.load(Relaxed);
     (c != usize::MAX).then(|| (c, FLUSH_BITS.load(Relaxed)))
+}
+
+/// The physical address of the register block of the screen's pipe, when one pipe alone reads it: the display driver points `SRC0_ADDR` (offset 0x14) at another
+/// buffer and flushes the CTL to flip, which the display processor does between two frames.
+pub fn pipe_block() -> Option<usize> {
+    let b = PIPE_BLOCK.load(Relaxed);
+    (b != 0).then_some(b)
 }
 
 /// Whether ABL left the ping-pong's autorefresh on: then the panel follows the framebuffer by itself and must not be kicked.

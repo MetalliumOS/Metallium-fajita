@@ -563,6 +563,11 @@ pub const OBJ_GPU3D_CB0: u16 = 57;
 /// The GMU's registers the driver uses to lower and raise the GPU's performance level (slots 24 and 25): the page with the DCVS words, and the one with the interrupt words.
 pub const OBJ_GPU3D_GMU_DCVS: u16 = 58;
 pub const OBJ_GPU3D_GMU_INTR: u16 = 59;
+/// The display flip: the second scanned-out buffer (slot 27, inside the splash region, 10 MiB after the first) and the display pipe's register block (slot 26); the kernel's
+/// words for them are in the command page at `HANDOVER_INFO` + 32 (the CTL_FLUSH bits of the pipe, the second buffer's address, the first one's).
+pub const OBJ_FRONT2: u16 = 60;
+pub const OBJ_MDP_PIPE: u16 = 61;
+static FLIP_UP: AtomicBool = AtomicBool::new(false);
 pub const GPU3D_INFO: usize = 0x140;
 pub const GPU3D_MAGIC: u32 = 0x4433_5047;
 
@@ -574,6 +579,10 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
         grant(13, Kind::Memory, OBJ_GPU3D_CB0, R_MAP | R_WRITE | R_INFO);
         grant(24, Kind::Memory, OBJ_GPU3D_GMU_DCVS, R_MAP | R_WRITE | R_INFO);
         grant(25, Kind::Memory, OBJ_GPU3D_GMU_INTR, R_MAP | R_WRITE | R_INFO);
+    }
+    if role == 12 && FLIP_UP.load(Relaxed) {
+        grant(26, Kind::Memory, OBJ_MDP_PIPE, R_MAP | R_WRITE | R_INFO);
+        grant(27, Kind::Memory, OBJ_FRONT2, R_MAP | R_WRITE | R_INFO);
     }
     if role == 14 {
         grant(12, Kind::Memory, OBJ_TOUCH_I2C, R_MAP | R_WRITE | R_INFO);
@@ -707,13 +716,21 @@ fn display() {
         return;
     };
     // (flush bits 0: autorefresh is on, the driver must not kick)
-    let info = [INFO_MAGIC, s.width as u32, s.height as u32, s.stride as u32, s.bpp as u32, ctl as u32, if mdp::autorefresh() { 0 } else { bits }, mdp::format()];
+    // a second scanned-out buffer, where the splash region has room for one and a single pipe reads the screen: the driver draws into the hidden one and flips
+    const FRONT2_OFF: usize = 0xA0_0000;
+    let front2 = (mdp::pipe_block().is_some() && s.pa == mdp::SPLASH_PA && FRONT2_OFF >= s.stride * s.height && FRONT2_OFF + s.stride * s.height <= mdp::SPLASH_BYTES).then_some(s.pa + FRONT2_OFF);
+    let info = [INFO_MAGIC, s.width as u32, s.height as u32, s.stride as u32, s.bpp as u32, ctl as u32, if mdp::autorefresh() { 0 } else { bits }, mdp::format(), bits, front2.unwrap_or(0) as u32, s.pa as u32];
     for (i, v) in info.iter().enumerate() {
         // SAFETY: `cmd` is a RAM frame just allocated for the display driver's command page; the words lie at 0x100.. inside it.
         unsafe { core::ptr::write_volatile((crate::frame::phys::va(cmd) + HANDOVER_INFO + 4 * i) as *mut u32, *v) };
     }
     set(OBJ_GPU_MMIO, ObjKind::Mmio, mdp::CTL_PAGE, 1, 0); // CTL_0..4: the driver kicks the same path the kernel does
     set(OBJ_GPU_PCICFG, ObjKind::Ram, dummy_page(), 1, 0);
+    if let (Some(f2), Some(pipe)) = (front2, mdp::pipe_block()) {
+        set(OBJ_FRONT2, ObjKind::Dma, f2, front_pages, 0);
+        set(OBJ_MDP_PIPE, ObjKind::Mmio, pipe, 1, 0);
+        FLIP_UP.store(true, Relaxed);
+    }
     set(OBJ_GPU_QUEUE, ObjKind::Dma, s.pa, front_pages, 0); // the splash buffer the panel is fed from: mapped cached (normal memory), the driver cleans what it writes
     set(OBJ_GPU_CMD, ObjKind::Dma, cmd, 1, 0);
     set(OBJ_GPU_FB, ObjKind::Dma, back, back_pages, 0); // what the console draws into

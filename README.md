@@ -97,3 +97,11 @@ The display's scanout buffer is mapped as normal cached memory and each copied r
 With `FAJITA_GPU3D=1` the display driver also fills rectangles of its buffers with the GPU's 2D engine (`GPU_FILL`, op 41); `FAJITA_GPU2D=<n>` (debug) sends only part of the fill's command list.
 
 The driver builds its GPU command lists with `metallium-a6xx` from the Metallium-graphics repository (checked out next to this one, or `METALLIUM_GRAPHICS=<path>`); the GPU's power, firmware and memory protection stay here.
+
+## Not done: the GPU's 3D pipeline (deliberately parked)
+
+Fills and copies run on the 2D engine. Alpha blending, textured quads and triangles would need the 3D pipeline, which is not needed for the accelerated desktop (the CPU compositor blends correctly, only slower). Scoping done so far: Turnip's blitter (`tu_clear_blit.cc`, `r3d_*`) draws a rectangle as a 2-vertex RECTLIST with two tiny shaders (clear VS: 8 instructions, FS: 4 moves; both fit one 128-byte block; `Metallium-graphics/tools/ir3asm/ir3gen.c` compiles them). The remaining work is the state: `tu6_init_hw`, the shader/varying/stage registers, render-target, blend and scissor state, CCU/cache flushes (a few hundred lines from `tu_shader.cc`, `tu_pipeline.cc`, `tu_cmd_buffer.cc`), best done by compiling the real Mesa functions against a small shim rather than copying by hand. Expect many phone runs: a wrong register can hang the GPU and reset the phone without a log.
+
+## Tear-free display: two scanned-out buffers
+
+The panel is a command-mode panel on autorefresh, so the display processor reads the framebuffer on its own schedule. Drawing into the buffer it reads tears. The kernel therefore reserves a second scanned-out buffer 10 MiB after the first inside the splash region (`OBJ_FRONT2`, slot 27 of the display driver) and gives the driver the pipe's register block (`OBJ_MDP_PIPE`, slot 26). The driver draws into the hidden buffer (the rectangle plus what the previous frame changed), points `SSPP_SRC0_ADDR` at it and flushes the CTL; the display processor takes the new address between frames. `FAJITA_NOFLIP=1` builds the old single-buffer behaviour. Only when exactly one pipe reads the screen (the 6T has VIG0). Register offsets: Linux `dpu_hw_sspp.c`, `dpu_hw_ctl.c`.

@@ -7,6 +7,7 @@
 //! CTL path is kicked (CTL_FLUSH, then CTL_START; slot 1 is the page of CTL registers). The kernel found the screen's geometry and the CTL the
 //! boot loader uses (`platform/mdp.rs`) and left them in this driver's command page (slot 3) at 0x100; writing `TAKEN` into its first word
 //! tells the kernel to stop drawing its log on the screen.
+use core::cell::Cell;
 use metallium_driver_rt::proto::gpu::*;
 use metallium_driver_rt::*;
 
@@ -25,6 +26,11 @@ const MAX_BUFFERS: usize = 4;
 const BACK_SLOT: u64 = 10;
 const BACK_VA: usize = FRONT_VA + FB_STRIDE;
 const BACK_ID: usize = MAX_BUFFERS;
+/// The flip (kernel: `OBJ_FRONT2`, `OBJ_MDP_PIPE`): the second scanned-out buffer (slot 27) and the display pipe's registers (slot 26), and the kernel's words about them in the command page.
+const FRONT2_VA: usize = 0xBB60_0000;
+const PIPE_VA: usize = 0x8034_0000;
+const INFO_FLIP: usize = 0x120;
+const PIPE_SRC0_ADDR: usize = 0x14;
 
 /// The handshake with the kernel (`platform.rs`: `HANDOVER_INFO`, `INFO_MAGIC`; `platform/fbcon.rs`: `TAKEN`).
 const TAKEN: u32 = 0x444C_544D;
@@ -47,6 +53,32 @@ struct Panel {
     shown0: usize,
     /// A number that is new every time the driver starts (`GPU_FLIP`'s generation: a client that flips must know this run's buffers).
     generation: u64,
+    flip: Option<Flip>,
+}
+
+/// Two scanned-out buffers and the pipe that reads one of them. The driver draws into the hidden one, then points the pipe at it and flushes the CTL: the display
+/// processor takes the new address between two frames, so what it sends the panel is never half old and half new. With `latched` false a flip is still in flight.
+struct Flip {
+    pa: [u64; 2],
+    hidden: Cell<usize>,
+    latched: Cell<bool>,
+    dirty: Cell<bool>,
+    /// How many more presents must copy the whole screen (after the source of the picture changed, both buffers lack all of it).
+    full_left: Cell<u8>,
+    /// What the hidden buffer lacks: the rectangle the last flip's buffer was given; and what was copied since the last flip. As (x0, y0, x1, y1), empty when x1 <= x0.
+    stale: Cell<(usize, usize, usize, usize)>,
+    pending: Cell<(usize, usize, usize, usize)>,
+    all: u32,
+}
+
+const NONE: (usize, usize, usize, usize) = (0, 0, 0, 0);
+
+fn union(a: (usize, usize, usize, usize), b: (usize, usize, usize, usize)) -> (usize, usize, usize, usize) {
+    match (a.2 > a.0 && a.3 > a.1, b.2 > b.0 && b.3 > b.1) {
+        (false, _) => b,
+        (_, false) => a,
+        _ => (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)),
+    }
 }
 
 /// The system counter (19.2 MHz) for the timing lines below.
@@ -79,6 +111,12 @@ impl Panel {
 
     /// Send the scanned-out buffer to the panel: wait (at most ~30 ms) for a frame still being sent, then flush and start.
     fn kick(&self) {
+        if let Some(f) = &self.flip {
+            if f.dirty.get() {
+                self.do_flip(f);
+            }
+            return;
+        }
         if self.flush == 0 {
             return; // (autorefresh: the hardware re-sends the buffer every frame by itself)
         }
@@ -88,13 +126,59 @@ impl Panel {
         self.ctl_write(CTL_START, 1);
     }
 
+    /// Wait (at most about 30 ms) until the display processor has taken the last flip: only then is the buffer it showed before free to be drawn in.
+    fn wait_latched(&self, f: &Flip) {
+        if f.latched.get() {
+            return;
+        }
+        let deadline = ticks() + 3;
+        while self.ctl_read(CTL_FLUSH) & f.all != 0 && ticks() < deadline {}
+        if self.ctl_read(CTL_FLUSH) & f.all != 0 && option_env!("FAJITA_GPU_TIMING").is_some() {
+            println!("[gpu] a flip was not taken within 30 ms (CTL_FLUSH {:#x})", self.ctl_read(CTL_FLUSH));
+        }
+        f.latched.set(true);
+    }
+
+    /// Show the buffer that was drawn in: point the pipe at it and flush (no START: the panel is on autorefresh and takes the new frame by itself).
+    fn do_flip(&self, f: &Flip) {
+        self.wait_latched(f);
+        let h = f.hidden.get();
+        // SAFETY: the pipe's register page (slot 26, device memory) mapped in `init`; SRC0_ADDR is at 0x14 inside it.
+        unsafe { write_volatile((va(PIPE_VA) + PIPE_SRC0_ADDR) as *mut u32, f.pa[h] as u32) };
+        self.ctl_write(CTL_FLUSH, f.all);
+        f.hidden.set(h ^ 1);
+        f.stale.set(f.pending.get());
+        f.pending.set(NONE);
+        f.full_left.set(f.full_left.get().saturating_sub(1));
+        f.latched.set(false);
+        f.dirty.set(false);
+    }
+
+    /// The picture's source changed (another tty came to the front): both buffers must be given all of it.
+    fn force_full(&self) {
+        if let Some(f) = &self.flip {
+            f.full_left.set(2);
+        }
+    }
+
     /// Copy a rectangle of back buffer `b` to the scanned-out buffer (the panel's pixel format: opaque, 32 or 24 bits). The scanned-out buffer
     /// is mapped as normal cached memory (`platform.rs`: a `Dma` object, not device memory, where every store was a separate bus transaction
     /// and a full screen took far too long), so the copy is plain stores, and each row is cleaned to memory (`dma::clean`, which ends with a
     /// barrier) before the caller kicks the panel: the display processor reads memory, not the CPU's caches.
     fn copy(&self, b: usize, x: usize, y: usize, w: usize, h: usize) {
         let back = va(if b == BACK_ID { BACK_VA } else { FB_VA + b * FB_STRIDE }) as *const u32;
-        let front = va(FRONT_VA);
+        let (mut x, mut y, mut w, mut h) = (x, y, w, h);
+        let mut front = va(FRONT_VA);
+        if let Some(f) = &self.flip {
+            // draw into the buffer that is not on the screen; it lacks what the last frame changed as well
+            self.wait_latched(f);
+            let r = (x, y, x + w, y + h);
+            f.pending.set(union(f.pending.get(), r));
+            let r = if f.full_left.get() > 0 { (0, 0, W, H) } else { union(r, f.stale.get()) };
+            (x, y, w, h) = (r.0, r.1, r.2 - r.0, r.3 - r.1);
+            f.dirty.set(true);
+            front = va(if f.hidden.get() == 0 { FRONT_VA } else { FRONT2_VA });
+        }
         for row in y..y + h {
             let at = front + row * self.stride + x * self.bpp;
             // SAFETY: (x..x+w, row) is inside the W x H screen (the callers check), so the reads are inside back buffer `b` (W*H words, mapped in
@@ -169,7 +253,15 @@ fn init() -> Result<Panel, &'static str> {
     if s2 != 0 || s4 != 0 || (front_pages as usize) * 4096 < stride * H || (back_pages as usize) * 4096 < W * H * 4 {
         return Err("a buffer is too small");
     }
-    let mut p = Panel { stride, bpp, ctl: ctl * 0x200, flush, buffers: 1, active: 0, back: false, shown0: 0, generation: (ticks() << 8 | 1) & 0x7FFF_FFFF | 1 };
+    let mut p = Panel { stride, bpp, ctl: ctl * 0x200, flush, buffers: 1, active: 0, back: false, shown0: 0, generation: (ticks() << 8 | 1) & 0x7FFF_FFFF | 1, flip: None };
+    // the second scanned-out buffer and the pipe's registers, where the kernel found a place for them (a build without `FAJITA_NOFLIP`)
+    let (pa1, pa2, all) = (cmd32(INFO_FLIP + 8) as u64, cmd32(INFO_FLIP + 4) as u64, cmd32(INFO_FLIP));
+    if pa2 != 0 && pa1 != 0 && option_env!("FAJITA_NOFLIP").is_none() && mem_map(26, PIPE_VA, true) == 0 && mem_map(27, FRONT2_VA, true) == 0 {
+        let (s27, _, pages, _) = cap_info(27);
+        if s27 == 0 && (pages as usize) * 4096 >= stride * H {
+            p.flip = Some(Flip { pa: [pa1, pa2], hidden: Cell::new(1), latched: Cell::new(true), dirty: Cell::new(false), full_left: Cell::new(2), stale: Cell::new(NONE), pending: Cell::new(NONE), all });
+        }
+    }
     for b in 1..MAX_BUFFERS {
         if mem_map(7 + b as u64 - 1, FB_VA + b * FB_STRIDE, true) != 0 {
             break;
@@ -184,7 +276,7 @@ fn init() -> Result<Panel, &'static str> {
     // from here on the screen is this driver's: the kernel stops drawing its log on it
     // SAFETY: the first word of the command page mapped above.
     unsafe { write_volatile(va(CMD_VA) as *mut u32, TAKEN) };
-    println!("[gpu] {W}x{H} panel, {bpp} bytes a pixel, {stride} a row; CTL_{ctl}, flush bits {flush:#x}; {} buffer(s){}", p.buffers, if p.back { ", second buffer for tty 0" } else { "" });
+    println!("[gpu] {W}x{H} panel, {bpp} bytes a pixel, {stride} a row; CTL_{ctl}, flush bits {flush:#x}; {} buffer(s){}; {}", p.buffers, if p.back { ", second buffer for tty 0" } else { "" }, if p.flip.is_some() { "two scanned-out buffers, flipped between frames" } else { "one scanned-out buffer" });
     Ok(p)
 }
 
@@ -650,6 +742,7 @@ pub fn gpu_driver() -> ! {
         // another client's present of tty 0's own buffer after a flip: the screen goes back to that buffer first, all of it (a greeter after the desktop ended)
         if (op == GPU_FLUSH || op == GPU_FLUSH2) && buffer == 0 && p.shown0 != 0 {
             p.shown0 = 0;
+            p.force_full();
             if p.active == 0 {
                 p.copy(0, 0, 0, W, H);
                 p.kick();
@@ -786,6 +879,7 @@ pub fn gpu_driver() -> ! {
                     continue;
                 }
                 p.active = b;
+                p.force_full();
                 p.present(b, 0, 0, W, H);
                 println!("[gpu] tty {b} is in front");
                 reply([0, 0, 0]);
