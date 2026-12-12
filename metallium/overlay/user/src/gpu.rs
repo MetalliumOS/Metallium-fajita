@@ -221,6 +221,11 @@ fn pkt4(reg: u32, count: u32) -> u32 {
     0x4000_0000 | count | parity(count) << 7 | (reg & 0x3FFFF) << 8 | parity(reg) << 27
 }
 
+/// The engine ignores the low 6 bits of a surface's address: round it down and say how many pixels (4 bytes) the surface's x origin moves.
+fn align64(addr: u64) -> (u64, u32) {
+    (addr & !63, (addr & 63) as u32 / 4)
+}
+
 struct Gpu3d {
     /// The display buffers' physical addresses: tty 0's (0) and its twin (0 if none).
     fb: [u64; 2],
@@ -300,10 +305,21 @@ impl Gpu3d {
 
     /// The 2D engine's solid fill (Mesa `fd6_clear_surface`, `emit_blit_setup`, `emit_blit_fini`): a rectangle of an RGBA8 linear surface at GPU address `dst`
     /// (rows `pitch` bytes apart) in `rgba` (bytes in memory order). Returns whether the CP read it all.
-    fn fill(&mut self, dst: u64, pitch: u32, (x, y, w, h): (u32, u32, u32, u32), rgba: [u8; 4]) -> bool {
+    fn fill(&mut self, dst: u64, pitch: u32, rect: (u32, u32, u32, u32), rgba: [u8; 4]) -> bool {
+        self.blit2d(dst, pitch, rect, Some(rgba), None)
+    }
+
+    /// The 2D engine's copy (Mesa `emit_blit_texture`): the rectangle `(sx, sy)` of the surface at `src` (same pitch) to `rect` of the one at `dst`, same size, no scaling.
+    fn copy(&mut self, dst: u64, pitch: u32, rect: (u32, u32, u32, u32), src: u64, (sx, sy): (u32, u32)) -> bool {
+        self.blit2d(dst, pitch, rect, None, Some((src, sx, sy)))
+    }
+
+    /// One 2D-engine operation: a solid fill (`solid`) or a copy from `src` = (address, x, y), into the rectangle `(x, y, w, h)` of the surface at `dst`.
+    fn blit2d(&mut self, dst: u64, pitch: u32, (x, y, w, h): (u32, u32, u32, u32), solid: Option<[u8; 4]>, src: Option<(u64, u32, u32)>) -> bool {
         const FMT_8888_UNORM: u32 = 48;
         const R2D_UNORM8: u32 = 16;
-        let blit_cntl = 0xF << 20 | FMT_8888_UNORM << 8 | R2D_UNORM8 << 24 | 1 << 7; // mask, colour format, ifmt, solid colour
+        let blit_cntl = 0xF << 20 | FMT_8888_UNORM << 8 | R2D_UNORM8 << 24 | if solid.is_some() { 1 << 7 } else { 0 }; // mask, colour format, ifmt, solid colour
+        let rgba = solid.unwrap_or([0; 4]);
         struct Cmds {
             c: [u32; 128],
             n: usize,
@@ -334,16 +350,29 @@ impl Gpu3d {
             k.put(pkt7(CP_EVENT_WRITE, 1));
             k.put(ev);
         }
+        if src.is_some() {
+            k.put(pkt7(CP_EVENT_WRITE, 1));
+            k.put(49); // CACHE_INVALIDATE: the texture cache must not hold the source's old contents
+        }
         k.put(pkt7(CP_WAIT_FOR_IDLE, 0));
         k.reg(0x8E07, &[0x1000_0000]); // RB_CCU_CNTL: colour cache at 128 KiB, full size
         k.mark(mark_at, 0xA1);
         let m0 = k.n;
         k.reg(0x8405, &[x | y << 16, (x + w - 1) | (y + h - 1) << 16]); // GRAS_2D_DST_TL, _BR
-        k.reg(0x8C2C, &[rgba[0] as u32, rgba[1] as u32, rgba[2] as u32, rgba[3] as u32]); // RB_2D_SRC_SOLID_C0..3
+        if let Some((_, sx, sy)) = src {
+            k.reg(0x8401, &[sx << 8, (sx + w - 1) << 8, sy << 8, (sy + h - 1) << 8]); // GRAS_2D_SRC_TL_X, BR_X, TL_Y, BR_Y
+        }
+        if solid.is_some() {
+            k.reg(0x8C2C, &[rgba[0] as u32, rgba[1] as u32, rgba[2] as u32, rgba[3] as u32]); // RB_2D_SRC_SOLID_C0..3
+        }
         k.reg(0x8C00, &[blit_cntl]); // RB_2D_BLIT_CNTL
         k.reg(0x8400, &[blit_cntl]); // GRAS_2D_BLIT_CNTL
         k.reg(0xACC0, &[1 | FMT_8888_UNORM << 3 | 0xF << 12]); // SP_2D_DST_FORMAT: normalised, format, mask
         k.reg(0x8C01, &[0]); // RB_2D_UNKNOWN_8C01
+        if let Some((sa, _, sy)) = src {
+            // SP_PS_2D_SRC_INFO (format, "unk20", "unk22"), _SIZE (width, height), _SRC (64 bit), _PITCH (in units of 64 bytes, from bit 9)
+            k.reg(0xB4C0, &[FMT_8888_UNORM | 1 << 20 | 1 << 22, pitch / 4 | (sy + h) << 15, sa as u32, (sa >> 32) as u32, (pitch >> 6) << 9]);
+        }
         k.reg(0x8C17, &[FMT_8888_UNORM, dst as u32, (dst >> 32) as u32, pitch >> 6]); // (the pitch in units of 64 bytes) // RB_2D_DST_INFO, RB_2D_DST (64 bit), RB_2D_DST_PITCH
         k.mark(mark_at + 8, 0xB2);
         let m1 = k.n;
@@ -418,11 +447,54 @@ impl Gpu3d {
                 continue;
             }
             let rows = (y + h - r0).div_ceil(2);
-            ok &= self.fill(pa + (r0 * W * 4) as u64, 2 * W as u32 * 4, (x as u32, 0, w as u32, rows as u32), [b, g, rr, a]);
+            let (base, off) = align64(pa + (r0 * W * 4) as u64);
+            ok &= self.fill(base, 2 * W as u32 * 4, (x as u32 + off, 0, w as u32, rows as u32), [b, g, rr, a]);
         }
         let t2 = counter();
         for r in y..y + h {
             metallium_driver_rt::dma::flush(base + (r * W + x) * 4, w * 4);
+        }
+        self.t_cache += (t1 - t0 + counter() - t2) / 19;
+        self.t_gpu += (t2 - t1) / 19;
+        ok
+    }
+
+    /// Copy a rectangle between display buffers (0 or `BACK_ID`): `w` x `h` pixels from (`sx`, `sy`) of `sbuf` to (`dx`, `dy`) of `dbuf`. Overlapping rectangles of one buffer are refused (the engine does
+    /// not order its reads and writes). Rows go in two groups as for `fill_rect`: the screen's 4320-byte rows are not a multiple of 64.
+    fn copy_rect(&mut self, sbuf: usize, dbuf: usize, (sx, sy): (usize, usize), (dx, dy): (usize, usize), (w, h): (usize, usize)) -> bool {
+        let pa = |b: usize| match b {
+            0 => self.fb[0],
+            BACK_ID => self.fb[1],
+            _ => 0,
+        };
+        let (spa, dpa) = (pa(sbuf), pa(dbuf));
+        if spa == 0 || dpa == 0 || w == 0 || h == 0 || sx + w > W || dx + w > W || sy + h > H || dy + h > H {
+            return false;
+        }
+        if sbuf == dbuf && sx < dx + w && dx < sx + w && sy < dy + h && dy < sy + h {
+            return false;
+        }
+        let va_of = |b: usize| if b == BACK_ID { va(BACK_VA) } else { va(FB_VA) };
+        // the GPU reads what the CPU wrote (write it back) and writes where the CPU may hold lines (drop them)
+        let t0 = counter();
+        for r in 0..h {
+            metallium_driver_rt::dma::flush(va_of(sbuf) + ((sy + r) * W + sx) * 4, w * 4);
+            metallium_driver_rt::dma::flush(va_of(dbuf) + ((dy + r) * W + dx) * 4, w * 4);
+        }
+        let t1 = counter();
+        let mut ok = true;
+        for g in 0..2 {
+            if h <= g {
+                continue;
+            }
+            let rows = (h - g).div_ceil(2);
+            let (dbase, doff) = align64(dpa + ((dy + g) * W * 4) as u64);
+            let (sbase, soff) = align64(spa + ((sy + g) * W * 4) as u64);
+            ok &= self.copy(dbase, 2 * W as u32 * 4, (dx as u32 + doff, 0, w as u32, rows as u32), sbase, (sx as u32 + soff, 0));
+        }
+        let t2 = counter();
+        for r in 0..h {
+            metallium_driver_rt::dma::flush(va_of(dbuf) + ((dy + r) * W + dx) * 4, w * 4);
         }
         self.t_cache += (t1 - t0 + counter() - t2) / 19;
         self.t_gpu += (t2 - t1) / 19;
@@ -510,17 +582,55 @@ pub fn gpu_driver() -> ! {
         let (rx, ry, rw, rh) = (100, 101, 200, 50);
         let colour = 0xFF33_6699u32;
         // SAFETY: pixels inside the 1080x2340 buffer mapped in `init`.
-        let before = unsafe { [read_volatile(at(rx - 1, ry + 5)), read_volatile(at(rx + rw, ry + 5)), read_volatile(at(rx + 5, ry - 1)), read_volatile(at(rx + 5, ry + rh))] };
+        let before = unsafe { [read_volatile(at(rx - 1, ry + 5)), read_volatile(at(rx + rw, ry + 5)), read_volatile(at(rx + 5, ry - 1)), read_volatile(at(rx + 5, ry + rh)), read_volatile(at(rx - 1, ry + 4)), read_volatile(at(rx + rw, ry + 4)), read_volatile(at(rx - 9, ry + 3)), read_volatile(at(rx + rw + 8, ry + 3))] };
         let ok = g.fill_rect(0, (rx, ry, rw, rh), colour);
         // SAFETY: as above.
         let (inside, outside) = unsafe {
-            let ins = [read_volatile(at(rx, ry)), read_volatile(at(rx + rw - 1, ry + rh - 1)), read_volatile(at(rx + 7, ry + 1)), read_volatile(at(rx + 7, ry + 2))];
-            let out = [read_volatile(at(rx - 1, ry + 5)), read_volatile(at(rx + rw, ry + 5)), read_volatile(at(rx + 5, ry - 1)), read_volatile(at(rx + 5, ry + rh))];
+            let ins = [read_volatile(at(rx, ry)), read_volatile(at(rx + rw - 1, ry + rh - 1)), read_volatile(at(rx + 7, ry + 1)), read_volatile(at(rx + 7, ry + 2)), read_volatile(at(rx + rw - 1, ry)), read_volatile(at(rx, ry + 1)), read_volatile(at(rx + rw - 1, ry + 1)), read_volatile(at(rx, ry + rh - 1))];
+            let out = [read_volatile(at(rx - 1, ry + 5)), read_volatile(at(rx + rw, ry + 5)), read_volatile(at(rx + 5, ry - 1)), read_volatile(at(rx + 5, ry + rh)), read_volatile(at(rx - 1, ry + 4)), read_volatile(at(rx + rw, ry + 4)), read_volatile(at(rx - 9, ry + 3)), read_volatile(at(rx + rw + 8, ry + 3))];
             (ins, out)
         };
         let good = ok && inside.iter().all(|&p| p == colour) && outside == before;
         println!("[gpu3d] display-buffer fill {}: inside {inside:x?} (wanted {colour:#x}), outside {outside:x?} (was {before:x?})", if good { "ok" } else { "FAILED" });
         g.report("after the display-buffer fill");
+        // a copy: a pattern the CPU draws, copied from an odd row to an even row at another x, and compared pixel for pixel
+        {
+            let (sx, sy, dx, dy, w, h) = (20usize, 301usize, 500usize, 400usize, 130usize, 61usize);
+            for r in 0..h {
+                for c in 0..w {
+                    // SAFETY: inside the 1080x2340 buffer mapped in `init`.
+                    unsafe { write_volatile(at(sx + c, sy + r) as *mut u32, 0xFF00_0000 | (r as u32) << 12 | c as u32 * 3 + r as u32) };
+                }
+            }
+            let ok = g.copy_rect(0, 0, (sx, sy), (dx, dy), (w, h));
+            let mut bad = 0;
+            for r in 0..h {
+                for c in 0..w {
+                    // SAFETY: as above.
+                    if unsafe { read_volatile(at(dx + c, dy + r)) } != 0xFF00_0000 | (r as u32) << 12 | c as u32 * 3 + r as u32 {
+                        bad += 1;
+                    }
+                }
+            }
+            // SAFETY: as above.
+            let edge = unsafe { [read_volatile(at(dx - 1, dy + 3)), read_volatile(at(dx + w, dy + 3)), read_volatile(at(dx + 3, dy - 1)), read_volatile(at(dx + 3, dy + h))] };
+            println!("[gpu3d] copy {}: {bad} of {} pixels differ; just outside {edge:x?} (wanted 0)", if ok && bad == 0 && edge == [0; 4] { "ok" } else { "FAILED" }, w * h);
+            g.report("after the copy");
+        }
+        // how fast is a copy: 1080 x 1000, 540 x 400 and 100 x 40 from the top of the buffer to further down, by the GPU and by the CPU
+        for (name, (w, h)) in [("1080x1000", (W, 1000)), ("540x400", (540, 400)), ("100x40", (100, 40))] {
+            (g.t_cache, g.t_gpu) = (0, 0);
+            let t0 = counter();
+            let ok = g.copy_rect(0, 0, (0, 0), (0, 1200), (w, h));
+            let gpu = (counter() - t0) / 19;
+            let t1 = counter();
+            for r in 0..h {
+                // SAFETY: rows inside the buffer mapped in `init`; source and destination do not overlap.
+                unsafe { core::ptr::copy_nonoverlapping((va(FB_VA) + r * W * 4) as *const u32, (va(FB_VA) + (1200 + r) * W * 4) as *mut u32, w) };
+            }
+            let cpu = (counter() - t1) / 19;
+            println!("[gpu3d] copy {name}: GPU {gpu} us (cache work {} us, GPU {} us; {}), CPU {cpu} us (cached stores, not yet written back)", g.t_cache, g.t_gpu, if ok { "ok" } else { "FAILED" });
+        }
         // how fast: a whole screen, and a small rectangle, by the GPU and by the CPU (microseconds)
         for (name, (w, h)) in [("full screen", (W, H)), ("540x400", (540, 400)), ("100x40", (100, 40))] {
             (g.t_cache, g.t_gpu) = (0, 0);
