@@ -595,8 +595,52 @@ fn stage3(pa: usize) -> Result<(), &'static str> {
     hfi_send(pa, &mut seq, HFI_MSG_BW_TABLE, &mut bw)?;
     crate::kprintln!("[gpu] HFI: bandwidth table acknowledged");
     let _ = hfi_send(pa, &mut seq, HFI_MSG_TEST, &mut [0]);
-    // the GMU leaves its special boot mode
+    crate::kprintln!("[gpu] stage 3 done: GX powered by the GMU, SPTPRAC status {:#x}", gmu(GMU_SPTPRAC_PWR_CLK_STATUS));
+    let r = stage4a();
+    // the GMU leaves its special boot mode (a6xx_hw_init's last step) whatever happened
     gmu_w(GMU_HOST2GMU_INTR_SET, 1 << OOB_BOOT_SLUMBER.1);
-    crate::kprintln!("[gpu] stage 3 done: GX powered by the GMU, SPTPRAC status {:#x}, GX_HM bits in status {:#x}", gmu(GMU_SPTPRAC_PWR_CLK_STATUS), gmu(GMU_SPTPRAC_PWR_CLK_STATUS) >> 6 & 3);
+    r
+}
+
+// ---- stage 4a: the GPU's own registers -------------------------------------------------------------------------------------------------------
+
+/// The out-of-band request that keeps the GPU powered while the host touches it: request bit, acknowledge bit (cleared by writing the acknowledge bit).
+const OOB_GPU_SET: (u32, u32) = (16, 24);
+
+fn gpu_reg(reg: usize) -> usize {
+    GPU + reg * 4
+}
+
+/// Read a GPU register, logging the access first (a hang leaves this line as the last one).
+fn gpu_read_logged(name: &str, reg: usize) -> u32 {
+    crate::kprintln!("[gpu] reading {name} ({:#x})", gpu_reg(reg));
+    let v = r(gpu_reg(reg));
+    crate::kprintln!("[gpu] {name} = {v:#x}");
+    v
+}
+
+/// Stage 4a: with GX powered and the GMU told to keep it on, read the GPU's status registers and clear what Linux clears first (the GBIF halts and
+/// the secure-video trust window). Nothing is started: the CP's microcode and the ringbuffer need the GPU's own SMMU context bank (4b).
+fn stage4a() -> Result<(), &'static str> {
+    if !oob_set(OOB_GPU_SET) {
+        return Err("the GMU did not acknowledge GPU_SET");
+    }
+    crate::kprintln!("[gpu] GMU keeps the GPU on (GPU_SET acknowledged)");
+    let status = gpu_read_logged("RBBM_STATUS", 0x210);
+    gpu_read_logged("RBBM_STATUS3", 0x213);
+    gpu_read_logged("RBBM_INT_0_STATUS", 0x201);
+    gpu_read_logged("CP_SQE_CNTL", 0x808);
+    gpu_read_logged("CP_HW_FAULT", 0x821);
+    gpu_read_logged("CP_STATUS_1", 0x825);
+    gpu_read_logged("RBBM_SECVID_TRUST_CNTL", 0xF400);
+    // Linux's first writes (a6xx hw_init): the secure-video trust window off. (The GBIF halts are for A640 and later: the A630 has the older VBIF, and
+    // its block is not there: reading GBIF_HALT hung the bus.)
+    for (name, reg) in [("RBBM_SECVID_TSB_CNTL", 0xF803usize)] {
+        crate::kprintln!("[gpu] writing 0 to {name}");
+        w(gpu_reg(reg), 0);
+        let _ = r(gpu_reg(reg));
+    }
+    crate::kprintln!("[gpu] stage 4a done: the GPU answers (RBBM_STATUS {status:#x})");
+    gmu_w(GMU_HOST2GMU_INTR_SET, 1 << OOB_GPU_SET.1);
     Ok(())
 }
