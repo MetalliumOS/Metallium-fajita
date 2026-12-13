@@ -570,21 +570,24 @@ impl Gadget {
     /// A byte typed on the host's side of the port: a line is a command.
     fn command_byte(&mut self, b: u8) {
         if b == b'\n' || b == b'\r' {
+            // (a line may carry leftovers in front, from a program that had the port open before: the command is what the line ends with)
             let line = &self.rx_line[..self.rx_len];
-            match line {
-                b"reboot" => {
-                    crate::kprintln!("[usbdev] command: reboot");
-                    super::warm_reset();
-                }
-                b"bootloader" => {
-                    crate::kprintln!("[usbdev] command: bootloader");
-                    super::reboot_bootloader();
-                }
-                b"" => {}
-                _ => crate::kprintln!("[usbdev] unknown command ({} bytes); known: reboot, bootloader", line.len()),
+            if line.ends_with(b"bootloader") {
+                crate::kprintln!("[usbdev] command: bootloader");
+                super::reboot_bootloader();
+            } else if line.ends_with(b"reboot") {
+                crate::kprintln!("[usbdev] command: reboot");
+                super::warm_reset();
+            } else if !line.is_empty() {
+                crate::kprintln!("[usbdev] unknown command ({} bytes); known: reboot, bootloader", line.len());
             }
             self.rx_len = 0;
-        } else if self.rx_len < self.rx_line.len() {
+        } else {
+            // (the last bytes typed are kept: a line longer than the buffer loses its start)
+            if self.rx_len == self.rx_line.len() {
+                self.rx_line.copy_within(1.., 0);
+                self.rx_len -= 1;
+            }
             self.rx_line[self.rx_len] = b;
             self.rx_len += 1;
         }
