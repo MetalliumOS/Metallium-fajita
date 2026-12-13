@@ -251,7 +251,7 @@ impl Gadget {
                 true
             }
             Err(s) => {
-                crate::kprintln!("[usbdev] start transfer on endpoint {ep} failed (status {s:#x})");
+                if loud() { crate::kprintln!("[usbdev] start transfer on endpoint {ep} failed (status {s:#x})"); }
                 false
             }
         }
@@ -288,11 +288,11 @@ impl Gadget {
             p1 |= 1 << 10;
         }
         if let Err(s) = ep_cmd(ep, CMD_DEPCFG, p0, p1, 0) {
-            crate::kprintln!("[usbdev] configuring endpoint {ep} failed (status {s:#x})");
+            if loud() { crate::kprintln!("[usbdev] configuring endpoint {ep} failed (status {s:#x})"); }
             return false;
         }
         if let Err(s) = ep_cmd(ep, CMD_DEPXFERCFG, 1, 0, 0) {
-            crate::kprintln!("[usbdev] transfer resource for endpoint {ep} failed (status {s:#x})");
+            if loud() { crate::kprintln!("[usbdev] transfer resource for endpoint {ep} failed (status {s:#x})"); }
             return false;
         }
         w(DALEPENA, r(DALEPENA) | 1 << ep);
@@ -301,7 +301,7 @@ impl Gadget {
 
     fn configure(&mut self) {
         if ep_cmd(EP0_OUT, CMD_STARTNEWCONFIG | 2 << 16, 0, 0, 0).is_err() {
-            crate::kprintln!("[usbdev] start of the new configuration failed");
+            if loud() { crate::kprintln!("[usbdev] start of the new configuration failed"); }
         }
         let ok = self.ep_config(EP_BULK_IN, 2, BULK_MPS, 0) && self.ep_config(EP_BULK_OUT, 2, BULK_MPS, 0);
         self.configured = ok;
@@ -932,17 +932,28 @@ pub fn kick() {
 
 /// At boot: poll until a host has configured the device, so it is enumerated before the interrupt can be taken (user programs start later: the host would give up on a device that
 /// does not answer). Stops early when no host has reset the bus after 2 s (nothing is plugged in) and after 10 s at the latest.
+/// Error messages: the first few, then one in 512, so a transfer that fails again and again does not fill the log (and, through it, the link).
+static ERRS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+fn loud() -> bool {
+    let n = ERRS.fetch_add(1, Relaxed);
+    n < 8 || n % 512 == 0
+}
+
 pub fn wait_for_host() {
     let start = now_us();
+    let mut configured_at = 0;
     loop {
         poll();
         let Some(gd) = g() else { return };
-        let waited = now_us() - start;
-        if gd.configured && gd.open || waited > 10_000_000 || (!gd.reset_seen && waited > 2_000_000) {
-            // (a host that configured the device but has not opened the port yet is waited for a little longer, so the first lines are not missed)
-            if gd.configured && !gd.open && waited < 6_000_000 {
-                continue;
-            }
+        let now = now_us();
+        let waited = now - start;
+        if gd.configured && configured_at == 0 {
+            configured_at = now;
+        }
+        // No cable (the host never reset the bus): give up after a second. Otherwise leave a moment after the host configured the device: what it asks next (the line
+        // coding, the port being opened) is answered from the interrupt once the user tasks run, a second or so later, well inside the host's timeouts, and the log is
+        // replayed whenever the port is opened, so nothing is missed. 5 s caps a host that never finishes.
+        if (!gd.reset_seen && waited > 1_000_000) || waited > 5_000_000 || (configured_at != 0 && now - configured_at > 300_000) {
             return;
         }
     }

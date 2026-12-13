@@ -121,7 +121,7 @@ that hangs can be read where it stopped, and it needs no watchdog, crash dump mo
   from where `scripts/to-bootloader.sh` takes it to fastboot (no buttons).
 - `scripts/phone-run.sh [seconds [file]]` is one whole cycle: to fastboot, start the built image from RAM, read the log.
 - The port is a host or a device, not both: `FAJITA_USB_HOST=1` builds the old host mode (a keyboard on a powered OTG adapter). Debug: `FAJITA_USB_RUN=<seconds>` polls the device that long during boot and prints its state.
-- At boot the kernel waits (at most 10 s, 2 s with no cable) for the host to enumerate the device, because user programs start later and a device that does not answer is given up on.
+- At boot the kernel waits for the host to enumerate the device (until 0.3 s after it configured it; 1 s with no cable, 5 s at most), because user programs start later and a device that does not answer is given up on. The host's later requests (the port being opened) are answered from the interrupt, and the log is replayed on every open, so nothing is lost. A transfer that keeps failing logs its first few errors and then one in 512.
 - The ABL leaves the USB PHY off and the SMMU without an entry for the controller's stream (0x740), so `usbdev.rs` starts the PHY itself (Linux's `phy-qcom-qusb2.c` sequence) and lets the stream
   through the way Linux's Qualcomm SMMU driver does when the firmware turns a bypass entry into a fault: the stream goes to the last context bank, with its translation off.
 - ModemManager may open the new serial port first and take part of the log: a udev rule `ENV{ID_MM_DEVICE_IGNORE}="1"` for 1209:0001 stops that.
