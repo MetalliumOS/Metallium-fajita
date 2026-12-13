@@ -834,7 +834,10 @@ pub fn gpu_driver() -> ! {
                 Some(g) => match try_recv(0) {
                     Some(m) => break m,
                     None if g.doze() => {}
-                    None => sleep_us(5000),
+                    // (a short sleep: a request that comes while the driver sleeps waits for it, and a compositor that sends one fill after another paid 5 ms for each)
+                    // (for the first 2 ms after the GPU was last used keep looking without sleeping: a sleep lasts at least a scheduler tick, which is far longer than a fill)
+                    None if counter() - g.last_use < 38_400 => core::hint::spin_loop(),
+                    None => sleep_us(250),
                 },
                 None => break recv(0),
             }
