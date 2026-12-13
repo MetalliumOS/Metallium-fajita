@@ -26,6 +26,7 @@ pub mod prng;
 pub mod timertest;
 pub mod touch;
 pub mod usb;
+pub mod usbdev;
 pub mod wdog;
 /// The general tree's GICv3 driver (distributor, redistributors, system-register CPU interface), used as it is: the SDM845 has a GIC-600.
 #[path = "platform/qemu_virt/gicv3.rs"]
@@ -510,6 +511,21 @@ pub fn init_devices() {
             Err(e) => kprintln!("[gpu] probe stopped: {e}"),
         }
     }
+    // The USB-C port is a device by default: a serial port to the build computer that streams the kernel log (`usbdev.rs`). FAJITA_USB_HOST=1 makes it a host instead (for a keyboard
+    // on an OTG adapter, below). FAJITA_USB_RUN=<seconds> (debug) also waits here that long, polling it.
+    if option_env!("FAJITA_USB_HOST").is_none() {
+        match usbdev::start() {
+            Ok(()) => {
+                match option_env!("FAJITA_USB_RUN").and_then(|s| s.parse().ok()) {
+                    Some(secs) => usbdev::run_blocking(secs),
+                    None => usbdev::wait_for_host(),
+                }
+                usbdev::enable_irq();
+            }
+            Err(e) => kprintln!("[usbdev] not started: {e}"),
+        }
+        return;
+    }
     if !usb::smmu_report() {
         kprintln!("[usb] left alone: its DMA is not mapped by the SMMU (no USB keyboard until the SMMU is programmed for stream 0x740)");
         return;
@@ -529,6 +545,10 @@ static USB_READY: AtomicBool = AtomicBool::new(false);
 static WATCHDOG_ARMED: AtomicBool = AtomicBool::new(false);
 
 pub fn irq(id: u32) -> bool {
+    if id == usb::IRQ_ID {
+        usbdev::irq();
+        return true;
+    }
     if id == wdog::BARK_IRQ && WATCHDOG_ARMED.load(Relaxed) {
         // (debug builds: FAJITA_CRASH_DUMP=<seconds> keeps the run going that long (the watchdog is re-armed at each bark), then stops the phone in
         // Qualcomm crash dump mode, where the host reads the whole log: scripts/read-dump-log.sh)

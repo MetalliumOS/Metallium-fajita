@@ -17,7 +17,7 @@
 //! the controller's DMA passes the SMMU (stream 0x740), whose state ABL leaves is only *reported* (`smmu_report`), not changed.
 use core::ptr::{read_volatile, write_volatile};
 
-const GCC: usize = 0x0010_0000;
+pub(super) const GCC: usize = 0x0010_0000;
 const USB30_PRIM_GDSCR: usize = 0xF004;
 /// (name, branch register): master, sleep, mock UTMI, NoC AXI, aggregate AXI, PHY config AHB.
 const CLOCKS: [(&str, usize); 6] = [
@@ -37,41 +37,41 @@ const GDSC_PWR_ON: u32 = 1 << 31;
 pub const DWC3: usize = 0x0A60_0000;
 pub const DWC3_PAGES: usize = 13;
 const GSNPSID: usize = 0xC120;
-const GCTL: usize = 0xC110;
-const DCTL: usize = 0xC704;
-const DSTS: usize = 0xC70C;
-const DCTL_RUN_STOP: u32 = 1 << 31;
-const DCTL_CSFTRST: u32 = 1 << 30;
-const DSTS_DEVCTRLHLT: u32 = 1 << 22;
-const GCTL_PRTCAPDIR_MASK: u32 = 3 << 12;
+pub(super) const GCTL: usize = 0xC110;
+pub(super) const DCTL: usize = 0xC704;
+pub(super) const DSTS: usize = 0xC70C;
+pub(super) const DCTL_RUN_STOP: u32 = 1 << 31;
+pub(super) const DCTL_CSFTRST: u32 = 1 << 30;
+pub(super) const DSTS_DEVCTRLHLT: u32 = 1 << 22;
+pub(super) const GCTL_PRTCAPDIR_MASK: u32 = 3 << 12;
 const GCTL_PRTCAP_HOST: u32 = 1 << 12;
 /// The Qualcomm wrapper ("QSCRATCH"): the VBUS-valid overrides device mode sets.
-const QSCRATCH: usize = 0x0A6F_8800;
-const HS_PHY_CTRL: usize = 0x10;
-const SS_PHY_CTRL: usize = 0x30;
-const UTMI_OTG_VBUS_VALID: u32 = 1 << 20;
-const SW_SESSVLD_SEL: u32 = 1 << 28;
-const LANE0_PWR_PRESENT: u32 = 1 << 24;
+pub(super) const QSCRATCH: usize = 0x0A6F_8800;
+pub(super) const HS_PHY_CTRL: usize = 0x10;
+pub(super) const SS_PHY_CTRL: usize = 0x30;
+pub(super) const UTMI_OTG_VBUS_VALID: u32 = 1 << 20;
+pub(super) const SW_SESSVLD_SEL: u32 = 1 << 28;
+pub(super) const LANE0_PWR_PRESENT: u32 = 1 << 24;
 /// The controller's interrupt: SPI 133 (the DWC3 core's line).
 pub const IRQ_ID: u32 = 32 + 133;
 
-fn r(pa: usize) -> u32 {
+pub(super) fn r(pa: usize) -> u32 {
     // SAFETY: callers pass a register of the GCC, the DWC3 or its wrapper, all in the device block `map_devices` maps; the DWC3's are read only
     // after its power domain and clocks are on (`prepare`). Aligned volatile read.
     unsafe { read_volatile(pa as *const u32) }
 }
 
-fn w(pa: usize, v: u32) {
+pub(super) fn w(pa: usize, v: u32) {
     // SAFETY: as `r`, for a write.
     unsafe { write_volatile(pa as *mut u32, v) }
 }
 
-fn wait(mut done: impl FnMut() -> bool) -> bool {
+pub(super) fn wait(mut done: impl FnMut() -> bool) -> bool {
     (0..2_000_000).any(|_| done())
 }
 
-/// Power and clock the controller and make it a host. `Err` says which step failed (nothing after it was touched).
-pub fn prepare() -> Result<u32, &'static str> {
+/// Power and clock the controller and check that a DWC3 answers; returns its id register. (Shared by host mode here and the device mode in `usbdev.rs`.)
+pub(super) fn power_on() -> Result<u32, &'static str> {
     let g = r(GCC + USB30_PRIM_GDSCR);
     if g & GDSC_PWR_ON == 0 {
         w(GCC + USB30_PRIM_GDSCR, g & !GDSC_SW_COLLAPSE);
@@ -95,6 +95,12 @@ pub fn prepare() -> Result<u32, &'static str> {
         crate::kprintln!("[usb] GSNPSID reads {id:#x}");
         return Err("no DWC3 answers at 0x0A60_0000");
     }
+    Ok(id)
+}
+
+/// Power and clock the controller and make it a host. `Err` says which step failed (nothing after it was touched).
+pub fn prepare() -> Result<u32, &'static str> {
+    let id = power_on()?;
     // device mode off (ABL's fastboot gadget), then a core soft reset, then host mode
     if r(DWC3 + DCTL) & DCTL_RUN_STOP != 0 {
         w(DWC3 + DCTL, r(DWC3 + DCTL) & !DCTL_RUN_STOP);

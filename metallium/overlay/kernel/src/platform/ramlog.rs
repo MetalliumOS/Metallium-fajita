@@ -12,7 +12,7 @@
 //! starts at 0xAC30_0000 + 5 * 0x4_0000 = 0xAC44_0000 (then ftrace, pmsg and the 4 KiB OnePlus "device info" zone). (Two earlier guesses,
 //! 0xAC47_F000 and 0xAC48_0000, lie inside that zone or past it; an earlier version of this file wrote there, and `init` wipes such a header.)
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 const SIG: u32 = 0x4347_4244; // "DBGC"
 const CONSOLE_ZONE: usize = 0xAC44_0000;
@@ -26,6 +26,8 @@ const CAPACITY: usize = ZONE - HEADER;
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static START: AtomicUsize = AtomicUsize::new(0);
 static USED: AtomicUsize = AtomicUsize::new(0);
+/// Every byte ever written this boot (the USB serial log streams from it: byte `i` of the stream is at ring offset `i % CAPACITY` while `i + CAPACITY >= total`).
+static TOTAL: AtomicU64 = AtomicU64::new(0);
 
 fn ptr(off: usize) -> usize {
     super::fdt::low_ptr((BASE.load(Relaxed) + off) as u64)
@@ -59,6 +61,7 @@ pub fn init() {
     BASE.store(CONSOLE_ZONE, Relaxed);
     START.store(0, Relaxed);
     USED.store(0, Relaxed);
+    TOTAL.store(0, Relaxed);
     header();
 }
 
@@ -82,6 +85,10 @@ pub fn putc(b: u8) {
     // SAFETY: `start < CAPACITY`, so the byte is inside the zone's ring; single-byte volatile write to DRAM through the device window.
     unsafe { write_volatile(ptr(HEADER + start) as *mut u8, b) };
     START.store((start + 1) % CAPACITY, Relaxed);
+    TOTAL.fetch_add(1, Relaxed);
+    if b == b'\n' {
+        super::usbdev::kick();
+    }
     USED.store((USED.load(Relaxed) + 1).min(CAPACITY), Relaxed);
     header();
 }
@@ -102,3 +109,17 @@ fn probe_pmsg() {
         write_volatile(super::fdt::low_ptr(PMSG as u64) as *mut u32, SIG);
     }
 }
+
+/// Bytes written since boot (0 until `init`).
+pub fn total() -> u64 {
+    TOTAL.load(Relaxed)
+}
+
+/// Byte `i` of the log stream (the caller keeps `total() - CAPACITY <= i < total()`).
+pub fn byte_at(i: u64) -> u8 {
+    // SAFETY: the offset is inside the ring (`i % CAPACITY < CAPACITY`) in the zone `init` found; single-byte volatile read of DRAM through the device window.
+    unsafe { read_volatile(ptr(HEADER + (i % CAPACITY as u64) as usize) as *const u8) }
+}
+
+/// The ring's size in bytes.
+pub const RING: u64 = CAPACITY as u64;

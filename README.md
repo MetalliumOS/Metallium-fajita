@@ -24,7 +24,8 @@ Metallium-OS itself (Apache-2.0 OR MIT) contains none of this code, and nothing 
 | `…/platform/fbcon.rs` | the kernel log drawn on the screen until the display driver takes over |
 | `…/platform/ramlog.rs` | the kernel log written into the pstore console zone, readable from LineageOS after a reboot (the 6T has no serial port) |
 | `…/platform/spmi.rs` | read-only access to the PM8998 PMIC over SPMI: the volume keys |
-| `…/platform/usb.rs` | powers the USB-C controller (DWC3) and switches it to host mode for the general xHCI driver; reports the SMMU state |
+| `…/platform/usb.rs` | powers the USB-C controller (DWC3); with `FAJITA_USB_HOST=1` it also switches it to host mode for the general xHCI driver and reports the SMMU state |
+| `…/platform/usbdev.rs` | the USB-C port as a **device**, the default: a serial port (CDC-ACM) to the build computer that streams the kernel log live and takes commands (see "The USB cable" below) |
 | `…/platform/wdog.rs` | switches off the APSS watchdog |
 | `…/platform/geni.rs` | the debug UART (QUP SE9), **off** by default (the pads are inside the phone) |
 | `metallium/overlay/user/src/gpu.rs` | display driver (role 12): 1080x2340, back buffers in RAM, copy to the splash buffer + panel kick |
@@ -109,6 +110,22 @@ The panel is a command-mode panel on autorefresh, so the display processor reads
 ## GPU copy into the hidden buffer
 
 With the flip, the driver draws each frame into the hidden scanned-out buffer. The GPU's 2D engine does the copy from the display buffers (`Gpu3d::copy_to_front`; about 2.2 ms for a full screen against 8.8 ms for the CPU). The GPU's SMMU maps the splash region as a third region and has one second-level table per GiB (the splash region and the ring lie in different GiB). If the GPU fails once, the driver stops using it and the CPU copy takes over. `FAJITA_NOGPUCOPY=1` forces the CPU copy. The command ring places each list with `metallium_a6xx::place`: a list that does not fit before the end pads with NOPs (cleaned to memory, the GPU is not coherent) and starts at 0; a list ending exactly at the end wraps the write pointer to 0. A boot-time test wraps the ring 300 times.
+
+## The USB cable: live log and commands (no timers)
+
+The USB-C port is a USB device by default (`platform/usbdev.rs`). Plugged into the build computer, the running phone appears as `1209:0001 "Metallium-OS serial log"`, a serial port
+(`/dev/ttyACM0`) that carries the whole kernel log: everything since boot is replayed when a program opens the port, then new lines arrive live. It works before the desktop is up, so a boot
+that hangs can be read where it stopped, and it needs no watchdog, crash dump mode or timer.
+
+- `scripts/usb-log.sh [seconds [file]]` reads the log into a file. `scripts/usb-cmd.sh reboot` restarts the phone into LineageOS; `scripts/usb-cmd.sh bootloader` stops it in crash dump mode,
+  from where `scripts/to-bootloader.sh` takes it to fastboot (no buttons).
+- `scripts/phone-run.sh [seconds [file]]` is one whole cycle: to fastboot, start the built image from RAM, read the log.
+- The port is a host or a device, not both: `FAJITA_USB_HOST=1` builds the old host mode (a keyboard on a powered OTG adapter). Debug: `FAJITA_USB_RUN=<seconds>` polls the device that long during boot and prints its state.
+- At boot the kernel waits (at most 10 s, 2 s with no cable) for the host to enumerate the device, because user programs start later and a device that does not answer is given up on.
+- The ABL leaves the USB PHY off and the SMMU without an entry for the controller's stream (0x740), so `usbdev.rs` starts the PHY itself (Linux's `phy-qcom-qusb2.c` sequence) and lets the stream
+  through the way Linux's Qualcomm SMMU driver does when the firmware turns a bypass entry into a fault: the stream goes to the last context bank, with its translation off.
+- ModemManager may open the new serial port first and take part of the log: a udev rule `ENV{ID_MM_DEVICE_IGNORE}="1"` for 1209:0001 stops that.
+- The device uses the open test pair 1209:0001 (pid.codes); a released system needs its own VID:PID.
 
 ## Debug options for the boot address
 
