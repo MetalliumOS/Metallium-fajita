@@ -76,6 +76,10 @@ patch() { # patch <file> <from> <to> <count>
 }
 patch "$STAGE/kernel/src/boot.S" '#0x4008, lsl #16' '#0xC008, lsl #16' 2
 patch "$STAGE/kernel/linker.ld" '0x40080000' '0xC0080000' 3
+# FAJITA_NOKASLR=1 (debug): the kernel stays where the boot loader put it instead of moving to a random place in RAM (to find out whether a placement can reset the phone).
+# FAJITA_KASLR_AT=0x<address> (debug): the kernel always moves to that address (a page-aligned one inside RAM where the image fits).
+[ -z "${FAJITA_KASLR_AT:-}" ] || patch "$STAGE/kernel/src/kaslr.rs" 'let at = LINK_BASE + rng.below(n) as usize \* PAGE;' "let at = ${FAJITA_KASLR_AT}usize;" 1
+[ "${FAJITA_NOKASLR:-0}" != 1 ] || patch "$STAGE/kernel/src/kaslr.rs" 'let mut hw = \[0u8; 32\];' 'if crate::mem::PAGE != 0 { return 0; } let mut hw = [0u8; 32];' 1
 # The generic timer: the kernel enters at EL1 under Qualcomm's hypervisor, which may keep the EL1 *physical* timer and counter to itself;
 # Linux on this phone uses the virtual ones ("arch_timer: ... (virt/virt)" in its log), so this build does the same: counter cntvct_el0,
 # timer cntv_* instead of cntpct_el0, cntp_*. FAJITA_PHYS_TIMER=1 keeps the general tree's choice of timer.

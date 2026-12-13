@@ -288,19 +288,20 @@ fn smmu_bank(cb_index: usize, streams: &[(usize, u32)], memory: &[usize]) -> Res
     if cb_index >= ncb {
         return Err("no such SMMU context bank");
     }
-    // the page table: level 1 (4 entries used), level 2 (the 2 MiB blocks)
-    let tables = mem::alloc_contig(2, mem::OWNER_KERNEL).ok_or("no memory for the page table")?;
-    let (l1, l2) = (tables, tables + 4096);
-    let gib = memory[0] >> 30;
+    // the page table: level 1 (4 entries), and a level 2 table (the 2 MiB blocks) for each GiB the memory touches
+    let tables = mem::alloc_contig(5, mem::OWNER_KERNEL).ok_or("no memory for the page table")?;
+    phys::zero(tables, 5 * 4096);
+    let l1 = tables;
     for &addr in memory {
-        if addr >> 32 != 0 || addr >> 30 != gib {
-            return Err("the memory is above 4 GiB or spans two GiB");
+        if addr >> 32 != 0 {
+            return Err("the memory is above 4 GiB");
         }
+        let l2 = tables + 4096 * (1 + (addr >> 30 & 3));
         phys::write_u64(l1 + 8 * (addr >> 30 & 3), l2 as u64 | 3); // table descriptor
         // block descriptor: valid block, attribute 0, unprivileged access allowed (the masters are not privileged), inner shareable, access flag
         phys::write_u64(l2 + 8 * (addr >> 21 & 511), (addr & !0x1F_FFFF) as u64 | 1 | 1 << 6 | 3 << 8 | 1 << 10);
     }
-    crate::cache::clean(tables, 8192);
+    crate::cache::clean(tables, 5 * 4096);
     // the context bank's configuration, then the stream mapping
     w(SMMU + 0x1000 + 4 * cb_index, 1 << 16); // CBAR: stage 1 translation, stage 2 bypass
     w(SMMU + 0x1800 + 4 * cb_index, 1); // CBA2R: AArch64

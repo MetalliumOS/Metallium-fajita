@@ -105,3 +105,11 @@ Fills and copies run on the 2D engine. Alpha blending, textured quads and triang
 ## Tear-free display: two scanned-out buffers
 
 The panel is a command-mode panel on autorefresh, so the display processor reads the framebuffer on its own schedule. Drawing into the buffer it reads tears. The kernel therefore reserves a second scanned-out buffer 10 MiB after the first inside the splash region (`OBJ_FRONT2`, slot 27 of the display driver) and gives the driver the pipe's register block (`OBJ_MDP_PIPE`, slot 26). The driver draws into the hidden buffer (the rectangle plus what the previous frame changed), points `SSPP_SRC0_ADDR` at it and flushes the CTL; the display processor takes the new address between frames. `FAJITA_NOFLIP=1` builds the old single-buffer behaviour. Only when exactly one pipe reads the screen (the 6T has VIG0). Register offsets: Linux `dpu_hw_sspp.c`, `dpu_hw_ctl.c`.
+
+## GPU copy into the hidden buffer
+
+With the flip, the driver draws each frame into the hidden scanned-out buffer. The GPU's 2D engine does the copy from the display buffers (`Gpu3d::copy_to_front`; about 2.2 ms for a full screen against 8.8 ms for the CPU). The GPU's SMMU maps the splash region as a third region and has one second-level table per GiB (the splash region and the ring lie in different GiB). If the GPU fails once, the driver stops using it and the CPU copy takes over. `FAJITA_NOGPUCOPY=1` forces the CPU copy. The command ring places each list with `metallium_a6xx::place`: a list that does not fit before the end pads with NOPs (cleaned to memory, the GPU is not coherent) and starts at 0; a list ending exactly at the end wraps the write pointer to 0. A boot-time test wraps the ring 300 times.
+
+## Debug options for the boot address
+
+`FAJITA_NOKASLR=1` leaves the kernel at its link address. `FAJITA_KASLR_AT=0x<address>` forces the randomised address. They were used to find the intermittent boot failure: the kernel maps its image with one 4 KiB table per 2 MiB block, and an image of about 10.6 MB that started late in a block needed more tables than there were, so `mmu::init` panicked before anything could be printed and the phone restarted into LineageOS. The kernel now has 8 tables and KASLR skips addresses where the image would not fit.

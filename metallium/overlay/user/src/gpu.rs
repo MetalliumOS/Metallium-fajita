@@ -54,6 +54,8 @@ struct Panel {
     /// A number that is new every time the driver starts (`GPU_FLIP`'s generation: a client that flips must know this run's buffers).
     generation: u64,
     flip: Option<Flip>,
+    /// Copies into the hidden buffer done by the GPU and by the CPU (the timing line shows them).
+    copies: Cell<(u32, u32)>,
 }
 
 /// Two scanned-out buffers and the pipe that reads one of them. The driver draws into the hidden one, then points the pipe at it and flushes the CTL: the display
@@ -165,7 +167,7 @@ impl Panel {
     /// is mapped as normal cached memory (`platform.rs`: a `Dma` object, not device memory, where every store was a separate bus transaction
     /// and a full screen took far too long), so the copy is plain stores, and each row is cleaned to memory (`dma::clean`, which ends with a
     /// barrier) before the caller kicks the panel: the display processor reads memory, not the CPU's caches.
-    fn copy(&self, b: usize, x: usize, y: usize, w: usize, h: usize) {
+    fn copy(&self, gpu: Option<&mut Gpu3d>, b: usize, x: usize, y: usize, w: usize, h: usize) {
         let back = va(if b == BACK_ID { BACK_VA } else { FB_VA + b * FB_STRIDE }) as *const u32;
         let (mut x, mut y, mut w, mut h) = (x, y, w, h);
         let mut front = va(FRONT_VA);
@@ -178,6 +180,16 @@ impl Panel {
             (x, y, w, h) = (r.0, r.1, r.2 - r.0, r.3 - r.1);
             f.dirty.set(true);
             front = va(if f.hidden.get() == 0 { FRONT_VA } else { FRONT2_VA });
+            // the GPU copies it, where it can reach the source (display buffer 0 or the compositor's second one) and the pixels need no change
+            if let Some(g) = gpu.filter(|_| option_env!("FAJITA_NOGPUCOPY").is_none()) {
+                if self.bpp == 4 && g.copy_to_front(b, f.pa[f.hidden.get()], (x, y, w, h)) {
+                    let c = self.copies.get();
+                    self.copies.set((c.0 + 1, c.1));
+                    return;
+                }
+            }
+            let c = self.copies.get();
+            self.copies.set((c.0, c.1 + 1));
         }
         for row in y..y + h {
             let at = front + row * self.stride + x * self.bpp;
@@ -203,10 +215,10 @@ impl Panel {
         }
     }
 
-    fn present(&self, b: usize, x: usize, y: usize, w: usize, h: usize) {
+    fn present(&self, gpu: Option<&mut Gpu3d>, b: usize, x: usize, y: usize, w: usize, h: usize) {
         if b == self.active {
             let t0 = counter();
-            self.copy(if b == 0 { self.shown0 } else { b }, x, y, w, h);
+            self.copy(gpu, if b == 0 { self.shown0 } else { b }, x, y, w, h);
             let t1 = counter();
             self.kick();
             let t2 = counter();
@@ -230,7 +242,7 @@ impl Panel {
             }
             st.4 = t2;
             if t2 - st.5 >= 5 * 19_200_000 {
-                println!("[gpu] {} presents, slowest copy {} us, kick {} us, longest gap {} ms", st.0, st.1, st.2, st.3);
+                println!("[gpu] {} presents, slowest copy {} us, kick {} us, longest gap {} ms; copies by the GPU / the CPU: {} / {}", st.0, st.1, st.2, st.3, self.copies.get().0, self.copies.get().1);
                 *st = (0, 0, 0, 0, t2, t2);
             }
         }
@@ -253,7 +265,7 @@ fn init() -> Result<Panel, &'static str> {
     if s2 != 0 || s4 != 0 || (front_pages as usize) * 4096 < stride * H || (back_pages as usize) * 4096 < W * H * 4 {
         return Err("a buffer is too small");
     }
-    let mut p = Panel { stride, bpp, ctl: ctl * 0x200, flush, buffers: 1, active: 0, back: false, shown0: 0, generation: (ticks() << 8 | 1) & 0x7FFF_FFFF | 1, flip: None };
+    let mut p = Panel { stride, bpp, ctl: ctl * 0x200, flush, buffers: 1, active: 0, back: false, shown0: 0, generation: (ticks() << 8 | 1) & 0x7FFF_FFFF | 1, flip: None, copies: Cell::new((0, 0)) };
     // the second scanned-out buffer and the pipe's registers, where the kernel found a place for them (a build without `FAJITA_NOFLIP`)
     let (pa1, pa2, all) = (cmd32(INFO_FLIP + 8) as u64, cmd32(INFO_FLIP + 4) as u64, cmd32(INFO_FLIP));
     if pa2 != 0 && pa1 != 0 && option_env!("FAJITA_NOFLIP").is_none() && mem_map(26, PIPE_VA, true) == 0 && mem_map(27, FRONT2_VA, true) == 0 {
@@ -303,6 +315,11 @@ struct Gpu3d {
     seq: u32,
     /// Whether the GPU is at `PERF_HIGH`, and when it was last used.
     high: bool,
+    /// The GPU did not finish a command: nothing is sent to it any more (the callers draw with the CPU), and its state was printed once.
+    dead: bool,
+    /// The last command list put on the ring (for the failure report).
+    last: [u32; 96],
+    last_n: usize,
     last_use: u64,
     switches: u32,
     /// Debug: microseconds spent in cache maintenance and in the GPU (submit to fence) by `fill_rect`.
@@ -318,7 +335,7 @@ impl Gpu3d {
         if cmd32(G3D_INFO) != G3D_MAGIC || mem_map(14, G3D_REGS_VA, true) != 0 || mem_map(30, G3D_RING_VA, true) != 0 || mem_map(24, G3D_GMU_DCVS_VA, true) != 0 || mem_map(25, G3D_GMU_INTR_VA, true) != 0 {
             return None;
         }
-        Some(Gpu3d { fb: [cmd32(G3D_INFO + 16) as u64, cmd32(G3D_INFO + 20) as u64], seq: 0, high: true, last_use: counter(), switches: 0, t_cache: 0, t_gpu: 0, ring_pa: cmd32(G3D_INFO + 4) as u64, wptr: cmd32(G3D_INFO + 8), size: cmd32(G3D_INFO + 12) })
+        Some(Gpu3d { dead: false, last: [0; 96], last_n: 0, fb: [cmd32(G3D_INFO + 16) as u64, cmd32(G3D_INFO + 20) as u64], seq: 0, high: true, last_use: counter(), switches: 0, t_cache: 0, t_gpu: 0, ring_pa: cmd32(G3D_INFO + 4) as u64, wptr: cmd32(G3D_INFO + 8), size: cmd32(G3D_INFO + 12) })
     }
 
     /// Ask the GMU for performance level `index` (`a6xx_gmu_set_freq`, legacy GMU: the DCVS words, then the out-of-band request bit 23, acknowledged in bit 31 of the interrupt
@@ -396,28 +413,29 @@ impl Gpu3d {
     /// Put `words` on the ring and tell the CP (wraps with NOPs when they do not fit before the end). Returns the new write pointer.
     fn submit(&mut self, words: &[u32]) -> u32 {
         let ring = va(G3D_RING_VA) as *mut u32;
-        let n = words.len() as u32;
-        if self.wptr + n > self.size {
-            let pad = self.size - self.wptr; // (one NOP packet filling up to the end)
+        // (a list never longer than the ring: ours are under 100 dwords; the arithmetic is `metallium_a6xx::place`, tested on the host)
+        let Some(at) = a6xx::place(self.wptr, self.size, words.len() as u32) else { return self.wptr };
+        if let Some((from, len)) = at.pad {
+            // one NOP packet fills the rest of the ring, and it must reach memory like the list does (the CP reads memory, not the CPU's cache)
             // SAFETY: indices below `size` dwords, inside the ring mapped in `init`.
-            unsafe { write_volatile(ring.add(self.wptr as usize), a6xx::pkt7(a6xx::op::CP_NOP, pad - 1)) };
-            for i in 1..pad {
-                unsafe { write_volatile(ring.add((self.wptr + i) as usize), 0) };
+            unsafe { write_volatile(ring.add(from as usize), a6xx::pkt7(a6xx::op::CP_NOP, len - 1)) };
+            for i in 1..len {
+                // SAFETY: as above.
+                unsafe { write_volatile(ring.add((from + i) as usize), 0) };
             }
-            self.wptr = 0;
+            metallium_driver_rt::dma::clean(va(G3D_RING_VA) + from as usize * 4, len as usize * 4);
         }
         for (i, &w) in words.iter().enumerate() {
-            // SAFETY: as above: `wptr + n <= size`.
-            unsafe { write_volatile(ring.add(self.wptr as usize + i), w) };
+            // SAFETY: as above: `start + n <= size`.
+            unsafe { write_volatile(ring.add(at.start as usize + i), w) };
         }
-        metallium_driver_rt::dma::clean(va(G3D_RING_VA) + self.wptr as usize * 4, words.len() * 4);
-        self.wptr += n;
+        metallium_driver_rt::dma::clean(va(G3D_RING_VA) + at.start as usize * 4, words.len() * 4);
+        self.wptr = at.wptr;
         // SAFETY: CP_RB_WPTR in the register page mapped in `init`; the clean above ended with a barrier, so the CP sees the packets first.
         unsafe { write_volatile((va(G3D_REGS_VA) + CP_RB_WPTR) as *mut u32, self.wptr) };
         self.wptr
     }
 
-    /// Wait (at most 100 ms) until the CP has read everything up to `wptr`.
     fn idle(&self, wptr: u32) -> bool {
         let start = counter();
         while self.reg(CP_RB_RPTR) != wptr {
@@ -431,6 +449,9 @@ impl Gpu3d {
     /// Build a command list with `build` (given the scratch page for its fences and a fresh sequence number), put it on the ring and wait until the GPU says it is done: the
     /// completion word `metallium_a6xx` ends every list with.
     fn run(&mut self, build: impl FnOnce(&mut a6xx::CmdBuf<96>, &a6xx::Scratch, u32) -> Result<(), a6xx::Error>) -> bool {
+        if self.dead {
+            return false;
+        }
         let scratch = a6xx::Scratch { addr: self.ring_pa + self.size as u64 * 4 };
         self.seq = self.seq.wrapping_add(1);
         let seq = self.seq;
@@ -439,8 +460,11 @@ impl Gpu3d {
             return false;
         }
         let Ok(words) = c.words() else { return false };
+        self.last[..words.len()].copy_from_slice(words);
+        self.last_n = words.len();
         let w = self.submit(words);
         if !self.idle(w) {
+            self.give_up("the CP did not read the commands");
             return false;
         }
         // the completion word lands after the GPU has run the operation and flushed its caches
@@ -453,8 +477,27 @@ impl Gpu3d {
                 return true;
             }
             if counter() - start > 1_920_000 {
+                self.give_up("the commands did not finish");
                 return false;
             }
+        }
+    }
+
+    /// The GPU is not answering: say what state it is in, once, and stop using it.
+    fn give_up(&mut self, why: &str) {
+        if !self.dead {
+            self.dead = true;
+            println!("[gpu3d] {why}: ring read {} of {}, high {}, {} switches; the GPU is not used any more", self.reg(CP_RB_RPTR), self.wptr, self.high, self.switches);
+            self.report("state at the failure");
+            // how far the list got: the fences it writes (the CCU flush, the cache flush, and the completion word), then the list itself
+            let base = va(G3D_RING_VA) + self.size as usize * 4;
+            let word = |o: usize| {
+                metallium_driver_rt::dma::flush(base + o, 4);
+                // SAFETY: words of the scratch page after the ring, inside slot 30's mapping.
+                unsafe { read_volatile((base + o) as *const u32) }
+            };
+            println!("[gpu3d] fences written: CCU flush {:#x}, cache flush {:#x}, completion {:#x} (this list's number {})", word(16), word(24), word(a6xx::COMPLETION_OFFSET as usize), self.seq);
+            println!("[gpu3d] the last list ({} words): {:x?}", self.last_n, &self.last[..self.last_n]);
         }
     }
 
@@ -477,7 +520,7 @@ impl Gpu3d {
             _ => 0,
         };
         let base = if buffer == BACK_ID { va(BACK_VA) } else { va(FB_VA) };
-        if pa == 0 || w == 0 || h == 0 || x + w > W || y + h > H {
+        if self.dead || pa == 0 || w == 0 || h == 0 || x + w > W || y + h > H {
             return false;
         }
         self.wake();
@@ -548,6 +591,41 @@ impl Gpu3d {
         }
         self.t_cache += (t1 - t0 + counter() - t2) / 19;
         self.t_gpu += (t2 - t1) / 19;
+        self.last_use = counter();
+        ok
+    }
+
+    /// Copy a rectangle of display buffer `sbuf` (0 or `BACK_ID`) to the same place in the scanned-out buffer at `dpa` (the second one or the first): the CPU wrote the source (its lines are written back
+    /// first), and nothing but the GPU writes the destination, so its cache lines need no care (the panel reads memory).
+    fn copy_to_front(&mut self, sbuf: usize, dpa: u64, (x, y, w, h): (usize, usize, usize, usize)) -> bool {
+        let spa = match sbuf {
+            0 => self.fb[0],
+            BACK_ID => self.fb[1],
+            _ => 0,
+        };
+        if self.dead || spa == 0 || w == 0 || h == 0 || x + w > W || y + h > H {
+            return false;
+        }
+        self.wake();
+        let sva = if sbuf == BACK_ID { va(BACK_VA) } else { va(FB_VA) };
+        let t0 = counter();
+        for r in 0..h {
+            metallium_driver_rt::dma::flush(sva + ((y + r) * W + x) * 4, w * 4);
+        }
+        let t1 = counter();
+        let mut ok = true;
+        match (a6xx::row_groups(spa, (W * 4) as u32, y as u32, h as u32), a6xx::row_groups(dpa, (W * 4) as u32, y as u32, h as u32)) {
+            (Ok(sg), Ok(dg)) => {
+                for (s, d) in sg.iter().zip(dg.iter()) {
+                    if let (Some(s), Some(d)) = (s, d) {
+                        ok &= self.copy(d.surface, a6xx::Rect { x: x as u32 + d.x_off, y: 0, w: w as u32, h: d.rows }, s.surface, (x as u32 + s.x_off, 0));
+                    }
+                }
+            }
+            _ => ok = false,
+        }
+        self.t_cache += (t1 - t0) / 19;
+        self.t_gpu += (counter() - t1) / 19;
         self.last_use = counter();
         ok
     }
@@ -717,6 +795,32 @@ pub fn gpu_driver() -> ! {
             println!("[gpu3d] fill {name}: GPU {gpu} us (cache work {} us, GPU {} us; {}), CPU {cpu} us (cached stores, not yet written back)", g.t_cache, g.t_gpu, if ok { "ok" } else { "FAILED" });
         }
     }
+    // the ring wraps: 300 small fills are more than twice the ring (8192 dwords; a list is about 60), and every one must complete
+    if let Some(g) = g3d.as_mut() {
+        let mut failed = 0;
+        for i in 0..300usize {
+            if !g.fill_rect(0, (i % 100, i % 50, 64, 64), 0xFF00_0000) {
+                failed += 1;
+            }
+        }
+        println!("[gpu3d] ring wrap test: 300 fills, {failed} failed (ring write pointer {})", g.wptr);
+    }
+    // debug (`FAJITA_GPU_IDLETEST`): does the GPU still work after sitting idle for a while (the desktop's GPU copies stopped after the long wait of account creation)?
+    if option_env!("FAJITA_GPU_IDLETEST").is_some() {
+        if let Some(g) = g3d.as_mut() {
+            for secs in [5u32, 10, 20, 40] {
+                for _ in 0..secs * 10 {
+                    sleep_us(100_000);
+                    if g.high {
+                        g.doze();
+                    }
+                }
+                let t0 = counter();
+                let ok = g.fill_rect(0, (0, 0, 64, 64), 0xFF00_0000);
+                println!("[gpu3d] idle test: a fill after {secs} s idle: {} ({} us)", if ok { "ok" } else { "FAILED" }, (counter() - t0) / 19);
+            }
+        }
+    }
     // which buffer a task is bound to (`GPU_BIND`): its presents go to that buffer whatever they name
     let mut bound = [(u16::MAX, 0u8); 8];
     let unpack = |v: u64| (v as usize & 0xffff, (v >> 16) as usize & 0xffff, (v >> 32) as usize & 0xffff, (v >> 48) as usize);
@@ -744,7 +848,7 @@ pub fn gpu_driver() -> ! {
             p.shown0 = 0;
             p.force_full();
             if p.active == 0 {
-                p.copy(0, 0, 0, W, H);
+                p.copy(g3d.as_mut(), 0, 0, 0, W, H);
                 p.kick();
             }
         }
@@ -758,7 +862,7 @@ pub fn gpu_driver() -> ! {
                     reply([1, 0, 0]);
                     continue;
                 }
-                p.present(buffer, r.0, r.1, r.2, r.3);
+                p.present(g3d.as_mut(), buffer, r.0, r.1, r.2, r.3);
                 reply([0, 0, 0]);
             }
             GPU_FLUSH2 => {
@@ -779,7 +883,7 @@ pub fn gpu_driver() -> ! {
                 if buffer == p.active {
                     let t0 = counter();
                     for r in rects.iter().filter(|r| valid(r)) {
-                        p.copy(if buffer == 0 { p.shown0 } else { buffer }, r.0, r.1, r.2, r.3);
+                        p.copy(g3d.as_mut(), if buffer == 0 { p.shown0 } else { buffer }, r.0, r.1, r.2, r.3);
                     }
                     let t1 = counter();
                     p.kick();
@@ -827,7 +931,7 @@ pub fn gpu_driver() -> ! {
                 if p.active == 0 {
                     let mut any = false;
                     for r in rects.iter().filter(|r| valid(r)) {
-                        p.copy(src, r.0, r.1, r.2, r.3);
+                        p.copy(g3d.as_mut(), src, r.0, r.1, r.2, r.3);
                         any = true;
                     }
                     if any {
@@ -857,7 +961,15 @@ pub fn gpu_driver() -> ! {
             }
             GPU_FILL => {
                 let r = unpack(m.w[1]);
-                let done = valid(&r) && g3d.as_mut().is_some_and(|g| g.fill_rect(buffer, r, m.w[2] as u32));
+                // 2: this rectangle is not acceptable (the client fills it and goes on offering); 1: the GPU cannot fill (the client stops offering)
+                if !valid(&r) {
+                    reply([2, 0, 0]);
+                    continue;
+                }
+                let done = g3d.as_mut().is_some_and(|g| g.fill_rect(buffer, r, m.w[2] as u32));
+                if !done && option_env!("FAJITA_GPU_TIMING").is_some() {
+                    println!("[gpu] fill of buffer {buffer}, {}x{} at {},{}: refused", r.2, r.3, r.0, r.1);
+                }
                 reply([if done { 0 } else { 1 }, 0, 0]);
             }
             GPU_HELLO => {
@@ -880,7 +992,7 @@ pub fn gpu_driver() -> ! {
                 }
                 p.active = b;
                 p.force_full();
-                p.present(b, 0, 0, W, H);
+                p.present(g3d.as_mut(), b, 0, 0, W, H);
                 println!("[gpu] tty {b} is in front");
                 reply([0, 0, 0]);
             }

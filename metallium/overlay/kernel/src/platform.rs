@@ -568,6 +568,8 @@ pub const OBJ_GPU3D_GMU_INTR: u16 = 59;
 pub const OBJ_FRONT2: u16 = 60;
 pub const OBJ_MDP_PIPE: u16 = 61;
 static FLIP_UP: AtomicBool = AtomicBool::new(false);
+/// The two scanned-out buffers as one region (physical address, bytes), for the GPU to copy into (`gpu3d`); 0 when there is only one.
+static FRONTS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 pub const GPU3D_INFO: usize = 0x140;
 pub const GPU3D_MAGIC: u32 = 0x4433_5047;
 
@@ -615,13 +617,17 @@ fn gpu3d() {
     }
     let len = BACK_PAGES.load(Relaxed) * mem::PAGE;
     let (fb0, twin) = (FB0_PA.load(Relaxed), FB_TWIN_PA.load(Relaxed));
-    let mut regions = [(0usize, 0usize); 2];
+    let mut regions = [(0usize, 0usize); 3];
     let mut n = 0;
     for pa in [fb0, twin] {
         if pa != 0 {
             regions[n] = (pa, len);
             n += 1;
         }
+    }
+    if FRONTS[0].load(Relaxed) != 0 {
+        regions[n] = (FRONTS[0].load(Relaxed), FRONTS[1].load(Relaxed));
+        n += 1;
     }
     match adreno::service(&regions[..n]) {
         Ok(g) => {
@@ -730,6 +736,8 @@ fn display() {
         set(OBJ_FRONT2, ObjKind::Dma, f2, front_pages, 0);
         set(OBJ_MDP_PIPE, ObjKind::Mmio, pipe, 1, 0);
         FLIP_UP.store(true, Relaxed);
+        FRONTS[0].store(s.pa, Relaxed);
+        FRONTS[1].store(FRONT2_OFF + s.stride * s.height, Relaxed);
     }
     set(OBJ_GPU_QUEUE, ObjKind::Dma, s.pa, front_pages, 0); // the splash buffer the panel is fed from: mapped cached (normal memory), the driver cleans what it writes
     set(OBJ_GPU_CMD, ObjKind::Dma, cmd, 1, 0);
