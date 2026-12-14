@@ -154,6 +154,144 @@ pub fn start() -> Result<(), &'static str> {
     Ok(())
 }
 
+// ---- SMP2P (Linux `drivers/soc/qcom/smp2p.c`) ----------------------------------------------------------------------------------------------
+//
+// Two shared-memory items per remote processor, each a header and 16 (name, value) entries: the remote's (item 443 for the audio DSP) and ours (item 429, which we
+// allocate in the partition and mark valid with `version = 1`). A write of bit 10 to the mailbox at 0x1799_000C (APCS "apss shared", channel 10, offset 12 for
+// the SDM845) tells the DSP to look. Allocating in a partition both sides use takes the shared-memory hardware lock (TCSR mutex 3: write our id 1, read it back).
+const SMEM_BASE: u64 = 0x8600_0000;
+const SMP2P_IN: usize = 443;
+const SMP2P_OUT: usize = 429;
+const MAILBOX: u64 = 0x1799_000C;
+const MUTEX_SMEM: u64 = 0x01F4_0000 + 3 * 0x1000;
+
+fn rd(pa: u64) -> u32 {
+    // SAFETY: a word in the shared-memory carve-out or a device register, in the device window, aligned.
+    unsafe { core::ptr::read_volatile(low_ptr(pa) as *const u32) }
+}
+
+fn wr(pa: u64, v: u32) {
+    // SAFETY: as `rd`.
+    unsafe { core::ptr::write_volatile(low_ptr(pa) as *mut u32, v) }
+}
+
+fn mutex_lock() -> bool {
+    for _ in 0..1_000_000 {
+        wr(MUTEX_SMEM, 1);
+        if rd(MUTEX_SMEM) == 1 {
+            return true;
+        }
+    }
+    false
+}
+
+fn mutex_unlock() {
+    wr(MUTEX_SMEM, 0);
+}
+
+/// The data address (physical) of `item` in the partition, if allocated.
+fn find_item(item: usize) -> Option<u64> {
+    let part = SMEM_BASE + SMEM_PART_ADSP as u64;
+    let free = rd(part + 12) as u64;
+    let mut p = 32u64;
+    while p + 16 <= free {
+        let w0 = rd(part + p);
+        if w0 as u16 != 0xA5A5 {
+            return None;
+        }
+        let (size, pads) = (rd(part + p + 4) as u64, rd(part + p + 8));
+        if (w0 >> 16) as usize == item {
+            return Some(part + p + 16 + (pads >> 16) as u64);
+        }
+        p += 16 + (pads >> 16) as u64 + size;
+    }
+    None
+}
+
+fn alloc_item(item: usize, size: u64) -> Result<u64, &'static str> {
+    if !mutex_lock() {
+        return Err("could not take the shared-memory lock");
+    }
+    let part = SMEM_BASE + SMEM_PART_ADSP as u64;
+    let r = (|| {
+        if let Some(a) = find_item(item) {
+            return Ok(a);
+        }
+        let free = rd(part + 12) as u64;
+        let cached = rd(part + 16) as u64;
+        let asize = (size + 7) & !7;
+        if free + 16 + asize > cached {
+            return Err("the partition is full");
+        }
+        let hdr = part + free;
+        wr(hdr, 0xA5A5 | (item as u32) << 16);
+        wr(hdr + 4, asize as u32);
+        wr(hdr + 8, (asize - size) as u32); // padding_data (low half), padding_hdr 0
+        wr(hdr + 12, 0);
+        wr(part + 12, (free + 16 + asize) as u32); // after the header: the remote may read the list without the lock
+        Ok(hdr + 16)
+    })();
+    mutex_unlock();
+    r
+}
+
+fn dump_smp2p(tag: &str, base: u64) {
+    let (magic, w1) = (rd(base), rd(base + 4));
+    let pids = rd(base + 8);
+    let counts = rd(base + 12);
+    crate::kprintln!("[smp2p] {tag}: magic {magic:#x} version {} features {:#x} pids {}->{} entries {}/{} flags {:#x}", w1 as u8, w1 >> 8, pids as u16, pids >> 16, counts >> 16, counts as u16, rd(base + 16));
+    for i in 0..((counts >> 16) as u64).min(16) {
+        let e = base + 20 + i * 20;
+        let mut name = [0u8; 16];
+        for k in 0..4 {
+            name[k * 4..k * 4 + 4].copy_from_slice(&rd(e + k as u64 * 4).to_le_bytes());
+        }
+        let n = name.iter().position(|&c| c == 0).unwrap_or(16);
+        crate::kprintln!("[smp2p]   {:?} = {:#x}", core::str::from_utf8(&name[..n]).unwrap_or("?"), rd(e + 16));
+    }
+}
+
+/// The handshake: wait for the DSP's entry, allocate and publish ours, kick, and show what the two sides say for a few seconds.
+fn smp2p_handshake() {
+    let mut input = None;
+    for _ in 0..40 {
+        input = find_item(SMP2P_IN);
+        if input.is_some() {
+            break;
+        }
+        let t = micros();
+        while micros() - t < 50_000 {}
+    }
+    let Some(input) = input else {
+        crate::kprintln!("[smp2p] the DSP has not published its entry");
+        return;
+    };
+    dump_smp2p("remote (443)", input);
+    let out = match alloc_item(SMP2P_OUT, 20 + 16 * 20) {
+        Ok(a) => a,
+        Err(e) => {
+            crate::kprintln!("[smp2p] cannot allocate ours: {e}");
+            return;
+        }
+    };
+    // the header: magic, features (all: 1 = SSR ack), pids, 16 entries total, none valid; the version last
+    for i in 0..(340 / 4) {
+        wr(out + i * 4, 0);
+    }
+    wr(out, 0x504D_5324);
+    wr(out + 8, 0 | 2 << 16); // local pid 0, remote pid 2
+    wr(out + 12, 16); // total entries 16, valid 0
+    wr(out + 4, 1 | 1 << 8); // version 1, features SSR_ACK
+    wr(MAILBOX, 1 << 10);
+    crate::kprintln!("[smp2p] our entry published at {out:#x}, DSP told");
+    for _ in 0..8 {
+        let t = micros();
+        while micros() - t < 250_000 {}
+        dump_smp2p("remote", input);
+        dump_smp2p("ours", out);
+    }
+}
+
 /// Start the DSP, then for 10 s watch its shared-memory partition (read only) for the entries it publishes.
 pub fn start_and_watch() {
     if let Err(e) = start() {
@@ -171,4 +309,5 @@ pub fn start_and_watch() {
         while micros() - t < 250_000 {}
     }
     super::smem::items(SMEM_PART_ADSP, 0x30000, last as usize);
+    smp2p_handshake();
 }
