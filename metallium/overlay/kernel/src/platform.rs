@@ -450,14 +450,21 @@ pub fn coproc_start(role: u8, id: u64) -> i64 {
 }
 
 /// `MEM_ASSIGN`: the secure monitor's memory-assignment call (`qcom_scm_assign_mem`) for a range the syscall has already checked against the caller's capability. Only the two environments
-/// the modem's loader moves memory between are allowed: the apps (VMID 3) and the modem's boot memory (VMID 0xF), with read-write or read-write-execute permission.
-pub fn mem_assign(pa: u64, len: u64, src: u32, dest: u32, perm: u32) -> i64 {
+/// the modem's loader moves memory between are allowed: the apps (VMID 3) and the modem's boot memory (VMID 0xF), with read-write or read-write-execute permission; either list may name
+/// both (the range is shared while the apps fill it and the modem's loader checks it).
+pub fn mem_assign(pa: u64, len: u64, srcs: [u32; 2], dests: [(u32, u32); 2]) -> i64 {
     let known = |v: u32| v == scm::VMID_HLOS || v == scm::VMID_MSS_MSA;
-    if !known(src) || !known(dest) || src == dest || (perm != scm::PERM_RW && perm != scm::PERM_RWX) || (src != scm::VMID_HLOS && dest != scm::VMID_HLOS) {
+    let ns = if srcs[1] == 0 { 1 } else { 2 };
+    let nd = if dests[1].0 == 0 { 1 } else { 2 };
+    let ok = srcs[..ns].iter().all(|&v| known(v))
+        && dests[..nd].iter().all(|&(v, p)| known(v) && (p == scm::PERM_RW || p == scm::PERM_RWX))
+        && (ns == 1 || srcs[0] != srcs[1])
+        && (nd == 1 || dests[0].0 != dests[1].0);
+    if !ok {
         return crate::syscall::E_PERM;
     }
-    let (e, r) = scm::assign_mem(pa, len, src, dest, perm);
-    kprintln!("[fajita] memory {pa:#x}+{len:#x} from {src:#x} to {dest:#x}: secure monitor error {e}, result {r:#x}");
+    let (e, r) = scm::assign_mem(pa, len, &srcs[..ns], &dests[..nd]);
+    kprintln!("[fajita] memory {pa:#x}+{len:#x} from {:x?} to {:x?}: secure monitor error {e}, result {r:#x}", &srcs[..ns], &dests[..nd]);
     if e != 0 || r != 0 {
         crate::syscall::E_FULL
     } else {
@@ -646,6 +653,8 @@ pub const OBJ_MSS_MBA: u16 = PLATFORM_EXT_FIRST + 33;
 pub const OBJ_MSS_META: u16 = PLATFORM_EXT_FIRST + 34;
 pub const META_REGION: u64 = 0x9801_0000;
 pub const META_REGION_SIZE: u64 = 0x4000;
+/// The modem's own memory (the phone's `modem_region@0x8e000000`, 120 MiB): where the modem image's segments are loaded.
+pub const OBJ_MSS_REGION: u16 = PLATFORM_EXT_FIRST + 35;
 /// Where the modem's boot image (MBA) is loaded: the phone's `mba_region@0x96600000`.
 pub const MBA_REGION: u64 = 0x9660_0000;
 pub const MBA_REGION_SIZE: u64 = 0x20_0000;
@@ -747,6 +756,7 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
         grant(5, Kind::Memory, OBJ_MSS_HALT, R_MAP | R_WRITE | R_INFO);
         grant(6, Kind::Memory, OBJ_MSS_MBA, R_MAP | R_WRITE | R_INFO);
         grant(7, Kind::Memory, OBJ_MSS_META, R_MAP | R_WRITE | R_INFO);
+        grant(8, Kind::Memory, OBJ_MSS_REGION, R_MAP | R_WRITE | R_INFO);
     }
     if role == 20 {
         grant(6, Kind::Endpoint, crate::ipc::EP_POWERD, R_SEND); // the power service
@@ -877,6 +887,7 @@ pub fn probe_devices() {
     set(OBJ_MSS_HALT, ObjKind::Mmio, 0x01F6_3000, 3, 0);
     set(OBJ_MSS_MBA, ObjKind::Mmio, MBA_REGION as usize, (MBA_REGION_SIZE / 4096) as usize, 0);
     set(OBJ_MSS_META, ObjKind::Mmio, META_REGION as usize, (META_REGION_SIZE / 4096) as usize, 0);
+    set(OBJ_MSS_REGION, ObjKind::Mmio, 0x8E00_0000, 0x780_0000 / 4096, 0);
     kprintln!("[fajita] haptics: looking for the PMIC write channel (APID table, ownership table)");
     match spmi::write_channel(HAPTICS_PPID) {
         Some(ch) => {

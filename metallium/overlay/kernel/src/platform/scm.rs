@@ -40,10 +40,10 @@ pub(super) const VMID_MSS_MSA: u32 = 0xF;
 pub(super) const PERM_RW: u32 = 0x6;
 pub(super) const PERM_RWX: u32 = 0x7;
 
-/// Hand `[pa, pa + size)` from `src` to `dest` with permission `perm`. Returns the secure monitor's (error, result).
-pub(super) fn assign_mem(pa: u64, size: u64, src: u32, dest: u32, perm: u32) -> (i64, u64) {
-    // layout in SCM_BUF (64-byte aligned pieces as Linux allocates them): +0x00 the memory list {addr u64, size u64}; +0x40 the source VMIDs (u32); +0x80 the destination
-    // {vmid u32, perm u32, ctx u64, ctx_size u32, unused u32}; +0xC0 the arguments past the third (u64 each)
+/// Hand `[pa, pa + size)` from the environments `srcs` (its current owners) to `dests` (id, permission), one or two of each. Returns the secure monitor's (error, result).
+pub(super) fn assign_mem(pa: u64, size: u64, srcs: &[u32], dests: &[(u32, u32)]) -> (i64, u64) {
+    // layout in SCM_BUF (64-byte aligned pieces as Linux allocates them): +0x00 the memory list {addr u64, size u64}; +0x40 the source VMIDs (u32 each); +0x80 the destinations
+    // {vmid u32, perm u32, ctx u64, ctx_size u32, unused u32} (24 bytes each); +0xC0 the arguments past the third (u64 each)
     let b = SCM_BUF;
     let w64 = |off: u64, v: u64| {
         // SAFETY: SCM_BUF is unmanaged DRAM reached through the device window (see its definition); 8-aligned offsets inside its first page.
@@ -54,12 +54,14 @@ pub(super) fn assign_mem(pa: u64, size: u64, src: u32, dest: u32, perm: u32) -> 
     }
     w64(0x00, pa);
     w64(0x08, size);
-    w64(0x40, src as u64);
-    w64(0x80, dest as u64 | (perm as u64) << 32);
-    // arguments 3..6: the source list's size (4 bytes: one VMID), the destination list, its size (24 bytes: one entry), 0
-    w64(0xC0, 4);
+    w64(0x40, srcs[0] as u64 | (srcs.get(1).copied().unwrap_or(0) as u64) << 32);
+    for (i, (vm, perm)) in dests.iter().take(2).enumerate() {
+        w64(0x80 + 24 * i as u64, *vm as u64 | (*perm as u64) << 32);
+    }
+    // arguments 3..6: the source list's size, the destination list, its size, 0
+    w64(0xC0, 4 * srcs.len().min(2) as u64);
     w64(0xC8, b + 0x80);
-    w64(0xD0, 24);
+    w64(0xD0, 24 * dests.len().min(2) as u64);
     w64(0xD8, 0);
     // arginfo QCOM_SCM_ARGS(7, RO, VAL, RO, VAL, RO, VAL, VAL); registers: arguments 0..2, then the address of arguments 3..6
     let arginfo = 7 | 1 << 4 | 1 << 8 | 1 << 12;

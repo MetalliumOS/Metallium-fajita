@@ -65,6 +65,10 @@ MBA_BIN="$STAGE/user/src/modemd_mba.mbn"
 META_BIN="$STAGE/user/src/modemd_meta.bin"
 : > "$META_BIN"
 [ -z "${FAJITA_MODEM_META:-}" ] || cp "$FAJITA_MODEM_META" "$META_BIN"
+# ... and the start of the modem image as it lies in memory (FAJITA_MODEM_HEAD=<file>), for the segment test (FAJITA_MODEM_EXP=1..3).
+HEAD_BIN="$STAGE/user/src/modemd_head.bin"
+: > "$HEAD_BIN"
+[ -z "${FAJITA_MODEM_HEAD:-}" ] || cp "$FAJITA_MODEM_HEAD" "$HEAD_BIN"
 # ... and the zap shader. It is signed for one device: use the phone's own (adb root; adb pull /vendor/firmware/a630_zap.elf) as ZAP_FW=<file>.
 # (linux-firmware's sdm845/a630_zap.mbn is the fallback, and the secure side refuses it on a retail phone.)
 ZAP_BIN="$STAGE/kernel/src/platform/a630_zap.mbn"

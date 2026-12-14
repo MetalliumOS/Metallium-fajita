@@ -24,6 +24,14 @@ const PERM_RW: u64 = 0x6;
 const PERM_RWX: u64 = 0x7;
 const MBA_BYTES: u64 = 0x20_0000;
 const META_BYTES: u64 = 0x4000;
+const SLOT_REGION: u64 = 8;
+const REGION_VA: usize = 0xA100_0000; // 120 MiB: a big handle
+const REGION_PA: u32 = 0x8E00_0000;
+/// The start of the modem image as it lies in the modem's memory (FAJITA_MODEM_HEAD=<file>: the first segments at their offsets, zeros between them).
+static HEAD: &[u8] = include_bytes!("modemd_head.bin");
+const RMB_CODE_START: usize = 0x14;
+const RMB_CODE_LENGTH: usize = 0x18;
+const CMD_LOAD_READY: u32 = 2;
 const SLOT_HALT: u64 = 5;
 const SLOT_MBA: u64 = 6;
 const SLOT_META: u64 = 7;
@@ -74,6 +82,7 @@ struct Windows {
     halt: usize,
     mba: usize,
     meta: usize,
+    region: usize,
 }
 
 impl Windows {
@@ -155,12 +164,12 @@ impl Windows {
 
 pub fn modemd() -> ! {
     println!("[modemd] starting");
-    let maps = [(SLOT_Q6, Q6_VA), (SLOT_RMB, RMB_VA), (SLOT_AOSS, AOSS_VA), (SLOT_PDC, PDC_VA), (SLOT_HALT, HALT_VA), (SLOT_MBA, MBA_VA), (SLOT_META, META_VA)];
+    let maps = [(SLOT_Q6, Q6_VA), (SLOT_RMB, RMB_VA), (SLOT_AOSS, AOSS_VA), (SLOT_PDC, PDC_VA), (SLOT_HALT, HALT_VA), (SLOT_MBA, MBA_VA), (SLOT_META, META_VA), (SLOT_REGION, REGION_VA)];
     if maps.iter().any(|&(slot, h)| mem_map(slot, h, true) != 0) {
         println!("[modemd] mapping failed");
         exit(1)
     }
-    let w = Windows { q6: va(Q6_VA), rmb: va(RMB_VA), aoss: va(AOSS_VA), pdc: va(PDC_VA), halt: va(HALT_VA), mba: va(MBA_VA), meta: va(META_VA) };
+    let w = Windows { q6: va(Q6_VA), rmb: va(RMB_VA), aoss: va(AOSS_VA), pdc: va(PDC_VA), halt: va(HALT_VA), mba: va(MBA_VA), meta: va(META_VA), region: va(REGION_VA) };
     match ask(SLOT_POWERD, OP_MODEM_POWER, 1) {
         Ok(_) => println!("[modemd] clocks and rails on"),
         Err(e) => {
@@ -174,7 +183,7 @@ pub fn modemd() -> ! {
     w.reset_deassert();
     w.mailbox("after the reset release");
     // the kernel's range check, tried on purpose (nothing is handed over): past the end of the object, unaligned, and an id the board does not know
-    let bad = [mem_assign(SLOT_META, 0, META_BYTES + 0x1000, VMID_HLOS, VMID_MSS_MSA, PERM_RW), mem_assign(SLOT_META, 0x800, 0x1000, VMID_HLOS, VMID_MSS_MSA, PERM_RW), mem_assign(SLOT_META, 0, META_BYTES, VMID_HLOS, 0x2, PERM_RW)];
+    let bad = [give(SLOT_META, 0, META_BYTES + 0x1000, VMID_HLOS, VMID_MSS_MSA, PERM_RW), give(SLOT_META, 0x800, 0x1000, VMID_HLOS, VMID_MSS_MSA, PERM_RW), give(SLOT_META, 0, META_BYTES, VMID_HLOS, 0x2, PERM_RW)];
     println!("[modemd] MEM_ASSIGN refusals (past the end, unaligned, unknown id; want -5, -5, -1): {bad:?}");
     if MBA.is_empty() {
         println!("[modemd] no MBA image in this build (FAJITA_MBA): nothing to load");
@@ -187,7 +196,7 @@ pub fn modemd() -> ! {
     w.reset_assert();
     w.mailbox("after holding it in reset again");
     if !MBA.is_empty() {
-        println!("[modemd] MBA memory back to the apps: {}", mem_assign(SLOT_MBA, 0, MBA_BYTES, VMID_MSS_MSA, VMID_HLOS, PERM_RWX));
+        println!("[modemd] MBA memory back to the apps: {}", give(SLOT_MBA, 0, MBA_BYTES, VMID_MSS_MSA, VMID_HLOS, PERM_RWX));
     }
     println!("[modemd] power off: {:?}", ask(SLOT_POWERD, OP_MODEM_POWER, 0));
     // (a heartbeat for ten seconds: shows the machine is still running after the test)
@@ -220,7 +229,7 @@ fn wait_us(limit: u64, mut done: impl FnMut() -> bool) -> bool {
 fn mba_test(w: &Windows) {
     println!("[modemd] MBA image: {} bytes; copying to {MBA_PA:#x}", MBA.len());
     w.copy_mba();
-    let r = mem_assign(SLOT_MBA, 0, MBA_BYTES, VMID_HLOS, VMID_MSS_MSA, PERM_RW);
+    let r = give(SLOT_MBA, 0, MBA_BYTES, VMID_HLOS, VMID_MSS_MSA, PERM_RW);
     println!("[modemd] MBA memory to the modem: {r}");
     if r != 0 {
         return;
@@ -260,13 +269,28 @@ fn meta_test(w: &Windows) {
         b[..c.len()].copy_from_slice(c);
         wr(w.meta, 4 * i, u32::from_le_bytes(b));
     }
-    let r = mem_assign(SLOT_META, 0, META_BYTES, VMID_HLOS, VMID_MSS_MSA, PERM_RW);
-    println!("[modemd] metadata memory to the modem: {r}");
+    // (7: the metadata stays shared with the apps while the MBA reads it, and the apps read it every 100 us, each read logged first: does the MBA lock it, and when)
+    let shared = experiment() == 7;
+    let r = if shared { mem_assign(SLOT_META, 0, META_BYTES, &[VMID_HLOS], &[(VMID_HLOS, PERM_RW), (VMID_MSS_MSA, PERM_RW)]) } else { give(SLOT_META, 0, META_BYTES, VMID_HLOS, VMID_MSS_MSA, PERM_RW) };
+    println!("[modemd] metadata memory {}: {r}", if shared { "shared with the modem" } else { "to the modem" });
     if r != 0 {
         return;
     }
     wr(w.rmb, RMB_META, META_PA);
     wr(w.rmb, RMB_COMMAND, CMD_META_DATA_READY);
+    if shared {
+        let t = ticks_us();
+        let mut next = 0;
+        while ticks_us() - t < 60_000 {
+            let now = ticks_us() - t;
+            if now >= next {
+                println!("[modemd] metadata race: {now} us after the command, reading");
+                let v = rd8(w.meta, 0x40);
+                println!("[modemd] metadata race: read went through ({v:#x}), MBA status {:#x}", rd(w.rmb, RMB_MBA_STATUS));
+                next = now + if now < 3000 { 100 } else { 5000 };
+            }
+        }
+    }
     let mut st = 0;
     wait_us(1_000_000, || {
         st = rd(w.rmb, RMB_MBA_STATUS);
@@ -279,6 +303,161 @@ fn meta_test(w: &Windows) {
         _ => "no verdict in 1 s",
     };
     println!("[modemd] MBA status {st:#x} after the metadata: {verdict}");
-    println!("[modemd] metadata memory back to the apps: {}", mem_assign(SLOT_META, 0, META_BYTES, VMID_MSS_MSA, VMID_HLOS, PERM_RWX));
+    let back = if shared { mem_assign(SLOT_META, 0, META_BYTES, &[VMID_HLOS, VMID_MSS_MSA], &[(VMID_HLOS, PERM_RWX)]) } else { give(SLOT_META, 0, META_BYTES, VMID_MSS_MSA, VMID_HLOS, PERM_RWX) };
+    println!("[modemd] metadata memory back to the apps: {back}");
+    if shared {
+        println!("[modemd] metadata after it came back: byte 0x40 reads {:#x}", rd8(w.meta, 0x40));
+    }
+    if st == 3 && !HEAD.is_empty() {
+        seg_test(w);
+    }
+}
+
+/// Which experiment this build runs (FAJITA_MODEM_EXP, 1 if not given).
+fn experiment() -> u32 {
+    option_env!("FAJITA_MODEM_EXP").and_then(|s| s.parse().ok()).unwrap_or(1)
+}
+
+/// One owner to one owner.
+fn give(slot: u64, offset: u64, len: u64, from: u64, to: u64, perm: u64) -> i64 {
+    mem_assign(slot, offset, len, &[from], &[(to, perm)])
+}
+
+/// The loadable segments the metadata lists (physical address, file size, memory size), in order: `PT_LOAD` entries that are not the hash segment or the header placeholder.
+fn segments() -> impl Iterator<Item = (u32, u32, u32)> {
+    let u32at = |o: usize| u32::from_le_bytes([META[o], META[o + 1], META[o + 2], META[o + 3]]);
+    let phoff = u32at(0x1C) as usize;
+    let phnum = u16::from_le_bytes([META[0x2C], META[0x2D]]) as usize;
+    (0..phnum).filter_map(move |i| {
+        let p = phoff + 32 * i;
+        let (ty, pa, filesz, memsz, flags) = (u32at(p), u32at(p + 12), u32at(p + 16), u32at(p + 20), u32at(p + 24));
+        let kind = (flags >> 24) & 7;
+        (ty == 1 && kind != 2 && kind != 7 && memsz != 0).then_some((pa, filesz, memsz))
+    })
+}
+
+fn rd8(base: usize, off: usize) -> u8 {
+    (rd(base, off & !3) >> (8 * (off & 3))) as u8
+}
+
+fn flip(base: usize, off: usize) {
+    let w = rd(base, off & !3);
+    wr(base, off & !3, w ^ (0xFF << (8 * (off & 3))));
+}
+
+/// How the MBA checks the segments (`q6v5_mpss_load`'s protocol: the start address and "load ready" once, then the running total of the segments' memory sizes), tried on the
+/// segments at the start of the image (FAJITA_MODEM_HEAD), by FAJITA_MODEM_EXP:
+///   1  the genuine bytes, memory handed to the modem alone: the status after each segment (the control);
+///   2  one byte of the first segment changed before it is announced: when does the MBA notice;
+///   3  the memory shared between the apps and the modem (as Linux has it while loading): the first segment is changed AFTER the MBA has been told about it, then the rest is
+///      announced, the last one with a byte changed BEFORE (which the MBA must notice if it is still checking).
+/// The image is not complete here, so the MBA's final verdict (status 4) is never reached; everything is taken back afterwards.
+fn seg_test(w: &Windows) {
+    let exp = experiment();
+    let span = (HEAD.len() as u64 + 0xFFF) & !0xFFF;
+    let n = segments().take_while(|&(pa, filesz, _)| (pa - REGION_PA) as usize + filesz as usize <= HEAD.len()).count();
+    println!("[modemd] segment test {exp}: {} bytes of the image, {n} segments", HEAD.len());
+    for (i, c) in HEAD.chunks(4).enumerate() {
+        let mut b = [0u8; 4];
+        b[..c.len()].copy_from_slice(c);
+        wr(w.region, 4 * i, u32::from_le_bytes(b));
+    }
+    let first = segments().next().map_or(0, |(pa, _, _)| (pa - REGION_PA) as usize) + 0x100;
+    if exp == 2 {
+        flip(w.region, first);
+        println!("[modemd] first segment: byte {first:#x} changed before the hand-over");
+    }
+    // (8: the bytes between the first segment's file size and its memory size, which no hash covers, are filled with 0xAA before the hand-over: does the MBA mind)
+    if exp == 8 {
+        let (pa, filesz, memsz) = segments().next().unwrap_or((REGION_PA, 0, 0));
+        let base = (pa - REGION_PA) as usize;
+        for o in (base + filesz as usize)..(base + memsz as usize) {
+            let wd = rd(w.region, o & !3);
+            wr(w.region, o & !3, (wd & !(0xFF << (8 * (o & 3)))) | 0xAA << (8 * (o & 3)));
+        }
+        println!("[modemd] first segment: {} unhashed tail bytes set to 0xAA", memsz - filesz);
+    }
+    let shared = (3..=6).contains(&exp);
+    let r = if shared { mem_assign(SLOT_REGION, 0, span, &[VMID_HLOS], &[(VMID_HLOS, PERM_RW), (VMID_MSS_MSA, PERM_RW)]) } else { give(SLOT_REGION, 0, span, VMID_HLOS, VMID_MSS_MSA, PERM_RW) };
+    println!("[modemd] image memory {}: {r}", if shared { "shared with the modem" } else { "to the modem" });
+    if r != 0 {
+        return;
+    }
+    // (4: which access stops the machine. Each is announced in the log first, so the last line tells.)
+    let probe = |what: &str, off: usize, write: bool| {
+        println!("[modemd] probe: about to {} {what} at {off:#x}", if write { "WRITE" } else { "read" });
+        if write {
+            flip(w.region, off);
+            flip(w.region, off);
+        }
+        println!("[modemd] probe: {} {what} went through ({:#x})", if write { "write to" } else { "read of" }, rd8(w.region, off));
+    };
+    let later = segments().nth(n - 1).map_or(0, |(pa, _, _)| (pa - REGION_PA) as usize) + 0x40;
+    let second = segments().nth(1).map_or(0, |(pa, _, _)| (pa - REGION_PA) as usize) + 0x40;
+    if exp == 4 {
+        probe("the last segment, nothing announced yet", later, false);
+        probe("the last segment, nothing announced yet", later, true);
+    }
+    wr(w.rmb, RMB_CODE_START, REGION_PA);
+    wr(w.rmb, RMB_COMMAND, CMD_LOAD_READY);
+    if exp == 4 {
+        probe("the last segment, after 'load ready'", later, true);
+    }
+    let mut total = 0u32;
+    for (i, (pa, filesz, memsz)) in segments().take(n).enumerate() {
+        let off = (pa - REGION_PA) as usize;
+        if exp == 3 && i == n - 1 {
+            flip(w.region, off + 0x40);
+            println!("[modemd] segment {i}: byte {:#x} changed BEFORE it is announced", off + 0x40);
+        }
+        // (5: how long the MBA takes over a big segment: its LAST byte is wrong, so the refusal comes when the hash is done.
+        //  6: when the lock falls: the segment's first bytes are read every 100 us from the announcement on, each read logged first; the last line before the stop tells.)
+        if exp == 5 && i == 3 {
+            flip(w.region, off + filesz as usize - 1);
+            println!("[modemd] segment {i}: its last byte changed before it is announced");
+        }
+        total += memsz;
+        wr(w.rmb, RMB_CODE_LENGTH, total);
+        let t = ticks_us();
+        if exp == 6 && i == 3 {
+            let mut next = 0;
+            while ticks_us() - t < 30_000 {
+                let now = ticks_us() - t;
+                if now >= next {
+                    println!("[modemd] race: {now} us after the announcement, reading {:#x}", off + 0x40);
+                    let v = rd8(w.region, off + 0x40);
+                    println!("[modemd] race: read went through ({v:#x}), MBA status {:#x}", rd(w.rmb, RMB_MBA_STATUS));
+                    next = now + 100;
+                }
+            }
+        }
+        let mut st = rd(w.rmb, RMB_MBA_STATUS);
+        let mut after = 0;
+        while ticks_us() - t < 300_000 {
+            st = rd(w.rmb, RMB_MBA_STATUS);
+            if (st as i32) < 0 {
+                after = ticks_us() - t;
+                break;
+            }
+        }
+        println!("[modemd] segment {i} at {pa:#x} ({filesz:#x} bytes, total {total:#x}): MBA status {st:#x}{}", if (st as i32) < 0 { " REFUSED" } else { "" });
+        if (st as i32) < 0 {
+            println!("[modemd] refused {after} us after the announcement");
+            break;
+        }
+        if exp == 4 && i == 0 {
+            probe("the last segment (not announced), first segment announced", later, true);
+            probe("the second segment (not announced)", second, true);
+            probe("the FIRST segment (announced and checked)", first, false);
+            probe("the FIRST segment (announced and checked)", first, true);
+        }
+        if exp == 3 && i == 0 {
+            let before = rd8(w.region, first);
+            flip(w.region, first);
+            println!("[modemd] segment 0: byte {first:#x} changed AFTER the MBA was told ({before:#x} -> {:#x})", rd8(w.region, first));
+        }
+    }
+    let r = if shared { mem_assign(SLOT_REGION, 0, span, &[VMID_HLOS, VMID_MSS_MSA], &[(VMID_HLOS, PERM_RWX)]) } else { give(SLOT_REGION, 0, span, VMID_MSS_MSA, VMID_HLOS, PERM_RWX) };
+    println!("[modemd] image memory back to the apps: {r}");
 }
 
