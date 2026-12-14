@@ -616,6 +616,11 @@ pub const OBJ_PWR_PMIC: u16 = PLATFORM_EXT_FIRST + 24;
 pub const OBJ_PWR_GCC_G8A: u16 = PLATFORM_EXT_FIRST + 25;
 pub const OBJ_PWR_GCC_G34: u16 = PLATFORM_EXT_FIRST + 26;
 pub const OBJ_PWR_GCC_G38: u16 = PLATFORM_EXT_FIRST + 27;
+/// The modem task's windows (role 25): the Q6 core's registers, the boot-loader mailbox (RMB), the always-on block's modem restart word and the PDC's modem sync reset (their pages).
+pub const OBJ_MSS_Q6: u16 = PLATFORM_EXT_FIRST + 28;
+pub const OBJ_MSS_RMB: u16 = PLATFORM_EXT_FIRST + 29;
+pub const OBJ_MSS_AOSS: u16 = PLATFORM_EXT_FIRST + 30;
+pub const OBJ_MSS_PDC: u16 = PLATFORM_EXT_FIRST + 31;
 /// The haptics peripheral of the PMI8998: slave 3, peripheral 0xC0.
 const HAPTICS_PPID: u32 = 0x3C0;
 /// The display flip: the second scanned-out buffer (slot 27, inside the splash region, 10 MiB after the first) and the display pipe's register block (slot 26); the kernel's
@@ -705,6 +710,13 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
         grant(19, Kind::Memory, OBJ_PWR_GCC_G34, R_MAP | R_WRITE | R_INFO);
         grant(20, Kind::Memory, OBJ_PWR_GCC_G38, R_MAP | R_WRITE | R_INFO);
     }
+    if role == 25 {
+        grant(0, Kind::Endpoint, crate::ipc::EP_POWERD, R_SEND); // the power service: the clocks and rails
+        grant(1, Kind::Memory, OBJ_MSS_Q6, R_MAP | R_WRITE | R_INFO);
+        grant(2, Kind::Memory, OBJ_MSS_RMB, R_MAP | R_WRITE | R_INFO);
+        grant(3, Kind::Memory, OBJ_MSS_AOSS, R_MAP | R_WRITE | R_INFO);
+        grant(4, Kind::Memory, OBJ_MSS_PDC, R_MAP | R_WRITE | R_INFO);
+    }
     if role == 20 {
         grant(6, Kind::Endpoint, crate::ipc::EP_POWERD, R_SEND); // the power service
         grant(0, Kind::Endpoint, crate::ipc::EP_AUDIO, R_RECV);
@@ -725,6 +737,10 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
 
 pub fn spawn_extra_tasks() {
     crate::task::spawn(24, "powerd", metallium_sched::Class::Interactive, true);
+    // the modem's task (FAJITA_MODEM=1 at build time): until it has a purpose in every image it starts only where asked
+    if option_env!("FAJITA_MODEM").is_some() {
+        crate::task::spawn(25, "modemd", metallium_sched::Class::Interactive, true);
+    }
     if AUDIO_UP.load(Relaxed) {
         crate::task::spawn(20, "audiod", metallium_sched::Class::Interactive, true);
     }
@@ -823,6 +839,10 @@ pub fn probe_devices() {
         set(id, ObjKind::Mmio, 0x0010_0000 + 0x1000 * page, 1, 0);
     }
     set(OBJ_PWR_GPUCC, ObjKind::Mmio, 0x0509_0000, 2, 0);
+    set(OBJ_MSS_Q6, ObjKind::Mmio, 0x0408_0000, 1, 0);
+    set(OBJ_MSS_RMB, ObjKind::Mmio, 0x0418_0000, 1, 0);
+    set(OBJ_MSS_AOSS, ObjKind::Mmio, 0x0C2B_0000, 1, 0);
+    set(OBJ_MSS_PDC, ObjKind::Mmio, 0x0B2E_0000, 1, 0);
     kprintln!("[fajita] haptics: looking for the PMIC write channel (APID table, ownership table)");
     match spmi::write_channel(HAPTICS_PPID) {
         Some(ch) => {

@@ -137,4 +137,6 @@ Nothing is reserved at or above 0xC000_0000: Metallium manages 0xC000_0000..0x1_
 - Rails: RPMh ARC "cx.lvl", "mx.lvl", "mss.lvl" (addresses from the command database, data = level; the highest in the list, 384), the crystal "xo.lvl" = 3.
 - Phone test (`FAJITA_MODEM_POWER_TEST=1`): rails voted, all branches report running (no halt bits), then released. The modem is not started yet (next: reset sequence, MBA load, modem load).
 - **Found while testing: the power service had never logged.** Its clock-controller window for the GPU (page 0x8C) was granted in slot 15, which is every task's console slot: moved to slot 21.
+- **Modem reset released from user space** (2026-12-14, `modemd.rs`, role 25, `FAJITA_MODEM=1`): clocks and rails (power service), then `q6v5_reset_deassert` (PDC sync reset 0xB2E0100 bit 0 held, RMB alt reset 0x4180044 = 1, AOSS modem restart 0xC2B0000 bit 0 pulsed, alt reset 0, PDC released). No freeze. The mailbox reads image 0, PBL 0, MBA 0, MSS status 0xC before and after (unchanged by the reset: nothing is loaded yet). Next: the MBA image and the memory hand-over.
+- **The size problem:** the modem's files are 69 MB (modem.b20 26 MB, b16 19 MB) plus wifi's 3 MB, against a 13.9 MB image now; the phone has no storage driver, so they would ride in the RAM-booted image. Not tried yet.
 
