@@ -371,22 +371,220 @@ fn cmd_name(c: u16) -> &'static str {
     }
 }
 
-/// One APR packet with no payload to service 3 (the DSP's core service) as TX_DATA in the DSP's intent `iid` of our channel `lcid`.
-fn apr_send(g: &Glink, lcid: u16, iid: u32, opcode: u32) {
-    let mut p = [0u8; 20];
-    p[..2].copy_from_slice(&0x0250u16.to_le_bytes()); // sequenced command, header 20 bytes / 4, version 0
-    p[2..4].copy_from_slice(&20u16.to_le_bytes());
-    p[4] = 3; // source service: core
-    p[5] = 5; // source domain: apps
-    p[8] = 3; // destination service: core
-    p[9] = 4; // destination domain: audio DSP
-    p[16..20].copy_from_slice(&opcode.to_le_bytes());
-    let mut d = [0u8; 8 + 24];
-    d[..4].copy_from_slice(&20u32.to_le_bytes()); // chunk size
-    d[4..8].copy_from_slice(&0u32.to_le_bytes()); // left size
-    d[8..28].copy_from_slice(&p);
-    crate::kprintln!("[apr] send opcode {opcode:#x} in intent {iid}");
-    g.cmd(9, lcid, iid, &d[..28]);
+const APR_BASIC_RSP_RESULT: u32 = 0x0001_10E8;
+const SVC_CORE: u8 = 3;
+const SVC_AFE: u8 = 4;
+
+/// One GLINK session with the DSP: the channels it opened, the intents it gave us for the APR channel, and the last APR result.
+struct Session {
+    g: Glink,
+    next_lcid: u16,
+    lcid_of: [u16; 16],
+    apr: Option<(u16, u16)>, // (our id, their id) of apr_audio_svc
+    apr_open: bool,
+    intents: [u32; 64], // intents of the DSP we may send into (a stack)
+    n_intents: usize,
+    next_iid: u32,
+    last_req: u64,
+    rsp: Option<(u32, u32)>, // (the command acknowledged, status) of the last APR_BASIC_RSP_RESULT
+    verbose: bool,
+}
+
+impl Session {
+    /// Handle one message from the DSP if there is one. Returns whether there was.
+    fn poll(&mut self) -> bool {
+        let g = &self.g;
+        let n = g.avail();
+        if n < 8 {
+            return false;
+        }
+        let mut h = [0u8; 8];
+        g.peek(&mut h, 0);
+        let (c, p1, p2) = (u16::from_le_bytes([h[0], h[1]]), u16::from_le_bytes([h[2], h[3]]), u32::from_le_bytes([h[4], h[5], h[6], h[7]]));
+        let mut used = 8u32;
+        match c {
+            0 => {
+                crate::kprintln!("[glink] rx VERSION {p1} features {p2:#x}");
+                g.cmd(1, 1, GLINK_FEATURES & p2, &[]);
+            }
+            1 => crate::kprintln!("[glink] rx VERSION_ACK {p1} features {p2:#x}"),
+            2 => {
+                let len = p2 as usize; // name length incl. NUL
+                let l = len.min(32);
+                if n < 8 + ((len as u32 + 7) & !7) {
+                    return false;
+                }
+                let mut name = [0u8; 32];
+                g.peek(&mut name[..l], 8);
+                let nm = core::str::from_utf8(&name[..l.saturating_sub(1)]).unwrap_or("?");
+                if self.verbose {
+                    crate::kprintln!("[glink] rx OPEN rcid {p1} \"{nm}\"");
+                }
+                used = 8 + ((len as u32 + 7) & !7);
+                if (p1 as usize) < 16 {
+                    self.lcid_of[p1 as usize] = self.next_lcid;
+                }
+                if nm == "apr_audio_svc" {
+                    self.apr = Some((self.next_lcid, p1));
+                }
+                g.cmd(4, p1, 0, &[]); // OPEN_ACK for their id
+                g.cmd(2, self.next_lcid, len as u32, &name[..(len + 7) & !7]); // and our own OPEN of the same name
+                self.next_lcid += 1;
+            }
+            4 => {
+                if self.verbose {
+                    crate::kprintln!("[glink] rx OPEN_ACK lcid {p1}");
+                }
+                if self.apr.is_some_and(|(l, _)| l == p1) {
+                    self.apr_open = true;
+                    for _ in 0..4 {
+                        // our receive intents: four buffers of 1024 bytes the DSP may send into
+                        let mut d = [0u8; 8];
+                        d[..4].copy_from_slice(&1024u32.to_le_bytes());
+                        d[4..].copy_from_slice(&self.next_iid.to_le_bytes());
+                        g.cmd(5, p1, 1, &d);
+                        self.next_iid += 1;
+                    }
+                }
+            }
+            5 => {
+                let mut w = [0u8; 8];
+                g.peek(&mut w, 8);
+                let iid = u32::from_le_bytes([w[4], w[5], w[6], w[7]]);
+                if self.apr.is_some_and(|(_, r)| r == p1) && self.n_intents < self.intents.len() {
+                    self.intents[self.n_intents] = iid;
+                    self.n_intents += 1;
+                }
+                used = 8 + 8 * p2.max(1);
+            }
+            6 | 14 => {
+                // the DSP is done with an intent of its that we sent into (14: it may be used again)
+                if c == 14 && self.apr.is_some_and(|(_, r)| r == p1) && self.n_intents < self.intents.len() {
+                    self.intents[self.n_intents] = p2;
+                    self.n_intents += 1;
+                }
+            }
+            9 | 12 => {
+                let mut w = [0u8; 8];
+                g.peek(&mut w, 8);
+                let chunk = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+                let mut buf = [0u8; 64];
+                let l = (chunk as usize).min(64);
+                g.peek(&mut buf[..l], 16);
+                if self.apr.is_some_and(|(_, r)| r == p1) && l >= 20 {
+                    // the DSP's header is longer than ours (hdr_field's size nibble counts 4-byte words: 8 = 32 bytes); the opcode stays at offset 16
+                    let hdr = (((buf[0] >> 4) & 0xF) as usize * 4).max(20);
+                    let opcode = u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]);
+                    crate::kprintln!("[apr] rx service {} opcode {opcode:#x}, {chunk} bytes, header {hdr}: {:02x?}", buf[4], &buf[hdr.min(l)..l.min(hdr + 24)]);
+                    if opcode == APR_BASIC_RSP_RESULT && l >= hdr + 8 {
+                        self.rsp = Some((u32::from_le_bytes([buf[hdr], buf[hdr + 1], buf[hdr + 2], buf[hdr + 3]]), u32::from_le_bytes([buf[hdr + 4], buf[hdr + 5], buf[hdr + 6], buf[hdr + 7]])));
+                    } else {
+                        self.rsp = Some((opcode, 0));
+                    }
+                } else {
+                    crate::kprintln!("[glink] rx {} cid {p1} intent {p2} chunk {chunk}", cmd_name(c));
+                }
+                if (p1 as usize) < 16 && self.lcid_of[p1 as usize] != 0 {
+                    g.cmd(14, self.lcid_of[p1 as usize], p2, &[]); // RX_DONE_W_REUSE: the intent can be used again (a plain RX_DONE frees it: four messages later the DSP has none left)
+                }
+                used = 16 + chunk;
+            }
+            7 => {
+                // RX_INTENT_REQ: the DSP wants a receive buffer from us; refused (RX_INTENT_REQ_ACK, not granted)
+                if (p1 as usize) < 16 && self.lcid_of[p1 as usize] != 0 {
+                    g.cmd(8, self.lcid_of[p1 as usize], 0, &[]);
+                }
+            }
+            8 | 5 | 15 | 13 => {
+                if self.verbose {
+                    crate::kprintln!("[glink] rx {} {p1} {p2:#x}", cmd_name(c));
+                }
+            }
+            _ => crate::kprintln!("[glink] rx {} ({c}) {p1} {p2:#x}", cmd_name(c)),
+        }
+        g.advance((used + 7) & !7);
+        true
+    }
+
+    /// Pump the channel for `ms` milliseconds or until `done` says so.
+    fn run_until(&mut self, ms: u64, mut done: impl FnMut(&Session) -> bool) -> bool {
+        let t = micros();
+        while micros() - t < ms * 1000 {
+            if !self.poll() && done(self) {
+                return true;
+            }
+            if done(self) {
+                return true;
+            }
+        }
+        done(self)
+    }
+
+    /// Send one APR packet to `svc` (header, then `payload`) in one of the DSP's intents (asking for more when none is left) and wait up to 2 s for the DSP's
+    /// answer: `Ok((command acknowledged, status))` for a basic result, `Ok((opcode, 0))` for any other answer.
+    fn apr_call(&mut self, svc: u8, token: u32, opcode: u32, payload: &[u8]) -> Result<(u32, u32), &'static str> {
+        let Some((lcid, _)) = self.apr else { return Err("no APR channel") };
+        let mut tries = 0;
+        while self.n_intents == 0 {
+            if tries > 20 {
+                return Err("the DSP gave no intent");
+            }
+            tries += 1;
+            self.g.cmd(7, lcid, 128, &[]);
+            self.run_until(100, |s| s.n_intents > 0);
+        }
+        // the oldest intent first (a queue: a returned one goes to the back)
+        let iid = self.intents[0];
+        self.intents.copy_within(1..self.n_intents, 0);
+        self.n_intents -= 1;
+        let total = 20 + payload.len();
+        let mut d = [0u8; 8 + 128];
+        d[..4].copy_from_slice(&(total as u32).to_le_bytes()); // chunk size
+        // (left size 0)
+        let p = &mut d[8..8 + total];
+        p[..2].copy_from_slice(&0x0250u16.to_le_bytes());
+        p[2..4].copy_from_slice(&(total as u16).to_le_bytes());
+        p[4] = svc;
+        p[5] = 5; // apps
+        p[8] = svc;
+        p[9] = 4; // audio DSP
+        p[12..16].copy_from_slice(&token.to_le_bytes());
+        p[16..20].copy_from_slice(&opcode.to_le_bytes());
+        p[20..].copy_from_slice(payload);
+        self.rsp = None;
+        self.g.cmd(9, lcid, iid, &d[..8 + total]);
+        let ok = self.run_until(2000, |s| s.rsp.is_some());
+        match (ok, self.rsp) {
+            (true, Some(r)) => Ok(r),
+            _ => Err("no answer"),
+        }
+    }
+
+    /// AFE_PORT_CMD_SET_PARAM_V2 / AFE_SVC_CMD_SET_PARAM wrappers.
+    fn afe_set_param(&mut self, port: Option<u16>, module: u32, param: u32, data: &[u8]) -> Result<(u32, u32), &'static str> {
+        let mut pl = [0u8; 96];
+        let mut n = 0;
+        let put = |pl: &mut [u8; 96], n: &mut usize, b: &[u8]| {
+            pl[*n..*n + b.len()].copy_from_slice(b);
+            *n += b.len();
+        };
+        let psize = (12 + data.len()) as u32;
+        let opcode = if let Some(port) = port {
+            put(&mut pl, &mut n, &port.to_le_bytes());
+            put(&mut pl, &mut n, &(psize as u16).to_le_bytes());
+            0x0001_00EF
+        } else {
+            put(&mut pl, &mut n, &psize.to_le_bytes());
+            0x0001_00F3
+        };
+        put(&mut pl, &mut n, &[0u8; 12][..if port.is_some() { 12 } else { 12 }]); // payload address lsw, msw, memory map handle: all 0 (the data follows inline)
+        put(&mut pl, &mut n, &module.to_le_bytes());
+        put(&mut pl, &mut n, &param.to_le_bytes());
+        put(&mut pl, &mut n, &(data.len() as u16).to_le_bytes());
+        put(&mut pl, &mut n, &[0, 0]);
+        put(&mut pl, &mut n, data);
+        self.apr_call(SVC_AFE, 0, opcode, &pl[..n])
+    }
 }
 
 fn glink_observe() {
@@ -402,126 +600,73 @@ fn glink_observe() {
         }
     };
     let g = Glink { desc, tx, rx };
-    crate::kprintln!("[glink] descriptor {:x?}, we send in {tx:#x}, read {rx:#x}", [rd(desc), rd(desc + 4), rd(desc + 8), rd(desc + 12)]);
-    wr(desc + 8, rd(desc + 8)); // (our receive tail stays where the DSP left it: it may have written before we came)
     wr(desc + 4, 0); // our transmit head
     g.cmd(0, 1, GLINK_FEATURES, &[]); // VERSION 1
-    crate::kprintln!("[glink] VERSION sent");
-    let mut next_lcid = 3u16;
-    // channel bookkeeping: remote id -> our id (the channel's name kept for the APR one)
-    let mut lcid_of = [0u16; 16];
-    let mut apr: Option<(u16, u16)> = None; // (our id, their id) of apr_audio_svc
-    let mut apr_open = false;
-    let mut apr_intent: Option<u32> = None; // an intent the DSP gave us for sending
-    let mut sent = 0u32;
-    let mut next_iid = 1u32;
-    let mut last_req = 0u64;
-    let t0 = micros();
-    while micros() - t0 < 6_000_000 {
-        let n = g.avail();
-        if n < 8 {
-            continue;
+    let mut s = Session { g, next_lcid: 3, lcid_of: [0; 16], apr: None, apr_open: false, intents: [0; 64], n_intents: 0, next_iid: 1, last_req: 0, rsp: None, verbose: false };
+    if !s.run_until(4000, |s| s.apr_open && s.n_intents > 0) {
+        // the DSP gives no send intent until asked
+        if let Some((lcid, _)) = s.apr {
+            s.g.cmd(7, lcid, 128, &[]);
         }
-        let mut h = [0u8; 8];
-        g.peek(&mut h, 0);
-        let (c, p1, p2) = (u16::from_le_bytes([h[0], h[1]]), u16::from_le_bytes([h[2], h[3]]), u32::from_le_bytes([h[4], h[5], h[6], h[7]]));
-        let mut used = 8u32;
-        match c {
-            0 => {
-                crate::kprintln!("[glink] rx VERSION {p1} features {p2:#x}");
-                g.cmd(1, 1, GLINK_FEATURES & p2, &[]);
-            }
-            1 => crate::kprintln!("[glink] rx VERSION_ACK {p1} features {p2:#x}"),
-            2 => {
-                let len = p2 as usize; // name length incl. NUL
-                let mut name = [0u8; 32];
-                let l = len.min(32);
-                if n < 8 + ((len as u32 + 7) & !7) {
-                    continue;
-                }
-                g.peek(&mut name[..l], 8);
-                let nm = core::str::from_utf8(&name[..l.saturating_sub(1)]).unwrap_or("?");
-                crate::kprintln!("[glink] rx OPEN rcid {p1} \"{nm}\"");
-                used = 8 + ((len as u32 + 7) & !7);
-                if (p1 as usize) < 16 {
-                    lcid_of[p1 as usize] = next_lcid;
-                }
-                if nm == "apr_audio_svc" {
-                    apr = Some((next_lcid, p1));
-                }
-                g.cmd(4, p1, 0, &[]); // OPEN_ACK for their id
-                let mut data = [0u8; 32];
-                data[..l].copy_from_slice(&name[..l]);
-                g.cmd(2, next_lcid, len as u32, &data[..((len + 7) & !7).min(32)]); // and our own OPEN of the same name
-                crate::kprintln!("[glink]   acknowledged, opened ours as {next_lcid}");
-                next_lcid += 1;
-            }
-            4 => {
-                crate::kprintln!("[glink] rx OPEN_ACK lcid {p1}");
-                // our receive intents: four buffers of 1024 bytes the DSP may send into
-                if apr.is_some_and(|(l, _)| l == p1) {
-                    apr_open = true;
-                    for _ in 0..4 {
-                        let mut d = [0u8; 8];
-                        d[..4].copy_from_slice(&1024u32.to_le_bytes());
-                        d[4..].copy_from_slice(&next_iid.to_le_bytes());
-                        g.cmd(5, p1, 1, &d);
-                        next_iid += 1;
-                    }
-                }
-            }
-            5 => {
-                let mut w = [0u8; 8];
-                g.peek(&mut w, 8);
-                let (isz, iid) = (u32::from_le_bytes([w[0], w[1], w[2], w[3]]), u32::from_le_bytes([w[4], w[5], w[6], w[7]]));
-                if apr.is_some_and(|(_, r)| r == p1) {
-                    crate::kprintln!("[glink] rx INTENT cid {p1} (apr) size {isz} id {iid}");
-                    apr_intent.get_or_insert(iid);
-                } else if false {
-                    crate::kprintln!("[glink] rx INTENT cid {p1} count {p2} size {isz} id {iid}");
-                }
-                used = 8 + 8 * p2.max(1);
-            }
-            9 | 12 => {
-                let mut w = [0u8; 8];
-                g.peek(&mut w, 8);
-                let (chunk, left) = (u32::from_le_bytes([w[0], w[1], w[2], w[3]]), u32::from_le_bytes([w[4], w[5], w[6], w[7]]));
-                crate::kprintln!("[glink] rx {} cid {p1} intent {p2} chunk {chunk} left {left}", cmd_name(c));
-                let mut buf = [0u8; 64];
-                let l = (chunk as usize).min(64);
-                g.peek(&mut buf[..l], 16);
-                crate::kprintln!("[apr]   {:02x?}", &buf[..l]);
-                if (p1 as usize) < 16 && lcid_of[p1 as usize] != 0 {
-                    g.cmd(6, lcid_of[p1 as usize], p2, &[]); // RX_DONE: the intent is free again
-                }
-                used = 16 + chunk;
-            }
-            7 => {
-                // RX_INTENT_REQ: the DSP wants a receive buffer of p2 bytes from us; refuse (RX_INTENT_REQ_ACK, not granted)
-                crate::kprintln!("[glink] rx RX_INTENT_REQ cid {p1} size {p2}");
-                if (p1 as usize) < 16 && lcid_of[p1 as usize] != 0 {
-                    g.cmd(8, lcid_of[p1 as usize], 0, &[]);
-                }
-            }
-            _ => crate::kprintln!("[glink] rx {} ({c}) {p1} {p2:#x}", cmd_name(c)),
-        }
-        g.advance((used + 7) & !7);
-        if let (Some((lcid, _)), true) = (apr, apr_open) {
-            if sent == 0 && micros() - last_req > 1_000_000 {
-                // no intent to send into yet: ask the DSP for one (RX_INTENT_REQ, size in param2), as Linux does before the first send
-                last_req = micros();
-                crate::kprintln!("[glink] request an intent on {lcid}");
-                g.cmd(7, lcid, 64, &[]);
-            }
-            if let (0, Some(iid)) = (sent, apr_intent) {
-                // APR packet to the DSP's core service: header (20 bytes) with no payload; opcode AVCS_CMD_ADSP_EVENT_GET_STATE
-                sent = 1;
-                apr_send(&g, lcid, iid, 0x0001_290C);
-                apr_intent = None; // an intent serves one message (the DSP offers more)
-            }
-        }
+        s.run_until(2000, |s| s.apr_open && s.n_intents > 0);
     }
+    s.last_req = 0;
+    crate::kprintln!("[glink] APR channel open: {:?}, {} intents", s.apr, s.n_intents);
+    s.verbose = false;
+    audio_frontend(&mut s);
+    s.run_until(500, |_| false);
     crate::kprintln!("[glink] done: descriptor {:x?}", [rd(desc), rd(desc + 4), rd(desc + 8), rd(desc + 12)]);
+}
+
+const QUAT_MI2S_RX: u16 = 0x1006;
+
+/// The front end for the quaternary MI2S output, as Linux's `q6afe` and the SDM845 sound card set it up: the bit clock, the port's I2S configuration, then the port started.
+fn audio_frontend(s: &mut Session) {
+    match s.apr_call(SVC_CORE, 0, 0x0001_290C, &[]) {
+        Ok(r) => crate::kprintln!("[afe] core state answer {r:x?}"),
+        Err(e) => crate::kprintln!("[afe] core state: {e}"),
+    }
+    // the bit clock: AFE_MODULE_CLOCK_SET / AFE_PARAM_ID_CLOCK_SET, internal source, 1.536 MHz (48 kHz x 16 bits x 2 channels)
+    let mut clk = [0u8; 20];
+    clk[0..4].copy_from_slice(&1u32.to_le_bytes()); // minor version
+    clk[4..8].copy_from_slice(&0x106u32.to_le_bytes()); // QUAD_MI2S_IBIT
+    clk[8..12].copy_from_slice(&1_536_000u32.to_le_bytes());
+    clk[12..14].copy_from_slice(&1u16.to_le_bytes()); // attribute: couple no
+    clk[14..16].copy_from_slice(&0u16.to_le_bytes()); // root: default
+    clk[16..20].copy_from_slice(&1u32.to_le_bytes()); // enable
+    crate::kprintln!("[afe] bit clock: {:?}", s.afe_set_param(None, 0x0001_028F, 0x0001_0290, &clk));
+    // the I2S configuration of the port: AFE_MODULE_AUDIO_DEV_INTERFACE / AFE_PARAM_ID_I2S_CONFIG
+    let mut i2s = [0u8; 16];
+    i2s[0..4].copy_from_slice(&1u32.to_le_bytes()); // minor version
+    i2s[4..6].copy_from_slice(&16u16.to_le_bytes()); // bit width
+    i2s[6..8].copy_from_slice(&1u16.to_le_bytes()); // channel mode: SD0
+    i2s[8..10].copy_from_slice(&1u16.to_le_bytes()); // stereo
+    i2s[10..12].copy_from_slice(&1u16.to_le_bytes()); // word select: internal (the DSP is the clock provider)
+    i2s[12..16].copy_from_slice(&48000u32.to_le_bytes());
+    // (data format 0 = linear PCM and the reserved half-word are the last four bytes, zero)
+    let mut i2s20 = [0u8; 20];
+    i2s20[..16].copy_from_slice(&i2s);
+    crate::kprintln!("[afe] I2S config: {:?}", s.afe_set_param(Some(QUAT_MI2S_RX), 0x0001_020C, 0x0001_020D, &i2s20));
+    // start the port
+    let mut st = [0u8; 4];
+    st[..2].copy_from_slice(&QUAT_MI2S_RX.to_le_bytes());
+    crate::kprintln!("[afe] port start: {:?}", s.apr_call(SVC_AFE, 0, 0x0001_00E5, &st));
+    s.run_until(1000, |_| false);
+    crate::kprintln!("[afe] intents left {}", s.n_intents);
+    s.verbose = true;
+    if let Some(i) = find_item(SMP2P_IN) {
+        dump_smp2p("remote before stop", i);
+    }
+    // is the DSP still answering at all? (the core service)
+    crate::kprintln!("[afe] core state again: {:?}", s.apr_call(SVC_CORE, 0, 0x0001_290C, &[]));
+    crate::kprintln!("[afe] port stop: {:?}", s.apr_call(SVC_AFE, 0, 0x0001_00E6, &st));
+    if let Some(i) = find_item(SMP2P_IN) {
+        dump_smp2p("remote after stop", i);
+    }
+    let mut off = clk;
+    off[8..12].copy_from_slice(&0u32.to_le_bytes());
+    off[16..20].copy_from_slice(&0u32.to_le_bytes());
+    crate::kprintln!("[afe] bit clock off: {:?}", s.afe_set_param(None, 0x0001_028F, 0x0001_0290, &off));
 }
 
 /// Start the DSP, then for 10 s watch its shared-memory partition (read only) for the entries it publishes.
