@@ -17,6 +17,7 @@ pub mod adreno;
 pub mod fbcon;
 pub mod fdt;
 pub mod font5x9; // (copied from the general tree's libs/metallium-gfx/src/font.rs by scripts/build-metallium.sh)
+pub mod dsi;
 pub mod gauge;
 pub mod geni;
 pub mod mdp;
@@ -509,6 +510,10 @@ pub fn init_devices() {
     match gauge::power_on() {
         Ok(()) => {}
         Err(e) => kprintln!("[gauge] not powered: {e}"),
+    }
+    // (debug builds: FAJITA_DSI_SURVEY=1 prints the display's DSI host registers, read only; see dsi.rs)
+    if option_env!("FAJITA_DSI_SURVEY").is_some() {
+        dsi::survey();
     }
     // (debug builds: FAJITA_GPU_PROBE=1 runs stage 1 of the GPU driver: power, clocks, GMU register read-back; see adreno.rs)
     if option_env!("FAJITA_GPU_PROBE").is_some() {

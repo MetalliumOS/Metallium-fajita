@@ -63,6 +63,20 @@ Nothing is reserved at or above 0xC000_0000: Metallium manages 0xC000_0000..0x1_
 - Haptics: PMI8998 haptics peripheral, slave 3, 0xC000 (an LRA in "buffer" play mode in the vendor tree). No mainline driver; only the vendor `qpnp-haptics`. Not started.
 - Backlight: the panel (Samsung AMOLED, `samsung,s6e3fc2x01`) takes brightness as a DCS command: set_display_brightness 0x51 with a 16-bit value (0..1023 range in Linux's `panel-samsung-sofef00.c`), after `0x53 = 0x20` (brightness control on). It needs the DSI host to send DCS commands (the display driver only flips buffers today). Not started.
 
+## Display host (DSI 0, surveyed 2026-12-14 with FAJITA_DSI_SURVEY=1; nothing written)
+- DSI controller 0 at 0x0AE9_4000 (`qcom,mdss_dsi_ctrl0@ae94000`), PHY 0xAE94400. Hardware version 0x20020001 = "6G" v2.2.1: register 0 is the version, all of dsi.xml's other
+  offsets are shifted up by 4 (`DSI_6G_REG_SHIFT`), the driver's own VERSION (0x1F0 + 4) reads 0x03000104.
+- State the firmware leaves: CTRL (0x04) = 0x1F5: enabled, **command mode**, lanes 0..3, clock on. STATUS0 (0x08) = 5 (command-mode engine and MDP stream busy: the display processor is
+  streaming). CLK_CTRL (0x11C) = 0x23F. CMD_DMA_CTRL (0x3C) = 0x14000000. DMA_BASE (0x48) = 0x9C0DE000, DMA_LEN (0x4C) = 8 (the firmware's last command buffer, in the splash region).
+- The panel is the Samsung S6E3FC1 (vendor tree `samsung s6e3fc1 cmd mode dsi panel`; Linux calls it `samsung,s6e3fc2x01` for the 6T). Brightness: DCS 0x51 with two bytes, high byte
+  first, 0x001..0x3FF (`qcom,mdss-dsi-bl-min-level` 1, `bl-max-level` 0x3FF, `bl_ctrl_dcs`), after `0x53 0x20` (brightness control on, already in the vendor's on-command list) and
+  `0x55 0x00`. High brightness mode: `0x53 0xE8` (off: `0x53 0x28`).
+- Sending a command (Linux `dsi_host.c`, `dsi_cmd_dma_add`, `dsi_cmd_dma_tx`): a packet in memory as `[WC low, WC high, DT | VC << 6, flags]` (flags: 0x80 last packet, 0x40 long packet,
+  0x20 expects a reply) then the payload, padded to a multiple of 4 with 0xFF; DMA_BASE = its bus address, DMA_LEN = its length, then the DMA trigger. A DCS long write is data type 0x39
+  (the vendor commands are `39 01 00 00 00 00 03 51 hh ll`: type, VC, ..., length 3, 0x51, high, low).
+- Open: whether the display's DMA reaches a page of ours (the splash region is where the firmware's buffer is; the display processor already reads our second buffer there), how a
+  command interleaves with the autorefresh stream (`INTERLEAVE_OP_CONTENTION`, STATUS0 bit 31), and low-power versus high-speed mode (CMD_DMA_CTRL bit LOW_POWER).
+
 ## Other
 - APSS watchdog 0x1798_0000: WDT_RST 0x4, WDT_EN 0x8, WDT_BITE_TIME 0x14.
 - Debug UART: QUP v3 SE9 at 0x00A8_4000 (GENI), 115200 8N1, only on internal test pads.
