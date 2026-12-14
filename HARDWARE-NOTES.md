@@ -112,3 +112,5 @@ Nothing is reserved at or above 0xC000_0000: Metallium manages 0xC000_0000..0x1_
 - **The audio driver runs as the audio service** (2026-12-14, role 20, `user/src/audiod.rs`): the DSP session, the amplifier and the ring drain moved out of the kernel; the kernel keeps serial engine 4's clock and the pins (`platform/audio.rs` `power_on`) and `COPROC_START` for the DSP's firmware (secure-monitor calls). Phone test: the same tone, same amplifier states, no faults. A play request pays the amplifier DSP load each time (about a second); a later change can keep it warm.
 
 - **The backlight is the display driver's** (2026-12-14): `user/src/gpu/dsi.rs` sends the DCS brightness command (kernel objects: DSI controller 0's registers and the packet page); the desktop's screen task asks with `GPU_BACKLIGHT`. The kernel's DSI survey and brightness test are gone.
+
+- **The power service** (2026-12-14, role 24, `user/src/powerd.rs`): clocks serial engine 4 and sets the amplifier bus and MI2S pins for the audio service, through windows on two clock-controller pages and six pin pages. Phone test: same tone, same amplifier states.

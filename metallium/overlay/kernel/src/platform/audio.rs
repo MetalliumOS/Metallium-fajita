@@ -1,19 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! The kernel's share of the loudspeaker: what only the highest privilege level (or the clock and pin set-up that has no service yet) can do. The audio driver itself,
+//! The kernel's share of the loudspeaker: what only the highest privilege level can do. The audio driver itself,
 //! the DSP's shared-memory and GLINK/APR protocols, the audio front end and the amplifier, is the audio service (`user/src/audiod.rs`, role 20), as in every
-//! other driver of this system; it asks for two things here:
-//!  * `power_on()` at boot, like `touch.rs` and `gauge.rs`: serial engine 4 (the amplifier's I2C bus) clocked, its two pins and the four pins of the quaternary
-//!    MI2S port (`qua_mi2s`) set. (Interim: a clock/pin service replaces this, see PLACEMENT-AUDIT.md.)
+//! other driver of this system; it asks the kernel for one thing, and the clock and pins are the power service's:
+//!  * (at boot nothing: the clock of serial engine 4 (the amplifier's I2C bus) and the pins of the bus and of the quaternary MI2S port are the platform power service's
+//!    (`user/src/powerd.rs`, role 24), which the audio service asks.)
 //!  * `coproc_start(1)` (`COPROC_START`): load the audio DSP's firmware and have the secure monitor release it, as Linux's `drivers/remoteproc/qcom_q6v5_pas.c`
 //!    (`adsp_start`) and `drivers/soc/qcom/mdt_loader.c` (`qcom_mdt_pas_init`, `qcom_mdt_load_no_init`) do, with the same secure-monitor calls the zap shader uses
 //!    (`adreno.rs`): PAS_INIT_IMAGE (the ELF header, program headers and hash segment) for PAS id 1, PAS_MEM_SETUP for the 26 MiB carve-out the phone's tree gives it
 //!    (`adsp@8c500000`), the loadable segments copied in, PAS_AUTH_AND_RESET. The firmware is the phone's own (`/vendor/firmware_mnt/image/adsp.mdt` and `adsp.bNN`,
 //!    joined into one ELF by `scripts/build-metallium.sh` from `FAJITA_ADSP_FW=<directory>`); it is never committed. (Interim: it sits in the kernel image; a
 //!    firmware store replaces that.)
-//! Linux `gcc-sdm845.c`, `pinctrl-sdm845.c` for the clocks and pins.
 use super::adreno::{scm, SCM_BUF, SVC_PIL};
 use super::fdt::low_ptr;
-use super::touch::{pin, r, w, GCC, GCC_BRANCH_VOTE_1, TLMM_NORTH};
 
 /// Serial engine 4 (four pages: the amplifier's I2C master) and the other registers the audio service is handed (`platform.rs`).
 pub const SE4: usize = 0x0089_0000;
@@ -24,46 +22,6 @@ pub const SMEM_PART_PAGES: usize = 0x30;
 /// The mailbox the audio DSP's interrupt is raised with (one page of the APCS block) and the hardware mutex page of the shared memory.
 pub const MAILBOX_PAGE: usize = 0x1799_0000;
 pub const MUTEX_PAGE: usize = 0x01F4_3000;
-const TLMM_SOUTH: usize = 0x0340_0000 + 0x0090_0000;
-const BRANCH: usize = 0x174F0;
-const CMD_RCGR: usize = 0x174F4;
-
-/// Clock serial engine 4 and set the pins of the amplifier's bus and of the quaternary MI2S port.
-pub fn power_on() -> Result<(), &'static str> {
-    w(GCC + GCC_BRANCH_VOTE_1, r(GCC + GCC_BRANCH_VOTE_1) | 1 << 6 | 1 << 7 | 1 << 14);
-    for branch in [0x17004, 0x17008, BRANCH] {
-        if !(0..1_000_000).any(|_| r(GCC + branch) & 1 << 31 == 0) {
-            return Err("a serial-engine clock did not start");
-        }
-    }
-    let level = if r(GCC + CMD_RCGR + 0x14) & 1 == 0 {
-        w(GCC + CMD_RCGR + 4, 0x1);
-        w(GCC + CMD_RCGR, r(GCC + CMD_RCGR) | 1);
-        if !(0..1_000_000).any(|_| r(GCC + CMD_RCGR) & 1 == 0) {
-            return Err("the serial engine's clock root did not update");
-        }
-        0
-    } else {
-        (0..8)
-            .find(|&l| {
-                let c = r(GCC + CMD_RCGR + 0x1C + 4 * l);
-                c & 0x1F == 1 && (c >> 8) & 7 == 0 && (c >> 12) & 3 == 0
-            })
-            .ok_or("no 19.2 MHz level in the serial engine's clock table")?
-    };
-    // SE_GENI_CLK_SEL of engine 4 (the engine is clocked now)
-    // SAFETY: engine 4's register in the low device block (identity mapped), clocked just above; aligned.
-    unsafe { core::ptr::write_volatile((SE4 + 0x7C) as *mut u32, level as u32) };
-    // function numbers count the names in `pinctrl-sdm845.c`'s PINGROUP lines (1 is the first): gpio89 = tsif1_clk, qup4 (2); gpio90 = tsif1_en, mdp_vsync0, qup4 (3)
-    w(pin(TLMM_SOUTH, 89), 2 << 2); // function qup4, 2 mA, no pull (the board has the pull-ups)
-    w(pin(TLMM_SOUTH, 90), 3 << 2);
-    // the port's four pins (GPIO 58 bit clock, 59 word select, 60 and 61 data, NORTH tile, function 1 = qua_mi2s, 8 mA, no pull; `sdm845.dtsi` quat_mi2s_active)
-    for n in 58..=61 {
-        w(pin(TLMM_NORTH, n), 1 << 2 | 3 << 6);
-    }
-    crate::kprintln!("[audio] serial engine 4 clocked (DFS level {level}), I2C pins 89/90 and MI2S pins 58..61 set");
-    Ok(())
-}
 
 static ADSP_FW: &[u8] = include_bytes!("adsp.elf");
 

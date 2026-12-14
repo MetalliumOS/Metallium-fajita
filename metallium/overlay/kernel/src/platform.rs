@@ -518,10 +518,7 @@ pub fn init_devices() {
     }
     // The loudspeaker (FAJITA_ADSP_START=1 at build time; FAJITA_ADSP_FW=<directory> has the DSP's firmware): its clocks and pins here, the rest is the audio service (role 20)
     if option_env!("FAJITA_ADSP_START").is_some() {
-        match audio::power_on() {
-            Ok(()) => AUDIO_UP.store(true, Relaxed),
-            Err(e) => kprintln!("[audio] not powered: {e}"),
-        }
+        AUDIO_UP.store(true, Relaxed);
     }
     // (debug builds: FAJITA_GPU_PROBE=1 runs stage 1 of the GPU driver: power, clocks, GMU register read-back; see adreno.rs)
     if option_env!("FAJITA_GPU_PROBE").is_some() {
@@ -612,6 +609,12 @@ pub const OBJ_SPMI_OBS: u16 = 63;
 /// The display driver's (role 12) windows for the panel's brightness command: DSI controller 0's registers (slot 18) and the page of the splash region where the command packet is built
 /// (slot 19; 32 MiB into the region, far behind the scanned-out buffers). From the general tree's free object numbers.
 pub const OBJ_DSI: u16 = 46;
+/// The platform power service's (role 24) windows, from the general tree's network objects' numbers 32..35 (this phone has no network driver yet; the numbering space needs a wider platform range before it does): the clock controller's page with serial engine 4's branches and clock root (slot 1),
+/// its page with the branch vote register (slot 2), the four pins of the quaternary MI2S port (slot 3) and the two of the amplifier's I2C bus (slot 4); the endpoint is slot 0.
+pub const OBJ_PWR_GCC_SE4: u16 = 32;
+pub const OBJ_PWR_GCC_VOTE: u16 = 33;
+pub const OBJ_PWR_PINS_MI2S: u16 = 34;
+pub const OBJ_PWR_PINS_I2C: u16 = 35;
 pub const OBJ_DSI_PKT: u16 = 47;
 pub const DSI0: usize = 0x0AE9_4000;
 pub const DSI_PKT_OFF: usize = 0x200_0000;
@@ -651,7 +654,15 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
         grant(10, Kind::Endpoint, crate::ipc::EP_AUDIO, R_SEND); // `play`
         grant(11, Kind::Memory, OBJ_AUDIO_RING, R_MAP | R_WRITE);
     }
+    if role == 24 {
+        grant(0, Kind::Endpoint, crate::ipc::EP_POWERD, R_RECV);
+        grant(1, Kind::Memory, OBJ_PWR_GCC_SE4, R_MAP | R_WRITE | R_INFO);
+        grant(2, Kind::Memory, OBJ_PWR_GCC_VOTE, R_MAP | R_WRITE | R_INFO);
+        grant(3, Kind::Memory, OBJ_PWR_PINS_MI2S, R_MAP | R_WRITE | R_INFO);
+        grant(4, Kind::Memory, OBJ_PWR_PINS_I2C, R_MAP | R_WRITE | R_INFO);
+    }
     if role == 20 {
+        grant(6, Kind::Endpoint, crate::ipc::EP_POWERD, R_SEND); // the power service
         grant(0, Kind::Endpoint, crate::ipc::EP_AUDIO, R_RECV);
         grant(1, Kind::Memory, OBJ_AUDIO_SE, R_MAP | R_WRITE | R_INFO);
         grant(2, Kind::Memory, OBJ_AUDIO_SMEM, R_MAP | R_WRITE | R_INFO);
@@ -668,6 +679,7 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
 }
 
 pub fn spawn_extra_tasks() {
+    crate::task::spawn(24, "powerd", metallium_sched::Class::Interactive, true);
     if AUDIO_UP.load(Relaxed) {
         crate::task::spawn(20, "audiod", metallium_sched::Class::Interactive, true);
     }
@@ -754,6 +766,10 @@ pub fn probe_devices() {
             }
         }
     }
+    set(OBJ_PWR_GCC_SE4, ObjKind::Mmio, 0x0010_0000 + 0x17000, 1, 0);
+    set(OBJ_PWR_GCC_VOTE, ObjKind::Mmio, 0x0010_0000 + 0x52000, 1, 0);
+    set(OBJ_PWR_PINS_MI2S, ObjKind::Mmio, 0x0390_0000 + 0x1000 * 58, 4, 0);
+    set(OBJ_PWR_PINS_I2C, ObjKind::Mmio, 0x03D0_0000 + 0x1000 * 89, 2, 0);
     set(OBJ_DSI, ObjKind::Mmio, DSI0, 1, 0);
     set(OBJ_DSI_PKT, ObjKind::Mmio, mdp::SPLASH_PA + DSI_PKT_OFF, 1, 0);
     set(OBJ_SPMI_CORE, ObjKind::Mmio, spmi::CORE, 2, 0);

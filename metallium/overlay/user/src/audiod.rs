@@ -166,6 +166,17 @@ impl metallium_audio::Output for Speaker<'_> {
 /// `qcom,sd-lines = <1>` = GPIO 61; SD0 is the capture line: a tone on the wrong line is silent).
 const I2S: q6::I2s = q6::I2s { port: QUAT_MI2S_RX, bit_clock_id: 0x106, data_lines: 2, rate: 48000, bits: 16 };
 
+/// The clock of serial engine 4 and the pins of the amplifier's bus and of the MI2S port, from the platform power service (role 24).
+fn power_up() -> Result<(), &'static str> {
+    use crate::powerd::*;
+    let level = ask(OP_ENGINE_CLOCK, ENGINE_AMP).map_err(|_| "the power service would not clock the amplifier's bus")?;
+    // SAFETY: SE_GENI_CLK_SEL (0x7C) of serial engine 4, in the window mapped at SE_VA (device memory), now clocked; aligned.
+    unsafe { core::ptr::write_volatile((va(SE_VA) + 0x7C) as *mut u32, level as u32) };
+    ask(OP_PIN_GROUP, GROUP_AMP_I2C).map_err(|_| "the power service would not set the bus pins")?;
+    ask(OP_PIN_GROUP, GROUP_QUAT_MI2S).map_err(|_| "the power service would not set the audio pins")?;
+    Ok(())
+}
+
 /// The DSP, its shared memory handshake and the GLINK session with the audio services: once, at the first sound.
 fn bring_up() -> Result<Session, &'static str> {
     match coproc_start(COPROC_ADSP) {
@@ -323,7 +334,7 @@ pub fn audiod() -> ! {
             continue;
         }
         if session.is_none() {
-            let up = amp::init(va(SE_VA)).and_then(|()| bring_up());
+            let up = power_up().and_then(|()| amp::init(va(SE_VA))).and_then(|()| bring_up());
             match up {
                 Ok(s) => session = Some(s),
                 Err(e) => {
