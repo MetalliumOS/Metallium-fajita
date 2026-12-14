@@ -18,7 +18,6 @@ pub mod fbcon;
 pub mod fdt;
 pub mod font5x9; // (copied from the general tree's libs/metallium-gfx/src/font.rs by scripts/build-metallium.sh)
 pub mod audio;
-pub mod gauge;
 pub mod geni;
 pub mod mdp;
 pub mod ramlog;
@@ -26,7 +25,6 @@ pub mod rpmh;
 pub mod spmi;
 pub mod prng;
 pub mod timertest;
-pub mod touch;
 pub mod usb;
 pub mod usbdev;
 pub mod wdog;
@@ -502,15 +500,6 @@ pub fn init_devices() {
     // The controller's DMA must pass the apps SMMU. Its stream (0x740) must be covered by an entry ABL left, or the first transfer is an
     // unidentified-stream fault, which on this phone goes to the firmware and ends in Qualcomm's crash-dump mode (second boot on the phone,
     // 2026-11-24). Without one the port is left alone.
-    // (debug builds: FAJITA_NO_TOUCH=1 leaves the touchscreen unpowered, to tell its power-up apart from everything else)
-    let skip = option_env!("FAJITA_NO_TOUCH").is_some();
-    if skip {
-        kprintln!("[touch] debug build: not powered (FAJITA_NO_TOUCH)");
-    }
-    match if skip { Err("skipped") } else { touch::power_on() } {
-        Ok(()) => kprintln!("[touch] powered: 1.8 V and 2.8 V on (clocks and pins: the power service)"),
-        Err(e) => kprintln!("[touch] not powered: {e} (the input driver still starts; it retries the chip)"),
-    }
     // The loudspeaker (FAJITA_ADSP_START=1 at build time; FAJITA_ADSP_FW=<directory> has the DSP's firmware): its clocks and pins here, the rest is the audio service (role 20)
     if option_env!("FAJITA_ADSP_START").is_some() {
         AUDIO_UP.store(true, Relaxed);
@@ -580,6 +569,10 @@ pub fn irq(id: u32) -> bool {
 }
 
 /// The platform's own kernel objects (52..=63 are the platform's): the touchscreen's I2C engine and its interrupt pin's register page.
+/// The serial engines 10, 11 and 12 (QUP wrapper 1: the gauge's, unused, the touchscreen's; 4 pages each, 0x00A8_8000..0x00A9_4000), and the touchscreen's interrupt pin 125's register
+/// page (the EAST tile at 0x0350_0000, one page a pin). Their clocks, pins and supplies are the power service's.
+pub const I2C_SE: usize = 0x00A8_8000;
+pub const IRQ_PIN_PAGE: usize = 0x0350_0000 + 0x1000 * 125;
 pub const OBJ_TOUCH_I2C: u16 = 52;
 pub const OBJ_TOUCH_PIN: u16 = 53;
 
@@ -614,6 +607,11 @@ pub const OBJ_PWR_PINS_NORTH: u16 = 34;
 pub const OBJ_PWR_PINS_I2C: u16 = 35;
 pub const OBJ_PWR_GCC_QUP1: u16 = 36;
 pub const OBJ_PWR_PIN99: u16 = 37;
+/// The RPMh window (the apps RSC's DRV 2, its first page: the id register and TCS 0), the command database the boot firmware left (32 pages) and pin 88 (the touchscreen's 1.8 V
+/// switch; EAST tile): slots 9, 10 and 11.
+pub const OBJ_PWR_RPMH: u16 = 38;
+pub const OBJ_PWR_CMDDB: u16 = 39;
+pub const OBJ_PWR_PIN88: u16 = 40;
 pub const OBJ_DSI_PKT: u16 = 47;
 pub const DSI0: usize = 0x0AE9_4000;
 pub const DSI_PKT_OFF: usize = 0x200_0000;
@@ -662,6 +660,9 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
         grant(5, Kind::Memory, OBJ_PWR_GCC_QUP1, R_MAP | R_WRITE | R_INFO);
         grant(7, Kind::Memory, OBJ_PWR_PIN99, R_MAP | R_WRITE | R_INFO);
         grant(8, Kind::Memory, OBJ_TOUCH_PIN, R_MAP | R_WRITE | R_INFO);
+        grant(9, Kind::Memory, OBJ_PWR_RPMH, R_MAP | R_WRITE | R_INFO);
+        grant(10, Kind::Memory, OBJ_PWR_CMDDB, R_MAP | R_WRITE | R_INFO); // (a device window is always mapped writable: the service only reads it)
+        grant(11, Kind::Memory, OBJ_PWR_PIN88, R_MAP | R_WRITE | R_INFO);
     }
     if role == 20 {
         grant(6, Kind::Endpoint, crate::ipc::EP_POWERD, R_SEND); // the power service
@@ -754,8 +755,8 @@ pub fn probe_devices() {
     set(OBJ_KBD_QUEUE, ObjKind::Dma, dummy_page(), 1, 0);
     set(OBJ_KBD_PCICFG, ObjKind::Ram, dummy_page(), 1, 0);
     // (one object for the serial engines 10 (the battery gauge, `gauge.rs`), 11 (unused) and 12 (the touchscreen): 0xA88000..0xA94000, the touchscreen's 0x8000 above the start)
-    set(OBJ_TOUCH_I2C, ObjKind::Mmio, gauge::I2C_SE, 12, 0);
-    set(OBJ_TOUCH_PIN, ObjKind::Mmio, touch::IRQ_PIN_PAGE, 1, 0);
+    set(OBJ_TOUCH_I2C, ObjKind::Mmio, I2C_SE, 12, 0);
+    set(OBJ_TOUCH_PIN, ObjKind::Mmio, IRQ_PIN_PAGE, 1, 0);
     if AUDIO_UP.load(Relaxed) {
         set(OBJ_AUDIO_SE, ObjKind::Mmio, audio::SE4, audio::SE4_PAGES, 0);
         set(OBJ_AUDIO_SMEM, ObjKind::Mmio, audio::SMEM_PART, audio::SMEM_PART_PAGES, 0);
@@ -774,6 +775,9 @@ pub fn probe_devices() {
     set(OBJ_PWR_PINS_NORTH, ObjKind::Mmio, 0x0390_0000 + 0x1000 * 49, 13, 0);
     set(OBJ_PWR_GCC_QUP1, ObjKind::Mmio, 0x0010_0000 + 0x18000, 1, 0);
     set(OBJ_PWR_PIN99, ObjKind::Mmio, 0x0390_0000 + 0x1000 * 99, 1, 0);
+    set(OBJ_PWR_RPMH, ObjKind::Mmio, 0x179E_0000, 1, 0);
+    set(OBJ_PWR_CMDDB, ObjKind::Mmio, 0x85FE_0000, 32, 0);
+    set(OBJ_PWR_PIN88, ObjKind::Mmio, 0x0350_0000 + 0x1000 * 88, 1, 0);
     set(OBJ_PWR_PINS_I2C, ObjKind::Mmio, 0x03D0_0000 + 0x1000 * 89, 2, 0);
     set(OBJ_DSI, ObjKind::Mmio, DSI0, 1, 0);
     set(OBJ_DSI_PKT, ObjKind::Mmio, mdp::SPLASH_PA + DSI_PKT_OFF, 1, 0);

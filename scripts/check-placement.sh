@@ -7,7 +7,7 @@ K="$(cd "$(dirname "$0")/.." && pwd)/metallium/overlay/kernel/src/platform"
 # kernel mechanism and machine description
 OK="fdt.rs fbcon.rs ramlog.rs geni.rs wdog.rs prng.rs mdp.rs timertest.rs"
 # interim, listed in PLACEMENT-AUDIT.md as to be moved or replaced by a clock/pin/regulator service; they must not grow in number
-DEBT="touch.rs gauge.rs usb.rs rpmh.rs spmi.rs adreno.rs usbdev.rs audio.rs"
+DEBT="usb.rs rpmh.rs spmi.rs adreno.rs usbdev.rs audio.rs"
 bad=0
 for f in "$K"/*; do
     n="$(basename "$f")"

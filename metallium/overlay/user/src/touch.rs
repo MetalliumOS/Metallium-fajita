@@ -461,11 +461,13 @@ impl Touch {
 
 /// Called once by the input driver: whether this machine has the touchscreen's objects. (The chip itself may answer later: `poll` keeps
 /// trying, so the input driver, and with it the greeter's question "is there a pointer", is up either way.)
-/// The clocks of the gauge's and the touchscreen's serial engines and the pins of their buses and of the touchscreen's interrupt, from the platform power service (role 24).
-/// (The supplies are still the kernel's, `kernel/src/platform/touch.rs`: they come on at boot, long before.)
+/// The touchscreen's supplies, the clocks of the gauge's and the touchscreen's serial engines and the pins of their buses and of the touchscreen's interrupt, from the platform power
+/// service (role 24).
 fn power_up() -> Result<(), &'static str> {
     use crate::powerd::*;
     const SLOT_POWERD: u64 = 18;
+    // the supplies first (the call returns after the chip's 200 ms start-up time)
+    ask(SLOT_POWERD, OP_SUPPLY, SUPPLY_TOUCH).map_err(|_| "the power service would not switch the touchscreen's supplies on")?;
     // the engines' CLK_SEL registers: the object starts at serial engine 10, the touchscreen's engine 12 is 0x8000 above
     for (engine, off) in [(ENGINE_GAUGE, 0usize), (ENGINE_TOUCH, 0x8000)] {
         let level = ask(SLOT_POWERD, OP_ENGINE_CLOCK, engine).map_err(|_| "the power service would not clock a serial engine")?;
