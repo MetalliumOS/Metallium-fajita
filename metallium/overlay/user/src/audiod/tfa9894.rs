@@ -1,4 +1,5 @@
-//! The loudspeaker amplifier of the OnePlus 6T: an NXP TFA9894 (revision 0x1A94, silicon "N1") on I2C address 0x34 (see amp.rs for the bus).
+// SPDX-License-Identifier: GPL-2.0-only
+//! The loudspeaker amplifier of the OnePlus 6T: an NXP TFA9894 (revision 0x1A94, silicon "N1") on I2C address 0x34 (`amp.rs` has the bus).
 //!
 //! The amplifier protects the speaker with its own DSP (excursion and temperature limits) that has to be loaded with a firmware patch, the speaker's parameters and the
 //! tuning of a profile before the output stage may be switched on. The vendor's "container" file `tfa98xx.cnt` holds all of it; it is read from the phone's firmware
@@ -7,6 +8,7 @@
 //! Derived from NXP's out-of-tree driver (`tfa_dsp.c`, `tfa_container.c`, `tfa_init.c` in LineageOS's android_kernel_oneplus_sdm845, GPL-2.0), see PROVENANCE-FAJITA.md.
 
 use super::amp;
+use crate::*;
 
 static CONTAINER: &[u8] = include_bytes!("tfa98xx.cnt");
 
@@ -32,19 +34,8 @@ const BF_DMEM: u16 = 0x9011;
 const FW_VAR_API_VERSION: u16 = 521;
 const CF_CONTROL: u16 = 0x8100; // the cold-start flag (IO memory)
 
-fn micros() -> u64 {
-    let f: u64;
-    let v: u64;
-    unsafe {
-        core::arch::asm!("mrs {}, cntfrq_el0", out(reg) f);
-        core::arch::asm!("mrs {}, cntvct_el0", out(reg) v);
-    }
-    v * 1_000_000 / f
-}
-
 fn wait_ms(ms: u64) {
-    let t = micros();
-    while micros() - t < ms * 1000 {}
+    sleep_us(ms * 1000);
 }
 
 fn rr(r: u8) -> Result<u16, &'static str> {
@@ -203,7 +194,7 @@ fn dsp_msg(msg: &[u8]) -> Result<(), &'static str> {
     if status == 0 {
         Ok(())
     } else {
-        crate::kprintln!("[tfa] message {:02x?} answered with status {:#x}", &msg[..3.min(msg.len())], status);
+        println!("[tfa] message {:02x?} answered with status {:#x}", &msg[..3.min(msg.len())], status);
         Err("the DSP did not accept the message")
     }
 }
@@ -217,12 +208,12 @@ fn write_file(o: usize) -> Result<(), &'static str> {
     match id {
         0x474D => {
             // "MG": 36-byte header, then the message
-            crate::kprintln!("[tfa] message file {} bytes", size - 36);
+            println!("[tfa] message file {} bytes", size - 36);
             dsp_msg(&CONTAINER[hdr + 36..hdr + size])
         }
         0x5053 => {
             // "SP": the speaker file: 73-byte header, 3 bytes of firmware version, then the message
-            crate::kprintln!("[tfa] speaker file {} (name {}) {} bytes", cstr(hdr + 36), cstr(hdr + 36 + 8), size - 76);
+            println!("[tfa] speaker file {} (name {}) {} bytes", cstr(hdr + 36), cstr(hdr + 36 + 8), size - 76);
             dsp_msg(&CONTAINER[hdr + 76..hdr + size])
         }
         0x5056 => {
@@ -240,14 +231,14 @@ fn write_file(o: usize) -> Result<(), &'static str> {
                 if t == 3 {
                     continue; // tuning-tool information, not for the DSP
                 }
-                crate::kprintln!("[tfa] volume step 0: message type {t}, {len} words");
+                println!("[tfa] volume step 0: message type {t}, {len} words");
                 dsp_msg(&CONTAINER[body..body + len * 3])?;
             }
             for k in 0..nregs {
                 let at = regs + 4 * k;
                 let field = u16::from_le_bytes([CONTAINER[at + 1], CONTAINER[at]]);
                 let value = CONTAINER[at + 2] as u16;
-                crate::kprintln!("[tfa] volume step 0: bit field {field:04x} = {value}");
+                println!("[tfa] volume step 0: bit field {field:04x} = {value}");
                 bf_set(field, value)?;
             }
             Ok(())
@@ -337,13 +328,13 @@ fn load_patch() -> Result<usize, &'static str> {
         let hdr = o + 8; // the vendor's header: 36 bytes, its size field (u16 at 6) is the length of the whole file
         let total = u16_at(hdr + 6) as usize;
         if total != size {
-            crate::kprintln!("[tfa] patch sizes: file {size}, header {total}");
+            println!("[tfa] patch sizes: file {size}, header {total}");
         }
         let data = &CONTAINER[hdr + 36..hdr + total];
         if data.len() < 6 {
             return Err("patch too short");
         }
-        crate::kprintln!("[tfa] patch {} bytes, header {:02x?}", data.len(), &data[..6]);
+        println!("[tfa] patch {} bytes, header {:02x?}", data.len(), &data[..6]);
         // the ROM check
         let rev = rr(0x03)?;
         let (check_rev, addr, val) = (data[0] as u16, (data[1] as u16) << 8 | data[2] as u16, (data[3] as u32) << 16 | (data[4] as u32) << 8 | data[5] as u32);
@@ -387,28 +378,28 @@ fn load_patch() -> Result<usize, &'static str> {
 /// Returns whether the amplifier is ready for `enable`.
 pub fn prepare() -> bool {
     if CONTAINER.len() < 0x40 {
-        crate::kprintln!("[tfa] no container file in this build (FAJITA_TFA_CNT)");
+        println!("[tfa] no container file in this build (FAJITA_TFA_CNT)");
         return false;
     }
-    crate::kprintln!("[tfa] container {} bytes", CONTAINER.len());
+    println!("[tfa] container {} bytes", CONTAINER.len());
     let r = (|| -> Result<(), &'static str> {
         startup()?;
-        crate::kprintln!("[tfa] initCF reached, status {:04x}, control {:04x}", rr(0x10)?, rr(0x00)?);
+        println!("[tfa] initCF reached, status {:04x}, control {:04x}", rr(0x10)?, rr(0x00)?);
         let records = load_patch()?;
-        crate::kprintln!("[tfa] patch loaded: {records} records");
+        println!("[tfa] patch loaded: {records} records");
         mem_write_word(512, 0, DMEM_XMEM)?; // the boot counter
         bf_set(BF_RST, 0)?; // release the DSP
         wait_ms(20);
         let v = mem_read_word(FW_VAR_API_VERSION, DMEM_XMEM)?;
-        crate::kprintln!("[tfa] DSP released, firmware interface version word {v:06x}");
+        println!("[tfa] DSP released, firmware interface version word {v:06x}");
         write_files()?;
-        crate::kprintln!("[tfa] all configuration messages accepted; status {:04x}, control {:04x}", rr(0x10)?, rr(0x00)?);
+        println!("[tfa] all configuration messages accepted; status {:04x}, control {:04x}", rr(0x10)?, rr(0x00)?);
         Ok(())
     })();
     match r {
         Ok(()) => true,
         Err(e) => {
-            crate::kprintln!("[tfa] stopped: {e}");
+            println!("[tfa] stopped: {e}");
             power_down();
             false
         }
@@ -431,18 +422,18 @@ fn manstate() -> Result<u16, &'static str> {
 pub fn enable() -> Result<(), &'static str> {
     let st = rr(0x10)?;
     BASE.store((st & 0x1C) as u32, core::sync::atomic::Ordering::Relaxed);
-    crate::kprintln!("[tfa] enabling: status {st:04x}, state {}, temperature {} C, battery code {}", manstate()?, rr(0x16)? & 0xFF, rr(0x15)? & 0x1FF);
+    println!("[tfa] enabling: status {st:04x}, state {}, temperature {} C, battery code {}", manstate()?, rr(0x16)? & 0xFF, rr(0x15)? & 0x1FF);
     bf_set(BF_CFSM, 1)?; // muted by the DSP
     bf_set(BF_AMPE, 0)?;
     bf_set(BF_DCA, 1)?; // boost converter
     bf_set(BF_SBSL, 1)?; // coolflux configured: operating state
     wait_ms(20);
-    crate::kprintln!("[tfa] operating, muted: status {:04x}, state {}", rr(0x10)?, manstate()?);
+    println!("[tfa] operating, muted: status {:04x}, state {}", rr(0x10)?, manstate()?);
     check()?;
     bf_set(BF_CFSM, 0)?; // un-mute
     bf_set(BF_AMPE, 1)?; // output stage on
     wait_ms(20);
-    crate::kprintln!("[tfa] output on: status {:04x}, state {}, control {:04x}", rr(0x10)?, manstate()?, rr(0x00)?);
+    println!("[tfa] output on: status {:04x}, state {}, control {:04x}", rr(0x10)?, manstate()?, rr(0x00)?);
     check()
 }
 
@@ -476,5 +467,5 @@ pub fn power_down() {
     let _ = bf_set(BF_DCA, 0);
     wait_ms(10);
     let _ = rw(0x00, 0x8245); // powered down, amplifier off
-    crate::kprintln!("[tfa] powered down: control {:x?}, status {:x?}", amp::read_reg(0x00), amp::read_reg(0x10));
+    println!("[tfa] powered down: control {:x?}, status {:x?}", amp::read_reg(0x00), amp::read_reg(0x10));
 }

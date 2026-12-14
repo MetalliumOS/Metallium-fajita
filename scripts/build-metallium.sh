@@ -34,6 +34,7 @@ assemble() { # assemble <kernel|user>
     done
     cp -a "$OVERLAY/$part/." "$STAGE/$part/"
 }
+"$HERE/scripts/check-placement.sh" || exit 1
 assemble kernel
 assemble user
 
@@ -70,7 +71,7 @@ fi
 # The audio DSP's firmware (the phone's own: adb root; adb pull /vendor/firmware_mnt/image/adsp.mdt and adsp.b00..b13 into one directory): the split files are
 # joined into one ELF (each segment file at its program header's file offset, as the kernel's loader expects), only with FAJITA_ADSP_START=1.
 # the loudspeaker amplifier's container file (vendor firmware of the phone, FAJITA_TFA_CNT=<file>, never committed), empty without it
-TFA_BIN="$STAGE/kernel/src/platform/tfa98xx.cnt"
+TFA_BIN="$STAGE/user/src/audiod/tfa98xx.cnt"
 if [ -n "${FAJITA_TFA_CNT:-}" ]; then cp "$FAJITA_TFA_CNT" "$TFA_BIN"; else : > "$TFA_BIN"; fi
 ADSP_BIN="$STAGE/kernel/src/platform/adsp.elf"
 : > "$ADSP_BIN"
@@ -173,9 +174,9 @@ if [ -d "$GFX/crates/metallium-a6xx" ]; then
 fi
 # the general tree's sibling repositories, if they are checked out somewhere else than next to it
 [ -n "${METALLIUM_NET:-}" ] && sed -i "s#path = \"[^\"]*/Metallium-networking#path = \"$(cd "$METALLIUM_NET" && pwd)#" "$STAGE/user/Cargo.toml"
-# the audio stack (Metallium-audio, next to this repository, or METALLIUM_AUDIO=<checkout>): the loudspeaker driver implements its `Output`
+# the audio stack (Metallium-audio, next to this repository, or METALLIUM_AUDIO=<checkout>): the audio service (user/src/audiod.rs) implements its `Output`
 AUDIO_DIR="$(cd "${METALLIUM_AUDIO:-$(dirname "$0")/../../Metallium-audio}" 2>/dev/null && pwd)" || { echo "the audio stack is missing: check out Metallium-audio next to this repository or set METALLIUM_AUDIO=<checkout>" >&2; exit 1; }
-sed -i "/^metallium-fdt = /a metallium-audio = { path = \"$AUDIO_DIR\" }" "$STAGE/kernel/Cargo.toml"
+sed -i "/^metallium-driver-rt = /a metallium-audio = { path = \"$AUDIO_DIR\" }" "$STAGE/user/Cargo.toml"
 [ -n "${METALLIUM_ENTROPY:-}" ] && sed -i "s#path = \"[^\"]*/Metallium-entropy#path = \"$(cd "$METALLIUM_ENTROPY" && pwd)#" "$STAGE/user/Cargo.toml"
 
 # The greeter (GREETER=<a Metallium-greeter checkout>, as `make ... GREETER=` in the general tree): built here, for the OS target, with the general
