@@ -69,6 +69,9 @@ fi
 
 # The audio DSP's firmware (the phone's own: adb root; adb pull /vendor/firmware_mnt/image/adsp.mdt and adsp.b00..b13 into one directory): the split files are
 # joined into one ELF (each segment file at its program header's file offset, as the kernel's loader expects), only with FAJITA_ADSP_START=1.
+# the loudspeaker amplifier's container file (vendor firmware of the phone, FAJITA_TFA_CNT=<file>, never committed), empty without it
+TFA_BIN="$STAGE/kernel/src/platform/tfa98xx.cnt"
+if [ -n "${FAJITA_TFA_CNT:-}" ]; then cp "$FAJITA_TFA_CNT" "$TFA_BIN"; else : > "$TFA_BIN"; fi
 ADSP_BIN="$STAGE/kernel/src/platform/adsp.elf"
 : > "$ADSP_BIN"
 if [ "${FAJITA_ADSP_START:-0}" != 0 ]; then

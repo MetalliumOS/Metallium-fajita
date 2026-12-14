@@ -1,0 +1,296 @@
+//! The loudspeaker amplifier of the OnePlus 6T: an NXP TFA9894 (revision 0x1A94, silicon "N1") on I2C address 0x34 (see amp.rs for the bus).
+//!
+//! The amplifier protects the speaker with its own DSP (excursion and temperature limits) that has to be loaded with a firmware patch, the speaker's parameters and the
+//! tuning of a profile before the output stage may be switched on. The vendor's "container" file `tfa98xx.cnt` holds all of it; it is read from the phone's firmware
+//! at build time (FAJITA_TFA_CNT=<file>) and is never part of the sources.
+//!
+//! Derived from NXP's out-of-tree driver (`tfa_dsp.c`, `tfa_container.c`, `tfa_init.c` in LineageOS's android_kernel_oneplus_sdm845, GPL-2.0), see PROVENANCE-FAJITA.md.
+
+use super::amp;
+
+static CONTAINER: &[u8] = include_bytes!("tfa98xx.cnt");
+
+// the registers of the N1 silicon
+const CF_CTRL: u8 = 0x90; // RST bit 0, DMEM bits 1-2, AIF bit 3, CFINT bit 4, REQCMD bit 8
+const CF_MAD: u8 = 0x91;
+const CF_MEM: u8 = 0x92; // the data port of the DSP memory
+const CF_STATUS: u8 = 0x93; // ACKCMD bit 8
+
+const DMEM_XMEM: u16 = 1;
+const DMEM_IOMEM: u16 = 3;
+
+// bit fields as the container and the vendor's tables write them: 0xRRPL = register, first bit, length - 1
+const BF_PWDN: u16 = 0x0000;
+const BF_SBSL: u16 = 0x0050;
+const BF_MANSCONF: u16 = 0x0120;
+const BF_CLKS: u16 = 0x1060;
+const BF_ACS: u16 = 0x1090;
+const BF_AUDFS: u16 = 0x0203;
+const BF_RST: u16 = 0x9000;
+const BF_DMEM: u16 = 0x9011;
+
+const FW_VAR_API_VERSION: u16 = 521;
+const CF_CONTROL: u16 = 0x8100; // the cold-start flag (IO memory)
+
+fn micros() -> u64 {
+    let f: u64;
+    let v: u64;
+    unsafe {
+        core::arch::asm!("mrs {}, cntfrq_el0", out(reg) f);
+        core::arch::asm!("mrs {}, cntvct_el0", out(reg) v);
+    }
+    v * 1_000_000 / f
+}
+
+fn wait_ms(ms: u64) {
+    let t = micros();
+    while micros() - t < ms * 1000 {}
+}
+
+fn rr(r: u8) -> Result<u16, &'static str> {
+    amp::read_reg(r).ok_or("register read failed")
+}
+
+fn rw(r: u8, v: u16) -> Result<(), &'static str> {
+    if amp::write_reg(r, v) { Ok(()) } else { Err("register write failed") }
+}
+
+fn bf_get(f: u16) -> Result<u16, &'static str> {
+    let (pos, len) = ((f >> 4) & 0xF, (f & 0xF) + 1);
+    Ok((rr((f >> 8) as u8)? >> pos) & ((1u32 << len) - 1) as u16)
+}
+
+fn bf_set(f: u16, v: u16) -> Result<(), &'static str> {
+    let (pos, len) = ((f >> 4) & 0xF, (f & 0xF) + 1);
+    let mask = (((1u32 << len) - 1) as u16) << pos;
+    let r = (f >> 8) as u8;
+    let old = rr(r)?;
+    rw(r, (old & !mask) | ((v << pos) & mask))
+}
+
+fn mem_write_word(addr: u16, value: u32, dmem: u16) -> Result<(), &'static str> {
+    bf_set(BF_DMEM, dmem)?;
+    rw(CF_MAD, addr)?;
+    if amp::write_raw(&[CF_MEM, (value >> 16) as u8, (value >> 8) as u8, value as u8]) { Ok(()) } else { Err("memory write failed") }
+}
+
+fn mem_read_word(addr: u16, dmem: u16) -> Result<u32, &'static str> {
+    bf_set(BF_DMEM, dmem)?;
+    rw(CF_MAD, addr)?;
+    let mut b = [0u8; 3];
+    if !amp::read_block(CF_MEM, &mut b) {
+        return Err("memory read failed");
+    }
+    Ok((b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32)
+}
+
+// ---- the container
+
+fn u32_at(o: usize) -> u32 {
+    u32::from_le_bytes([CONTAINER[o], CONTAINER[o + 1], CONTAINER[o + 2], CONTAINER[o + 3]])
+}
+
+fn u16_at(o: usize) -> u16 {
+    u16::from_le_bytes([CONTAINER[o], CONTAINER[o + 1]])
+}
+
+/// A descriptor pointer: (offset, type).
+fn ptr(o: usize) -> (usize, u8) {
+    let v = u32_at(o);
+    ((v & 0xFF_FFFF) as usize, (v >> 24) as u8)
+}
+
+const T_PROFILE: u8 = 1;
+const T_REGISTER: u8 = 2;
+const T_FILE: u8 = 4;
+const T_PATCH: u8 = 5;
+const T_BITFIELD: u8 = 16;
+const T_DEFAULT: u8 = 17;
+
+fn cstr(o: usize) -> &'static str {
+    let mut e = o;
+    while CONTAINER[e] != 0 {
+        e += 1;
+    }
+    core::str::from_utf8(&CONTAINER[o..e]).unwrap_or("?")
+}
+
+/// The items of the (only) device list: (count, offset of the item pointers).
+fn device_items() -> (usize, usize) {
+    let (o, _) = ptr(0x2e);
+    (CONTAINER[o] as usize, o + 12)
+}
+
+/// The items of profile `n` (counting the profiles in the device list): (count, offset of the item pointers).
+fn profile_items(n: usize) -> Option<(usize, usize)> {
+    let (count, items) = device_items();
+    let mut seen = 0;
+    for k in 0..count {
+        let (o, t) = ptr(items + 4 * k);
+        if t == T_PROFILE {
+            if seen == n {
+                let len = (u32_at(o) & 0xFF) as usize;
+                return Some((len - 1, o + 8));
+            }
+            seen += 1;
+        }
+    }
+    None
+}
+
+/// Write the bit fields and registers of an item list up to the first file, patch, profile or default marker. The amplifier's own enable bits (AMPE, DCA: register 0 bits 3
+/// and 4) are skipped: the output stage stays off until the protection is loaded.
+fn write_settings(count: usize, items: usize, stop_at_default: bool) -> Result<(), &'static str> {
+    for k in 0..count {
+        let (o, t) = ptr(items + 4 * k);
+        match t {
+            T_PATCH | T_FILE | T_PROFILE => break,
+            T_DEFAULT if stop_at_default => break,
+            T_BITFIELD => {
+                let (v, f) = (u16_at(o), u16_at(o + 2));
+                if f == 0x0030 || f == 0x0040 {
+                    continue;
+                }
+                bf_set(f, v)?;
+            }
+            T_REGISTER => {
+                let (a, v, m) = (CONTAINER[o], u16_at(o + 1), u16_at(o + 3));
+                let old = rr(a)?;
+                rw(a, (old & !m) | (v & m))?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+// ---- the sequence
+
+/// reset, the optimal settings for revision 0x1A94 and the container's settings (the vendor's `tfa98xx_init`, `tfa9894_specific` and `tfaRunStartup`)
+fn startup() -> Result<(), &'static str> {
+    rw(0x00, 1 << 1)?; // I2CR: all registers to their defaults
+    wait_ms(5);
+    bf_set(BF_RST, 1)?; // the DSP in reset
+    rw(0x0F, 0x5A6B)?; // unlock the settings
+    let v = rr(0xFB)?;
+    rw(0xA0, v ^ 0x005A)?;
+    let rev = rr(0x03)?;
+    if rev != 0x1A94 {
+        return Err("not the TFA9894 revision this sequence is for");
+    }
+    for (r, v) in [(0x00, 0xA245), (0x01, 0x15DA), (0x02, 0x5288), (0x52, 0xBE17), (0x53, 0x0DBE), (0x56, 0x05C3), (0x57, 0x0344), (0x61, 0x0032), (0x71, 0x00CF), (0x72, 0x34A9), (0x73, 0x38C8), (0x76, 0x0067), (0x80, 0x0000), (0x81, 0x5799), (0x82, 0x0104)] {
+        rw(r, v)?;
+    }
+    let (count, items) = device_items();
+    write_settings(count, items, false)?; // the device's settings
+    let (pc, pi) = profile_items(0).ok_or("no profile")?;
+    write_settings(pc, pi, true)?; // the profile's settings (before its default section)
+    // state "initCF": coolflux hardware accessible
+    bf_set(BF_SBSL, 0)?;
+    bf_set(BF_MANSCONF, 1)?;
+    bf_set(BF_PWDN, 0)?;
+    for _ in 0..50 {
+        if bf_get(BF_CLKS)? == 1 {
+            return Ok(());
+        }
+        wait_ms(1);
+    }
+    Err("the amplifier's clocks did not become stable")
+}
+
+/// set the cold-start flag (the vendor's `tfaRunColdboot`)
+fn coldboot() -> Result<(), &'static str> {
+    for _ in 0..10 {
+        if bf_get(BF_ACS)? == 1 {
+            return Ok(());
+        }
+        mem_write_word(CF_CONTROL, 1, DMEM_IOMEM)?;
+    }
+    Err("the cold-start flag does not set")
+}
+
+/// the patch of the device list: a header (6 bytes), then records of a 16-bit length and a raw I2C block
+fn load_patch() -> Result<usize, &'static str> {
+    let (count, items) = device_items();
+    for k in 0..count {
+        let (o, t) = ptr(items + 4 * k);
+        if t != T_PATCH {
+            continue;
+        }
+        let size = u32_at(o + 4) as usize; // the file
+        let hdr = o + 8; // the vendor's header: 36 bytes, its size field (u16 at 6) is the length of the whole file
+        let total = u16_at(hdr + 6) as usize;
+        if total != size {
+            crate::kprintln!("[tfa] patch sizes: file {size}, header {total}");
+        }
+        let data = &CONTAINER[hdr + 36..hdr + total];
+        if data.len() < 6 {
+            return Err("patch too short");
+        }
+        crate::kprintln!("[tfa] patch {} bytes, header {:02x?}", data.len(), &data[..6]);
+        // the ROM check
+        let rev = rr(0x03)?;
+        let (check_rev, addr, val) = (data[0] as u16, (data[1] as u16) << 8 | data[2] as u16, (data[3] as u32) << 16 | (data[4] as u32) << 8 | data[5] as u32);
+        if check_rev != 0xFF && check_rev != rev & 0xFF {
+            return Err("patch is for another revision");
+        }
+        if addr != 0xFFFF {
+            if bf_get(BF_CLKS)? != 1 {
+                return Err("DSP subsystem not running");
+            }
+            if mem_read_word(addr, DMEM_XMEM)? != val {
+                return Err("patch ROM id check failed");
+            }
+        } else if val != 0xFF_FFFF && val != 0 {
+            let full = (data[5] as u16) << 8 | data[0] as u16;
+            if full != rev {
+                return Err("patch device check failed");
+            }
+        }
+        coldboot()?;
+        let mut i = 6;
+        let mut records = 0;
+        while i < data.len() {
+            let n = data[i] as usize | (data[i + 1] as usize) << 8;
+            i += 2;
+            if i + n > data.len() {
+                return Err("patch record outside the data");
+            }
+            if !amp::write_raw(&data[i..i + n]) {
+                return Err("patch write failed");
+            }
+            i += n;
+            records += 1;
+        }
+        return Ok(records);
+    }
+    Err("no patch in the container")
+}
+
+/// Bring the amplifier's DSP up and read its firmware interface version. The output stage stays off (AMPE and DCA are never set); the amplifier is powered down again at the end.
+pub fn bringup() {
+    if CONTAINER.len() < 0x40 {
+        crate::kprintln!("[tfa] no container file in this build (FAJITA_TFA_CNT)");
+        return;
+    }
+    crate::kprintln!("[tfa] container {} bytes", CONTAINER.len());
+    let r = (|| -> Result<(), &'static str> {
+        startup()?;
+        crate::kprintln!("[tfa] initCF reached, status {:04x}, control {:04x}", rr(0x10)?, rr(0x00)?);
+        let records = load_patch()?;
+        crate::kprintln!("[tfa] patch loaded: {records} records");
+        mem_write_word(512, 0, DMEM_XMEM)?; // the boot counter
+        bf_set(BF_RST, 0)?; // release the DSP
+        wait_ms(20);
+        let fs = bf_get(BF_AUDFS)?;
+        crate::kprintln!("[tfa] DSP released: control {:04x}, status {:04x}, audio rate code {fs}, cf_ctrl {:04x}, cf_status {:04x}", rr(0x00)?, rr(0x10)?, rr(CF_CTRL)?, rr(CF_STATUS)?);
+        let v = mem_read_word(FW_VAR_API_VERSION, DMEM_XMEM)?;
+        crate::kprintln!("[tfa] DSP firmware interface version word {v:06x}");
+        Ok(())
+    })();
+    if let Err(e) = r {
+        crate::kprintln!("[tfa] stopped: {e}");
+    }
+    let _ = rw(0x00, 0x8245); // powered down, amplifier off
+    crate::kprintln!("[tfa] powered down again: control {:x?}", amp::read_reg(0x00));
+}

@@ -184,6 +184,18 @@ pub fn write_reg(reg: u8, val: u16) -> bool {
     depth != 0 && write(0x34, &[reg, (val >> 8) as u8, val as u8], depth).is_ok()
 }
 
+/// `data[0]` is the register, the rest the bytes written to it and the following registers (one I2C transfer), once `survey` has set the bus up.
+pub fn write_raw(data: &[u8]) -> bool {
+    let depth = DEPTH.load(core::sync::atomic::Ordering::Relaxed);
+    depth != 0 && write(0x34, data, depth).is_ok()
+}
+
+/// Read `out.len()` bytes starting at register `reg` (a register-address write, then a repeated-start read).
+pub fn read_block(reg: u8, out: &mut [u8]) -> bool {
+    let depth = DEPTH.load(core::sync::atomic::Ordering::Relaxed);
+    depth != 0 && write(0x34, &[reg], depth).and_then(|_| read(0x34, out)).is_ok()
+}
+
 pub fn survey() {
     if let Err(e) = power_on() {
         crate::kprintln!("[amp] not powered: {e}");

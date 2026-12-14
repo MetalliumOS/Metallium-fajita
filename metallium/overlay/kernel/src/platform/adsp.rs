@@ -821,6 +821,9 @@ fn audio_frontend(s: &mut Session) {
     let mut st = [0u8; 4];
     st[..2].copy_from_slice(&QUAT_MI2S_RX.to_le_bytes());
     crate::kprintln!("[afe] port start: {:?}", s.apr_call(SVC_AFE, 0, 0x0001_00E5, &st));
+    if option_env!("FAJITA_TFA_DSP").is_some() {
+        super::tfa9894::bringup();
+    }
     stream_test(s);
     s.run_until(1000, |_| false);
     crate::kprintln!("[afe] amplifier status with the port running: {:x?}, control {:x?}", status(), super::amp::read_reg(0));

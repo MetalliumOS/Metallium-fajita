@@ -20,6 +20,7 @@ pub mod font5x9; // (copied from the general tree's libs/metallium-gfx/src/font.
 pub mod dsi;
 pub mod smem;
 pub mod amp;
+pub mod tfa9894;
 pub mod adsp;
 pub mod gauge;
 pub mod geni;
