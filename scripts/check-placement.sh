@@ -5,14 +5,14 @@
 set -eu
 K="$(cd "$(dirname "$0")/.." && pwd)/metallium/overlay/kernel/src/platform"
 # kernel mechanism and machine description
-OK="fdt.rs fbcon.rs ramlog.rs geni.rs wdog.rs prng.rs mdp.rs timertest.rs"
+OK="fdt.rs fbcon.rs ramlog.rs geni.rs wdog.rs prng.rs mdp.rs timertest.rs scm.rs gpu_sec.rs"
 # interim, listed in PLACEMENT-AUDIT.md as to be moved or replaced by a clock/pin/regulator service; they must not grow in number
-DEBT="usb.rs rpmh.rs spmi.rs adreno.rs usbdev.rs audio.rs"
+DEBT="usb.rs spmi.rs usbdev.rs audio.rs"
 bad=0
 for f in "$K"/*; do
     n="$(basename "$f")"
     case " $OK $DEBT font5x9.rs " in *" $n "*) ;; *) echo "placement: kernel overlay file '$n' is not allowed: a driver belongs in a user task (PLACEMENT-AUDIT.md)" >&2; bad=1 ;; esac
 done
 # the old audio driver names must not come back
-for n in adsp.rs smem.rs amp.rs tfa9894.rs; do [ ! -e "$K/$n" ] || { echo "placement: $n is a driver and does not belong in the kernel" >&2; bad=1; }; done
+for n in adsp.rs smem.rs amp.rs tfa9894.rs adreno.rs rpmh.rs touch.rs gauge.rs; do [ ! -e "$K/$n" ] || { echo "placement: $n is a driver and does not belong in the kernel" >&2; bad=1; }; done
 exit $bad

@@ -3,7 +3,7 @@
 //! windows it needs (clock controller pages, pin pages), nothing else on the chip; each client is checked by its role against a table of what it may ask for. Requests are
 //! `call(EP_POWERD, [op, arg, 0])`, replies `[status, value, 0]`: status 0 done, 1 refused (not that task's), 2 the hardware did not answer, 3 unknown.
 //! It is also the one owner of the apps RSC's active TCS (RPMh: how a core asks the always-on processor to switch a PMIC regulator on).
-//! Clients: the audio service (role 20): the clock of serial engine 4 (the loudspeaker amplifier's I2C master) and the pins of that bus and of the quaternary MI2S port; the
+//! Clients: the display driver (role 12): the GPU's CX side (clock branches, power domain, the GMU's clocks); the audio service (role 20): the clock of serial engine 4 (the loudspeaker amplifier's I2C master) and the pins of that bus and of the quaternary MI2S port; the
 //! input task (role 14): the clocks of engines 10 (the battery gauge) and 12 (the touchscreen) and the pins of their buses and of the touchscreen's interrupt.
 //! Linux `drivers/clk/qcom/gcc-sdm845.c` (`gcc_qupv3_wrap0_*` branches, `gcc_qupv3_wrap0_s4_clk` root), `drivers/pinctrl/qcom/pinctrl-sdm845.c`, `pinctrl-msm.c`
 //! (pin n's CFG at its tile + 0x1000 * n: bits 1:0 pull, 5:2 function, 8:6 drive = mA/2 - 1, 9 output enable).
@@ -23,6 +23,17 @@ pub const GROUP_TOUCH_IRQ: u64 = 5;
 /// Switch a supply on (arg: `SUPPLY_*`); returns when the chip behind it has had its start-up time.
 pub const OP_SUPPLY: u64 = 3;
 pub const SUPPLY_TOUCH: u64 = 1;
+/// Power the GPU's CX side (arg `GPU_CX`): the clock controller's GPU branches and PLL votes, the CX power domain, the GMU's clocks (from the 19.2 MHz crystal). Only the display
+/// driver (role 12, which runs the GPU's bring-up) may.
+pub const OP_GPU_POWER: u64 = 4;
+pub const GPU_CX: u64 = 1;
+/// A voltage level list from the RPMh command database (arg: list `LIST_*` | chunk << 8, four entries a chunk): the reply's value packs four 16-bit entries, and the list's length is
+/// the second word. The GPU's bring-up builds its power-level votes from them.
+pub const OP_LEVELS: u64 = 5;
+pub const LIST_GFX: u64 = 1;
+pub const LIST_CX: u64 = 2;
+pub const LIST_MX: u64 = 3;
+pub const LIST_GMXC: u64 = 4;
 pub const ENGINE_AMP: u64 = 4;
 pub const ENGINE_GAUGE: u64 = 10;
 pub const ENGINE_TOUCH: u64 = 12;
@@ -35,6 +46,19 @@ pub fn ask(slot: u64, op: u64, arg: u64) -> Result<u64, u64> {
     }
     if r[0] == 0 {
         Ok(r[1])
+    } else {
+        Err(r[0])
+    }
+}
+
+/// Like `ask`, with the reply's second value too (`OP_LEVELS`).
+pub fn ask2(slot: u64, op: u64, arg: u64) -> Result<(u64, u64), u64> {
+    let (st, r) = call(slot, [op, arg, 0]);
+    if st != 0 {
+        return Err(10 + st.unsigned_abs());
+    }
+    if r[0] == 0 {
+        Ok((r[1], r[2]))
     } else {
         Err(r[0])
     }
@@ -62,10 +86,21 @@ const PIN_125_VA: usize = 0x8033_0000;
 const RPMH_VA: usize = 0x8034_0000;
 const CMDDB_VA: usize = 0xB200_0000; // 32 pages: a big handle
 const PIN_88_VA: usize = 0x8038_0000;
+const SVC_GCC_G44: u64 = 12;
+const SVC_GCC_G52: u64 = 13;
+const SVC_GCC_G71: u64 = 14;
+const SVC_GCC_G8C: u64 = 15;
+const SVC_GPUCC: u64 = 16;
+const GCC_G44_VA: usize = 0x8036_0000;
+const GCC_G52_VA: usize = 0x803A_0000;
+const GCC_G71_VA: usize = 0x803C_0000;
+const GCC_G8C_VA: usize = 0x803E_0000;
+const GPUCC_VA: usize = 0xB210_0000; // 2 pages: a big handle
 const NORTH_FIRST: usize = 49;
 
 const ROLE_INPUT: u64 = 14;
 const ROLE_AUDIO: u64 = 20;
+const ROLE_GPU: u64 = 12;
 /// The branch vote register (0x5200C in the vote page) is at this offset.
 const VOTE_OFF: usize = 0xC;
 
@@ -140,6 +175,11 @@ struct Windows {
     rpmh: usize,
     cmddb: usize,
     pin88: usize,
+    g44: usize,
+    g52: usize,
+    g71: usize,
+    g8c: usize,
+    gpucc: usize,
 }
 
 impl Windows {
@@ -220,8 +260,8 @@ impl Windows {
         (0..n).fold(0, |v, i| v | (self.byte(off + i) as u64) << (8 * i))
     }
 
-    /// The RPMh address of resource `name` (at most 8 characters) from the command database.
-    fn address(&self, name: &[u8]) -> Option<u32> {
+    /// The command database's entry for resource `name` (at most 8 characters): the offset of its 24-byte header, and the offset of its data section.
+    fn find(&self, name: &[u8]) -> Option<(usize, usize)> {
         if name.len() > 8 || (0..4).any(|i| self.byte(4 + i) != CMD_DB_MAGIC[i]) {
             return None;
         }
@@ -231,18 +271,52 @@ impl Windows {
             if self.le(h, 2) == 0 {
                 break;
             }
-            let (first, cnt) = (data + self.le(h + 2, 2) as usize, self.le(h + 6, 2) as usize);
+            let (first, cnt, data_off) = (data + self.le(h + 2, 2) as usize, self.le(h + 6, 2) as usize, self.le(h + 4, 2) as usize);
             for k in 0..cnt {
                 let e = first + 24 * k; // entry_header: id[8], priority[2], addr, len, offset
                 if e + 24 > CMD_DB_SIZE {
                     return None;
                 }
                 if (0..8).all(|j| self.byte(e + j) == name.get(j).copied().unwrap_or(0)) {
-                    return Some(self.le(e + 16, 4) as u32);
+                    return Some((e, data + data_off));
                 }
             }
         }
         None
+    }
+
+    /// The RPMh address of resource `name` from the command database.
+    fn address(&self, name: &[u8]) -> Option<u32> {
+        self.find(name).map(|(e, _)| self.le(e + 16, 4) as u32)
+    }
+
+    /// The auxiliary data of resource `name` (`cmd_db_read_aux_data`): little-endian 16-bit words (the ARC level lists "cx.lvl", "gfx.lvl", "mx.lvl", "gmxc.lvl"). Returns how many.
+    fn aux_u16(&self, name: &[u8], out: &mut [u16]) -> usize {
+        let Some((e, data)) = self.find(name) else { return 0 };
+        let (len, off) = (self.le(e + 20, 2) as usize, self.le(e + 22, 2) as usize);
+        if data + off + len > CMD_DB_SIZE {
+            return 0;
+        }
+        for (n, o) in out.iter_mut().enumerate().take(len / 2) {
+            *o = self.le(data + off + 2 * n, 2) as u16;
+        }
+        len / 2
+    }
+
+    /// Four entries of a level list, for `OP_LEVELS`: (the four 16-bit words packed, how many the list holds).
+    fn levels(&self, list: u64, chunk: u64) -> Result<(u64, u64), u64> {
+        let name: &[u8] = match list {
+            LIST_GFX => b"gfx.lvl",
+            LIST_CX => b"cx.lvl",
+            LIST_MX => b"mx.lvl",
+            LIST_GMXC => b"gmxc.lvl",
+            _ => return Err(3),
+        };
+        let mut all = [0u16; 16];
+        let n = self.aux_u16(name, &mut all).min(16);
+        let c = chunk as usize * 4;
+        let packed = (0..4).fold(0u64, |v, k| v | (all.get(c + k).copied().unwrap_or(0) as u64) << (16 * k));
+        Ok((packed, n as u64))
     }
 
     /// Send `cmds` (address, data) as one request through TCS 0 and wait (at most 50 ms) for the always-on processor's completion.
@@ -305,6 +379,65 @@ impl Windows {
     }
 }
 
+// ---- the GPU's CX side (Linux `drivers/clk/qcom/gcc-sdm845.c` and `gpucc-sdm845.c`; `gdsc.c` for the power domain's registers) ----
+const CBCR_ENABLE: u32 = 1;
+const CBCR_OFF: u32 = 1 << 31;
+/// GCC's PLL vote register (page 0x52): bit 15 gpu_gpll0, bit 16 gpu_gpll0_div (parents of the GMU's clock source).
+const GCC_PLL_VOTE: usize = 0x004;
+const GPUCC_CX_GDSCR: usize = 0x106C;
+const GPUCC_CX_GDSC_HW_CTRL: usize = 0x1540;
+const GPUCC_CX_GMU_CBCR: usize = 0x1098;
+const GPUCC_CXO_CBCR: usize = 0x109C;
+const GPUCC_GMU_RCG: usize = 0x1120;
+const GDSC_PWR_ON: u32 = 1 << 31;
+const GDSC_SW_COLLAPSE: u32 = 1;
+
+fn spin(mut done: impl FnMut() -> bool) -> bool {
+    (0..2_000_000).any(|_| done())
+}
+
+impl Windows {
+    /// A clock branch: enable it and (unless its status bit is a vote) wait for it to run.
+    fn branch(&self, base: usize, off: usize, voted: bool) -> bool {
+        wr(base, off, rd(base, off) | CBCR_ENABLE);
+        voted || spin(|| rd(base, off) & CBCR_OFF == 0)
+    }
+
+    fn gpu_cx(&self) -> Result<(), u64> {
+        // gcc_ddrss_gpu_axi (a vote), gcc_gpu_cfg_ahb, gcc_gpu_iref, gcc_gpu_memnoc_gfx (a vote); gcc_gpu_snoc_dvm_gfx feeds the GPU's own memory path and stays "off" until the GX
+        // side is up, which the CX side does not need
+        for (base, off, voted) in [(self.g44, 0x38, true), (self.g71, 0x004, false), (self.g8c, 0x010, false), (self.g71, 0x00C, true)] {
+            if !self.branch(base, off, voted) {
+                return Err(2);
+            }
+        }
+        let _ = self.branch(self.g71, 0x018, false);
+        wr(self.g52, GCC_PLL_VOTE, rd(self.g52, GCC_PLL_VOTE) | 3 << 15);
+        // the CX domain (`VOTABLE`, status polled at `gds_hw_ctrl`): wait times as `gdsc_init` sets them, hardware control and software override off, then the collapse bit
+        // cleared in GDSCR itself (`gdsc_update_collapse_bit`)
+        let g = rd(self.gpucc, GPUCC_CX_GDSCR);
+        let keep = g & !(0xFFF << 12 | 1 << 2 | 1 << 1);
+        wr(self.gpucc, GPUCC_CX_GDSCR, keep | 2 << 20 | 2 << 16 | 8 << 12);
+        wr(self.gpucc, GPUCC_CX_GDSCR, (keep | 2 << 20 | 2 << 16 | 8 << 12) & !GDSC_SW_COLLAPSE);
+        if !spin(|| rd(self.gpucc, GPUCC_CX_GDSC_HW_CTRL) & GDSC_PWR_ON != 0) {
+            println!("[powerd] the GPU CX domain did not come on: GDSCR {:#x}, status {:#x}", rd(self.gpucc, GPUCC_CX_GDSCR), rd(self.gpucc, GPUCC_CX_GDSC_HW_CTRL));
+            return Err(2);
+        }
+        // the GMU's clock source: the crystal (source 0), through the RCG's update handshake
+        let cfg = rd(self.gpucc, GPUCC_GMU_RCG + 4);
+        wr(self.gpucc, GPUCC_GMU_RCG + 4, cfg & !(7 << 8 | 0x1F));
+        wr(self.gpucc, GPUCC_GMU_RCG, rd(self.gpucc, GPUCC_GMU_RCG) | 1);
+        if !spin(|| rd(self.gpucc, GPUCC_GMU_RCG) & 1 == 0) {
+            return Err(2);
+        }
+        if !self.branch(self.gpucc, GPUCC_CXO_CBCR, false) || !self.branch(self.gpucc, GPUCC_CX_GMU_CBCR, false) {
+            return Err(2);
+        }
+        println!("[powerd] GPU CX side on (GDSCR {:#x})", rd(self.gpucc, GPUCC_CX_GDSCR));
+        Ok(())
+    }
+}
+
 /// What a role may ask for: engines and pin groups.
 fn allowed(role: u64, op: u64, arg: u64) -> bool {
     match (role, op) {
@@ -312,6 +445,8 @@ fn allowed(role: u64, op: u64, arg: u64) -> bool {
         (ROLE_AUDIO, OP_PIN_GROUP) => matches!(arg, GROUP_AMP_I2C | GROUP_QUAT_MI2S),
         (ROLE_INPUT, OP_ENGINE_CLOCK) => matches!(arg, ENGINE_GAUGE | ENGINE_TOUCH),
         (ROLE_INPUT, OP_SUPPLY) => arg == SUPPLY_TOUCH,
+        (ROLE_GPU, OP_GPU_POWER) => arg == GPU_CX,
+        (ROLE_GPU, OP_LEVELS) => matches!(arg & 0xFF, LIST_GFX | LIST_CX | LIST_MX | LIST_GMXC),
         (ROLE_INPUT, OP_PIN_GROUP) => matches!(arg, GROUP_GAUGE_I2C | GROUP_TOUCH_I2C | GROUP_TOUCH_IRQ),
         _ => false,
     }
@@ -319,19 +454,19 @@ fn allowed(role: u64, op: u64, arg: u64) -> bool {
 
 pub fn powerd() -> ! {
     println!("[powerd] service starting");
-    let maps = [(SVC_GCC_SE4, GCC_SE4_VA), (SVC_GCC_VOTE, GCC_VOTE_VA), (SVC_PINS_NORTH, PINS_NORTH_VA), (SVC_PINS_I2C, PINS_I2C_VA), (SVC_GCC_QUP1, GCC_QUP1_VA), (SVC_PIN_99, PIN_99_VA), (SVC_PIN_125, PIN_125_VA), (SVC_RPMH, RPMH_VA), (SVC_CMDDB, CMDDB_VA), (SVC_PIN_88, PIN_88_VA)];
+    let maps = [(SVC_GCC_SE4, GCC_SE4_VA), (SVC_GCC_VOTE, GCC_VOTE_VA), (SVC_PINS_NORTH, PINS_NORTH_VA), (SVC_PINS_I2C, PINS_I2C_VA), (SVC_GCC_QUP1, GCC_QUP1_VA), (SVC_PIN_99, PIN_99_VA), (SVC_PIN_125, PIN_125_VA), (SVC_RPMH, RPMH_VA), (SVC_CMDDB, CMDDB_VA), (SVC_PIN_88, PIN_88_VA), (SVC_GCC_G44, GCC_G44_VA), (SVC_GCC_G52, GCC_G52_VA), (SVC_GCC_G71, GCC_G71_VA), (SVC_GCC_G8C, GCC_G8C_VA), (SVC_GPUCC, GPUCC_VA)];
     if maps.iter().any(|&(slot, h)| mem_map(slot, h, true) != 0) {
         println!("[powerd] mapping failed");
         exit(1)
     }
-    let w = Windows { gcc_se4: va(GCC_SE4_VA), gcc_qup1: va(GCC_QUP1_VA), vote: va(GCC_VOTE_VA), north: va(PINS_NORTH_VA), i2c: va(PINS_I2C_VA), pin99: va(PIN_99_VA), pin125: va(PIN_125_VA), rpmh: va(RPMH_VA), cmddb: va(CMDDB_VA), pin88: va(PIN_88_VA) };
+    let w = Windows { gcc_se4: va(GCC_SE4_VA), gcc_qup1: va(GCC_QUP1_VA), vote: va(GCC_VOTE_VA), north: va(PINS_NORTH_VA), i2c: va(PINS_I2C_VA), pin99: va(PIN_99_VA), pin125: va(PIN_125_VA), rpmh: va(RPMH_VA), cmddb: va(CMDDB_VA), pin88: va(PIN_88_VA), g44: va(GCC_G44_VA), g52: va(GCC_G52_VA), g71: va(GCC_G71_VA), g8c: va(GCC_G8C_VA), gpucc: va(GPUCC_VA) };
     loop {
         let m = recv(SVC_EP);
         if !m.is_call {
             continue;
         }
         let role = sysinfo_at(3, m.sender)[5];
-        let r = if !matches!(m.w[0], OP_ENGINE_CLOCK | OP_PIN_GROUP | OP_SUPPLY) {
+        let r = if !matches!(m.w[0], OP_ENGINE_CLOCK | OP_PIN_GROUP | OP_SUPPLY | OP_GPU_POWER | OP_LEVELS) {
             Err(3)
         } else if !allowed(role, m.w[0], m.w[1]) {
             Err(1)
@@ -339,6 +474,16 @@ pub fn powerd() -> ! {
             engine_clock(&w, m.w[1])
         } else if m.w[0] == OP_SUPPLY {
             w.touch_supply().map(|()| 0)
+        } else if m.w[0] == OP_LEVELS {
+            match w.levels(m.w[1] & 0xFF, m.w[1] >> 8) {
+                Ok((v, n)) => {
+                    reply([0, v, n]);
+                    continue;
+                }
+                Err(e) => Err(e),
+            }
+        } else if m.w[0] == OP_GPU_POWER {
+            w.gpu_cx().map(|()| 0)
         } else {
             w.pin_group(m.w[1]).map(|()| 0)
         };

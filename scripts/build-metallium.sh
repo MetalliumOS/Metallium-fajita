@@ -38,34 +38,34 @@ assemble() { # assemble <kernel|user>
 assemble kernel
 assemble user
 
-# The GPU's GMU firmware (linux-firmware's a630_gmu.bin, proprietary: never committed here). A build with FAJITA_GPU_PROBE=1 needs it
+# The GPU's GMU firmware (linux-firmware's a630_gmu.bin, proprietary: never committed here). A build with FAJITA_GPU3D=1 needs it
 # (GMU_FW=<file> or the system's /usr/lib/firmware/qcom/a630_gmu.bin[.zst]); any other build gets an empty file, which the probe refuses.
-GMU_BIN="$STAGE/kernel/src/platform/a630_gmu.bin"
+GMU_BIN="$STAGE/user/src/gpu/a630_gmu.bin"
 : > "$GMU_BIN"
-if [ "${FAJITA_GPU_PROBE:-0}" != 0 ] || [ "${FAJITA_GPU3D:-0}" != 0 ]; then
+if [ "${FAJITA_GPU3D:-0}" != 0 ]; then
     if [ -n "${GMU_FW:-}" ]; then cp "$GMU_FW" "$GMU_BIN"
     elif [ -f /usr/lib/firmware/qcom/a630_gmu.bin.zst ]; then zstd -dcq /usr/lib/firmware/qcom/a630_gmu.bin.zst > "$GMU_BIN"
     elif [ -f /usr/lib/firmware/qcom/a630_gmu.bin ]; then cp /usr/lib/firmware/qcom/a630_gmu.bin "$GMU_BIN"
-    else echo "FAJITA_GPU_PROBE=1 needs the GMU firmware: set GMU_FW=<a630_gmu.bin>" >&2; exit 1; fi
+    else echo "FAJITA_GPU3D=1 needs the GMU firmware: set GMU_FW=<a630_gmu.bin>" >&2; exit 1; fi
 fi
 # ... and the CP's microcode (a630_sqe.fw, same rules: SQE_FW=<file> or the system's copy)
-SQE_BIN="$STAGE/kernel/src/platform/a630_sqe.fw"
+SQE_BIN="$STAGE/user/src/gpu/a630_sqe.fw"
 : > "$SQE_BIN"
-if [ "${FAJITA_GPU_PROBE:-0}" != 0 ] || [ "${FAJITA_GPU3D:-0}" != 0 ]; then
+if [ "${FAJITA_GPU3D:-0}" != 0 ]; then
     if [ -n "${SQE_FW:-}" ]; then cp "$SQE_FW" "$SQE_BIN"
     elif [ -f /usr/lib/firmware/qcom/a630_sqe.fw.zst ]; then zstd -dcq /usr/lib/firmware/qcom/a630_sqe.fw.zst > "$SQE_BIN"
     elif [ -f /usr/lib/firmware/qcom/a630_sqe.fw ]; then cp /usr/lib/firmware/qcom/a630_sqe.fw "$SQE_BIN"
-    else echo "FAJITA_GPU_PROBE=1 needs the CP microcode: set SQE_FW=<a630_sqe.fw>" >&2; exit 1; fi
+    else echo "FAJITA_GPU3D=1 needs the CP microcode: set SQE_FW=<a630_sqe.fw>" >&2; exit 1; fi
 fi
 # ... and the zap shader. It is signed for one device: use the phone's own (adb root; adb pull /vendor/firmware/a630_zap.elf) as ZAP_FW=<file>.
 # (linux-firmware's sdm845/a630_zap.mbn is the fallback, and the secure side refuses it on a retail phone.)
 ZAP_BIN="$STAGE/kernel/src/platform/a630_zap.mbn"
 : > "$ZAP_BIN"
-if [ "${FAJITA_GPU_PROBE:-0}" != 0 ] || [ "${FAJITA_GPU3D:-0}" != 0 ]; then
+if [ "${FAJITA_GPU3D:-0}" != 0 ]; then
     if [ -n "${ZAP_FW:-}" ]; then cp "$ZAP_FW" "$ZAP_BIN"
     elif [ -f /usr/lib/firmware/qcom/sdm845/a630_zap.mbn.zst ]; then zstd -dcq /usr/lib/firmware/qcom/sdm845/a630_zap.mbn.zst > "$ZAP_BIN"
     elif [ -f /usr/lib/firmware/qcom/sdm845/a630_zap.mbn ]; then cp /usr/lib/firmware/qcom/sdm845/a630_zap.mbn "$ZAP_BIN"
-    else echo "FAJITA_GPU_PROBE=1 needs the zap shader: set ZAP_FW=<a630_zap.mbn>" >&2; exit 1; fi
+    else echo "FAJITA_GPU3D=1 needs the zap shader: set ZAP_FW=<a630_zap.mbn>" >&2; exit 1; fi
 fi
 
 # The audio DSP's firmware (the phone's own: adb root; adb pull /vendor/firmware_mnt/image/adsp.mdt and adsp.b00..b13 into one directory): the split files are

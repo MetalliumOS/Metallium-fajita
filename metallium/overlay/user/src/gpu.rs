@@ -7,6 +7,7 @@
 //! CTL path is kicked (CTL_FLUSH, then CTL_START; slot 1 is the page of CTL registers). The kernel found the screen's geometry and the CTL the
 //! boot loader uses (`platform/mdp.rs`) and left them in this driver's command page (slot 3) at 0x100; writing `TAKEN` into its first word
 //! tells the kernel to stop drawing its log on the screen.
+mod adreno;
 mod dsi;
 use core::cell::Cell;
 use metallium_driver_rt::proto::gpu::*;
@@ -299,10 +300,11 @@ const G3D_INFO: usize = 0x140;
 const G3D_MAGIC: u32 = 0x4433_5047;
 const G3D_REGS_VA: usize = 0x8024_0000;
 const G3D_RING_VA: usize = 0x8030_0000;
-const G3D_RBBM_VA: usize = 0x8026_0000;
-const G3D_CB0_VA: usize = 0x8028_0000;
-const G3D_GMU_DCVS_VA: usize = 0x802A_0000;
-const G3D_GMU_INTR_VA: usize = 0x802C_0000;
+/// The bring-up's windows (`adreno.rs`): the GPU's registers (slot 12, 64 pages), the GMU's (slot 13), the two PDC blocks (slots 24, 25), in the large window.
+const G3D_RBBM_VA: usize = 0xA000_0000;
+const G3D_GMU_VA: usize = 0xA010_0000;
+const G3D_PDC_VA: usize = 0xA020_0000;
+const G3D_PDCSEQ_VA: usize = 0xA030_0000;
 /// GPU performance levels (indexes into the GMU's frequency table: 1 is 257 MHz, 7 is 710 MHz) and how long the GPU may sit unused at the high one (100 ms in counter ticks).
 const PERF_LOW: u32 = 1;
 const PERF_HIGH: u32 = 7;
@@ -332,40 +334,50 @@ struct Gpu3d {
 }
 
 impl Gpu3d {
+    /// The GPU's bring-up (`adreno.rs`), then the queue's state. The kernel set the memory aside and put its layout in the command page; the windows are the slots it granted.
     fn init() -> Option<Gpu3d> {
-        if cmd32(G3D_INFO) != G3D_MAGIC || mem_map(14, G3D_REGS_VA, true) != 0 || mem_map(30, G3D_RING_VA, true) != 0 || mem_map(24, G3D_GMU_DCVS_VA, true) != 0 || mem_map(25, G3D_GMU_INTR_VA, true) != 0 {
+        if cmd32(G3D_INFO) != G3D_MAGIC {
             return None;
         }
-        Some(Gpu3d { dead: false, last: [0; 96], last_n: 0, fb: [cmd32(G3D_INFO + 16) as u64, cmd32(G3D_INFO + 20) as u64], seq: 0, high: true, last_use: counter(), switches: 0, t_cache: 0, t_gpu: 0, ring_pa: cmd32(G3D_INFO + 4) as u64, wptr: cmd32(G3D_INFO + 8), size: cmd32(G3D_INFO + 12) })
+        let maps = [(14, G3D_REGS_VA), (30, G3D_RING_VA), (12, G3D_RBBM_VA), (13, G3D_GMU_VA), (24, G3D_PDC_VA), (25, G3D_PDCSEQ_VA)];
+        if maps.iter().any(|&(slot, h)| mem_map(slot, h, true) != 0) {
+            println!("[gpu3d] the GPU's windows did not map");
+            return None;
+        }
+        let (status, mem_pa, _, _) = cap_info(30);
+        if status < 0 || mem_pa != cmd32(G3D_INFO + 4) as u64 {
+            println!("[gpu3d] the GPU's memory is not where the kernel said");
+            return None;
+        }
+        let setup = adreno::Setup {
+            gpu: va(G3D_RBBM_VA),
+            gmu: va(G3D_GMU_VA),
+            pdc: va(G3D_PDC_VA),
+            pdc_seq: va(G3D_PDCSEQ_VA),
+            mem: va(G3D_RING_VA),
+            mem_pa: mem_pa as usize,
+            ucode_off: cmd32(G3D_INFO + 24) as usize,
+            ucode_bytes: cmd32(G3D_INFO + 28) as usize,
+            gmu_off: cmd32(G3D_INFO + 32) as usize,
+            debug_off: cmd32(G3D_INFO + 36) as usize,
+        };
+        let start = counter();
+        let g = match adreno::bring_up(setup) {
+            Ok(g) => g,
+            Err(e) => {
+                println!("[gpu3d] the GPU did not come up: {e}");
+                return None;
+            }
+        };
+        println!("[gpu3d] the Adreno is up after {} ms: ring {mem_pa:#x}, write pointer {}", (counter() - start) / 19_200, g.wptr);
+        Some(Gpu3d { dead: false, last: [0; 96], last_n: 0, fb: [cmd32(G3D_INFO + 16) as u64, cmd32(G3D_INFO + 20) as u64], seq: 0, high: true, last_use: counter(), switches: 0, t_cache: 0, t_gpu: 0, ring_pa: mem_pa, wptr: g.wptr, size: cmd32(G3D_INFO + 12) })
     }
 
     /// Ask the GMU for performance level `index` (`a6xx_gmu_set_freq`, legacy GMU: the DCVS words, then the out-of-band request bit 23, acknowledged in bit 31 of the interrupt
     /// status and cleared by writing bit 31). Returns whether it was acknowledged within 10 ms.
     fn set_perf(&mut self, index: u32) -> bool {
-        let rd = |base: usize, off: usize| {
-            // SAFETY: the GMU register pages mapped in `init`; the offsets are words inside them.
-            unsafe { read_volatile((va(base) + off) as *const u32) }
-        };
-        let wr = |base: usize, off: usize, v: u32| {
-            // SAFETY: as above.
-            unsafe { write_volatile((va(base) + off) as *mut u32, v) }
-        };
-        // (GMU register numbers 0x1CBFC.. are at byte 0x72FF0.. from the GPU's base: the DCVS page holds them at 0xFF0; the interrupt words 0x1F991, 0x1F992, 0x1F994 at 0x644, 0x648, 0x650 of the other)
-        wr(G3D_GMU_DCVS_VA, 0xFF0, 0); // GMU_DCVS_ACK_OPTION
-        wr(G3D_GMU_DCVS_VA, 0xFF4, 3 << 28 | index); // GMU_DCVS_PERF_SETTING
-        wr(G3D_GMU_DCVS_VA, 0xFF8, 0xFF); // GMU_DCVS_BW_SETTING: the firmware chooses
-        wr(G3D_GMU_INTR_VA, 0x650, 1 << 23); // GMU_HOST2GMU_INTR_SET: DCVS_SET
         let start = counter();
-        let mut ok = false;
-        while counter() - start < 192_000 {
-            if rd(G3D_GMU_INTR_VA, 0x648) & 1 << 31 != 0 {
-                ok = true;
-                break;
-            }
-        }
-        wr(G3D_GMU_INTR_VA, 0x644, 1 << 31); // GMU_GMU2HOST_INTR_CLR
-        wr(G3D_GMU_INTR_VA, 0x650, 1 << 31); // clear the request
-        let ret = rd(G3D_GMU_DCVS_VA, 0xFFC); // GMU_DCVS_RETURN
+        let (ok, ret) = adreno::set_perf(index as usize);
         if self.switches < 6 {
             println!("[gpu3d] performance level {index}: {} in {} us, GMU answers {ret}", if ok { "acknowledged" } else { "NOT acknowledged" }, (counter() - start) / 19);
         }
@@ -389,21 +401,14 @@ impl Gpu3d {
         !self.high
     }
 
-    /// What the GPU says about itself (debug windows: slot 12 the RBBM page, slot 13 the SMMU context bank): status words and the SMMU's fault registers.
+    /// What the GPU says about itself: status words, and the SMMU's fault registers (the kernel prints those: the IOMMU is its).
     fn report(&self, what: &str) {
-        let (a, b) = (mem_map(12, G3D_RBBM_VA, true), mem_map(13, G3D_CB0_VA, true));
-        if a != 0 || b != 0 {
-            println!("[gpu3d] {what}: the debug windows did not map ({a}, {b})");
-            return;
-        }
-        let rd = |base: usize, off: usize| {
-            // SAFETY: device pages mapped just above, offsets inside them.
-            unsafe { read_volatile((va(base) + off) as *const u32) }
+        let rd = |off: usize| {
+            // SAFETY: the GPU's register window mapped in `init`; the offsets are inside its 64 pages.
+            unsafe { read_volatile((va(G3D_RBBM_VA) + off) as *const u32) }
         };
-        println!(
-            "[gpu3d] {what}: RBBM_STATUS {:#x}, RBBM_STATUS3 {:#x}, INT_0 {:#x}, CP_HW_FAULT {:#x}; SMMU FSR {:#x}, FAR {:#x}, FSYNR0 {:#x}",
-            rd(G3D_RBBM_VA, 0x840), rd(G3D_RBBM_VA, 0x84C), rd(G3D_RBBM_VA, 0x804), self.reg(0x84), rd(G3D_CB0_VA, 0x58), rd(G3D_CB0_VA, 0x60), rd(G3D_CB0_VA, 0x68)
-        );
+        println!("[gpu3d] {what}: RBBM_STATUS {:#x}, RBBM_STATUS3 {:#x}, INT_0 {:#x}, CP_HW_FAULT {:#x}", rd(0x840), rd(0x84C), rd(0x804), self.reg(0x84));
+        let _ = iommu_setup(1, 1);
     }
 
     fn reg(&self, off: usize) -> u32 {

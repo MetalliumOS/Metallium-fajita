@@ -6,11 +6,11 @@
 //!    (`user/src/powerd.rs`, role 24), which the audio service asks.)
 //!  * `coproc_start(1)` (`COPROC_START`): load the audio DSP's firmware and have the secure monitor release it, as Linux's `drivers/remoteproc/qcom_q6v5_pas.c`
 //!    (`adsp_start`) and `drivers/soc/qcom/mdt_loader.c` (`qcom_mdt_pas_init`, `qcom_mdt_load_no_init`) do, with the same secure-monitor calls the zap shader uses
-//!    (`adreno.rs`): PAS_INIT_IMAGE (the ELF header, program headers and hash segment) for PAS id 1, PAS_MEM_SETUP for the 26 MiB carve-out the phone's tree gives it
+//!    (`scm.rs`): PAS_INIT_IMAGE (the ELF header, program headers and hash segment) for PAS id 1, PAS_MEM_SETUP for the 26 MiB carve-out the phone's tree gives it
 //!    (`adsp@8c500000`), the loadable segments copied in, PAS_AUTH_AND_RESET. The firmware is the phone's own (`/vendor/firmware_mnt/image/adsp.mdt` and `adsp.bNN`,
 //!    joined into one ELF by `scripts/build-metallium.sh` from `FAJITA_ADSP_FW=<directory>`); it is never committed. (Interim: it sits in the kernel image; a
 //!    firmware store replaces that.)
-use super::adreno::{scm, SCM_BUF, SVC_PIL};
+use super::scm::{scm, SCM_BUF, SVC_PIL};
 use super::fdt::low_ptr;
 
 /// Serial engine 4 (four pages: the amplifier's I2C master) and the other registers the audio service is handed (`platform.rs`).

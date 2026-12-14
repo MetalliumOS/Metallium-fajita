@@ -13,7 +13,8 @@
 //! 0xC000_0000 virtual GiB. So the kernel manages RAM from `RAM_BASE` = 0xC000_0000 (its identity-mapped GiB is then the fourth one, which
 //! every address space shares) to the end of DRAM, and leaves the first GiB of DRAM alone. That GiB is reached, as device memory and only by
 //! the kernel, through the window `LOW_WINDOW_VA`: the tree, the initrd, the splash framebuffer and the pstore area live there.
-pub mod adreno;
+pub mod gpu_sec;
+pub mod scm;
 pub mod fbcon;
 pub mod fdt;
 pub mod font5x9; // (copied from the general tree's libs/metallium-gfx/src/font.rs by scripts/build-metallium.sh)
@@ -21,7 +22,6 @@ pub mod audio;
 pub mod geni;
 pub mod mdp;
 pub mod ramlog;
-pub mod rpmh;
 pub mod spmi;
 pub mod prng;
 pub mod timertest;
@@ -429,9 +429,29 @@ pub fn map_devices(l1: &mut [u64; 512]) {
     l1[LOW_WINDOW_VA >> 30] = LOW_WINDOW_PA as u64 | crate::mmu::DEVICE_BLOCK;
 }
 
-/// `COPROC_START`: the audio DSP is coprocessor 1 (`audio.rs`).
-pub fn coproc_start(id: u64) -> i64 {
-    audio::coproc_start(id)
+/// The secure monitor's firmware loads share one buffer (`scm::SCM_BUF`) that the secure side locks while it checks an image's metadata: two loads at once (the audio DSP's and the
+/// GPU's zap shader, asked by two tasks on two cores) would write into the locked buffer, which the secure side answers with a fault. One load at a time.
+static PAS_BUSY: AtomicBool = AtomicBool::new(false);
+
+/// `COPROC_START`: the audio DSP is coprocessor 1 (`audio.rs`, the audio service's to start), the GPU's zap shader 2 (`gpu_sec.rs`, the display driver's).
+pub fn coproc_start(role: u8, id: u64) -> i64 {
+    let load = match (role, id) {
+        (20, 1) => audio::coproc_start as fn(u64) -> i64,
+        (12, 2) if GPU3D_UP.load(Relaxed) => |_| gpu_sec::coproc_zap(),
+        (20, _) | (12, _) => return crate::syscall::E_NOSYS,
+        _ => return crate::syscall::E_PERM,
+    };
+    while PAS_BUSY.swap(true, core::sync::atomic::Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
+    let r = load(id);
+    PAS_BUSY.store(false, core::sync::atomic::Ordering::Release);
+    r
+}
+
+/// `IOMMU_SETUP` (display driver only, which the syscall checks): the GPU's SMMU (`gpu_sec.rs`).
+pub fn iommu_setup(device: u64, op: u64) -> i64 {
+    gpu_sec::iommu_setup(device, op)
 }
 
 pub fn psci_power(reset: bool) {
@@ -504,13 +524,6 @@ pub fn init_devices() {
     if option_env!("FAJITA_ADSP_START").is_some() {
         AUDIO_UP.store(true, Relaxed);
     }
-    // (debug builds: FAJITA_GPU_PROBE=1 runs stage 1 of the GPU driver: power, clocks, GMU register read-back; see adreno.rs)
-    if option_env!("FAJITA_GPU_PROBE").is_some() {
-        match adreno::probe() {
-            Ok(()) => {}
-            Err(e) => kprintln!("[gpu] probe stopped: {e}"),
-        }
-    }
     // The USB-C port is a device by default: a serial port to the build computer that streams the kernel log (`usbdev.rs`). FAJITA_USB_HOST=1 makes it a host instead (for a keyboard
     // on an OTG adapter, below). FAJITA_USB_RUN=<seconds> (debug) also waits here that long, polling it.
     if option_env!("FAJITA_USB_HOST").is_none() {
@@ -577,16 +590,26 @@ pub const OBJ_TOUCH_I2C: u16 = 52;
 pub const OBJ_TOUCH_PIN: u16 = 53;
 
 /// The input task (role 14) gets the touchscreen: the I2C engine in slot 12, the interrupt pin's page in slot 13 (`user/src/touch.rs`).
-/// The GPU's register page (CP read and write pointers) and its ring with the scratch page after it, for the display driver (role 12), which owns the
-/// GPU's command queue (`user/src/gpu.rs`). Slots 14 and 30 of its table (15 is the console's); the ring's address and write pointer are in its command page at `GPU3D_INFO`.
+/// The GPU's memory (ring, scratch, surface, microcode, the GMU's tables: `gpu_sec.rs` has the layout) and its register windows, for the display driver (role 12), which brings the GPU up
+/// and owns its command queue (`user/src/gpu.rs`, `gpu/adreno.rs`). Slots 14 (the page with the CP's read and write pointers) and 30 (the memory) of its table (15 is the console's); the
+/// memory's address and the layout are in its command page at `GPU3D_INFO`.
 pub const OBJ_GPU3D_REGS: u16 = 54;
 pub const OBJ_GPU3D_RING: u16 = 55;
-/// Debug windows (slots 12, 13): the GPU's first register page (RBBM) and its SMMU context bank 0 (fault status).
+/// The GPU's register blocks: the GPU's own (0x0500_0000, 64 pages: slot 12), the GMU's and its RSC (0x0506_A000.., slot 13), the GPU's two PDC blocks (slots 24 and 25). The GPU's SMMU
+/// (0x0504_0000) is not among them: the kernel programs it (`IOMMU_SETUP`).
 pub const OBJ_GPU3D_RBBM: u16 = 56;
-pub const OBJ_GPU3D_CB0: u16 = 57;
-/// The GMU's registers the driver uses to lower and raise the GPU's performance level (slots 24 and 25): the page with the DCVS words, and the one with the interrupt words.
-pub const OBJ_GPU3D_GMU_DCVS: u16 = 58;
-pub const OBJ_GPU3D_GMU_INTR: u16 = 59;
+pub const OBJ_GPU_GMU: u16 = PLATFORM_EXT_FIRST + 16;
+pub const OBJ_GPU_PDC: u16 = PLATFORM_EXT_FIRST + 17;
+pub const OBJ_GPU_PDCSEQ: u16 = PLATFORM_EXT_FIRST + 18;
+pub const GPU_PAGES: usize = 0x40;
+pub const GMU_BASE: usize = 0x0506_A000;
+pub const GMU_PAGES: usize = 0x26;
+/// The power service's windows for the GPU's CX side (slots 12..=16): four single clock-controller pages (0x44, 0x52, 0x71, 0x8C of 0x1000) and the GPU clock controller (2 pages).
+pub const OBJ_PWR_GCC_G44: u16 = PLATFORM_EXT_FIRST + 19;
+pub const OBJ_PWR_GCC_G52: u16 = PLATFORM_EXT_FIRST + 20;
+pub const OBJ_PWR_GCC_G71: u16 = PLATFORM_EXT_FIRST + 21;
+pub const OBJ_PWR_GCC_G8C: u16 = PLATFORM_EXT_FIRST + 22;
+pub const OBJ_PWR_GPUCC: u16 = PLATFORM_EXT_FIRST + 23;
 /// The display flip: the second scanned-out buffer (slot 27, inside the splash region, 10 MiB after the first) and the display pipe's register block (slot 26); the kernel's
 /// words for them are in the command page at `HANDOVER_INFO` + 32 (the CTL_FLUSH bits of the pipe, the second buffer's address, the first one's).
 pub const OBJ_FRONT2: u16 = 60;
@@ -595,33 +618,33 @@ pub const OBJ_MDP_PIPE: u16 = 61;
 pub const OBJ_SPMI_CORE: u16 = 62;
 pub const OBJ_SPMI_OBS: u16 = 63;
 /// The display driver's (role 12) windows for the panel's brightness command: DSI controller 0's registers (slot 18) and the page of the splash region where the command packet is built
-/// (slot 19; 32 MiB into the region, far behind the scanned-out buffers). From the general tree's free object numbers.
-pub const OBJ_DSI: u16 = 46;
-/// The platform power service's (role 24) windows, from the general tree's network objects' numbers 32..35 (this phone has no network driver yet; the numbering space needs a wider platform range before it does): the clock controller's page with serial engine 4's branches and clock root (slot 1),
+/// (slot 19; 32 MiB into the region, far behind the scanned-out buffers). From the platform's extension range of object numbers (`PLATFORM_EXT_FIRST`..).
+pub const OBJ_DSI: u16 = PLATFORM_EXT_FIRST + 0;
+/// The platform power service's (role 24) windows, from the platform's extension range: the clock controller's page with serial engine 4's branches and clock root (slot 1),
 /// its page with the branch vote register (slot 2), pins 49..=61 of the north tile (slot 3: the touchscreen's, the gauge's and the quaternary MI2S port's), the two pins of the amplifier's
 /// I2C bus (slot 4), the clock controller's page with wrapper 1's branches and serial engines 2 and 4's clock roots (slot 5), pin 99 (slot 7) and the touchscreen's interrupt pin 125
 /// (slot 8, `OBJ_TOUCH_PIN`); the endpoint is slot 0.
-pub const OBJ_PWR_GCC_SE4: u16 = 32;
-pub const OBJ_PWR_GCC_VOTE: u16 = 33;
-pub const OBJ_PWR_PINS_NORTH: u16 = 34;
-pub const OBJ_PWR_PINS_I2C: u16 = 35;
-pub const OBJ_PWR_GCC_QUP1: u16 = 36;
-pub const OBJ_PWR_PIN99: u16 = 37;
+pub const OBJ_PWR_GCC_SE4: u16 = PLATFORM_EXT_FIRST + 2;
+pub const OBJ_PWR_GCC_VOTE: u16 = PLATFORM_EXT_FIRST + 3;
+pub const OBJ_PWR_PINS_NORTH: u16 = PLATFORM_EXT_FIRST + 4;
+pub const OBJ_PWR_PINS_I2C: u16 = PLATFORM_EXT_FIRST + 5;
+pub const OBJ_PWR_GCC_QUP1: u16 = PLATFORM_EXT_FIRST + 6;
+pub const OBJ_PWR_PIN99: u16 = PLATFORM_EXT_FIRST + 7;
 /// The RPMh window (the apps RSC's DRV 2, its first page: the id register and TCS 0), the command database the boot firmware left (32 pages) and pin 88 (the touchscreen's 1.8 V
 /// switch; EAST tile): slots 9, 10 and 11.
-pub const OBJ_PWR_RPMH: u16 = 38;
-pub const OBJ_PWR_CMDDB: u16 = 39;
-pub const OBJ_PWR_PIN88: u16 = 40;
-pub const OBJ_DSI_PKT: u16 = 47;
+pub const OBJ_PWR_RPMH: u16 = PLATFORM_EXT_FIRST + 8;
+pub const OBJ_PWR_CMDDB: u16 = PLATFORM_EXT_FIRST + 9;
+pub const OBJ_PWR_PIN88: u16 = PLATFORM_EXT_FIRST + 10;
+pub const OBJ_DSI_PKT: u16 = PLATFORM_EXT_FIRST + 1;
 pub const DSI0: usize = 0x0AE9_4000;
 pub const DSI_PKT_OFF: usize = 0x200_0000;
-/// The audio service's (role 20) objects, from the general tree's free numbers: the amplifier's I2C engine (slot 1), the shared-memory partition with the audio DSP (2),
+/// The audio service's (role 20) objects: the amplifier's I2C engine (slot 1), the shared-memory partition with the audio DSP (2),
 /// the mailbox page that raises its interrupt (3), the shared memory's hardware mutex (4), and the sample ring shared with the shell (5; the client side is the general tree's).
-pub const OBJ_AUDIO_SE: u16 = 41;
-pub const OBJ_AUDIO_SMEM: u16 = 42;
-pub const OBJ_AUDIO_MAILBOX: u16 = 43;
-pub const OBJ_AUDIO_MUTEX: u16 = 44;
-pub const OBJ_AUDIO_RING: u16 = 45;
+pub const OBJ_AUDIO_SE: u16 = PLATFORM_EXT_FIRST + 11;
+pub const OBJ_AUDIO_SMEM: u16 = PLATFORM_EXT_FIRST + 12;
+pub const OBJ_AUDIO_MAILBOX: u16 = PLATFORM_EXT_FIRST + 13;
+pub const OBJ_AUDIO_MUTEX: u16 = PLATFORM_EXT_FIRST + 14;
+pub const OBJ_AUDIO_RING: u16 = PLATFORM_EXT_FIRST + 15;
 pub const AUDIO_RING_PAGES: usize = 65;
 static AUDIO_UP: AtomicBool = AtomicBool::new(false);
 static FLIP_UP: AtomicBool = AtomicBool::new(false);
@@ -635,9 +658,10 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
         grant(14, Kind::Memory, OBJ_GPU3D_REGS, R_MAP | R_WRITE | R_INFO);
         grant(30, Kind::Memory, OBJ_GPU3D_RING, R_MAP | R_WRITE | R_INFO);
         grant(12, Kind::Memory, OBJ_GPU3D_RBBM, R_MAP | R_WRITE | R_INFO);
-        grant(13, Kind::Memory, OBJ_GPU3D_CB0, R_MAP | R_WRITE | R_INFO);
-        grant(24, Kind::Memory, OBJ_GPU3D_GMU_DCVS, R_MAP | R_WRITE | R_INFO);
-        grant(25, Kind::Memory, OBJ_GPU3D_GMU_INTR, R_MAP | R_WRITE | R_INFO);
+        grant(13, Kind::Memory, OBJ_GPU_GMU, R_MAP | R_WRITE | R_INFO);
+        grant(24, Kind::Memory, OBJ_GPU_PDC, R_MAP | R_WRITE | R_INFO);
+        grant(25, Kind::Memory, OBJ_GPU_PDCSEQ, R_MAP | R_WRITE | R_INFO);
+        grant(20, Kind::Endpoint, crate::ipc::EP_POWERD, R_SEND); // the power service: the GPU's CX side, the voltage levels
     }
     if role == 12 {
         grant(18, Kind::Memory, OBJ_DSI, R_MAP | R_WRITE | R_INFO);
@@ -663,6 +687,11 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
         grant(9, Kind::Memory, OBJ_PWR_RPMH, R_MAP | R_WRITE | R_INFO);
         grant(10, Kind::Memory, OBJ_PWR_CMDDB, R_MAP | R_WRITE | R_INFO); // (a device window is always mapped writable: the service only reads it)
         grant(11, Kind::Memory, OBJ_PWR_PIN88, R_MAP | R_WRITE | R_INFO);
+        grant(12, Kind::Memory, OBJ_PWR_GCC_G44, R_MAP | R_WRITE | R_INFO);
+        grant(13, Kind::Memory, OBJ_PWR_GCC_G52, R_MAP | R_WRITE | R_INFO);
+        grant(14, Kind::Memory, OBJ_PWR_GCC_G71, R_MAP | R_WRITE | R_INFO);
+        grant(15, Kind::Memory, OBJ_PWR_GCC_G8C, R_MAP | R_WRITE | R_INFO);
+        grant(16, Kind::Memory, OBJ_PWR_GPUCC, R_MAP | R_WRITE | R_INFO);
     }
     if role == 20 {
         grant(6, Kind::Endpoint, crate::ipc::EP_POWERD, R_SEND); // the power service
@@ -704,7 +733,7 @@ static CMD_PAGE: AtomicUsize = AtomicUsize::new(0);
 static FB0_PA: AtomicUsize = AtomicUsize::new(0);
 static FB_TWIN_PA: AtomicUsize = AtomicUsize::new(0);
 
-/// A build with `FAJITA_GPU3D=1`: bring the Adreno 630 up (`adreno.rs`) and give the display driver its ring.
+/// A build with `FAJITA_GPU3D=1`: set the Adreno 630's memory aside and give the display driver its windows (`gpu_sec.rs`); the driver brings the GPU up (`user/src/gpu/adreno.rs`).
 fn gpu3d() {
     let cmd = CMD_PAGE.load(Relaxed);
     if option_env!("FAJITA_GPU3D").is_none() || cmd == 0 {
@@ -724,24 +753,24 @@ fn gpu3d() {
         regions[n] = (FRONTS[0].load(Relaxed), FRONTS[1].load(Relaxed));
         n += 1;
     }
-    match adreno::service(&regions[..n]) {
-        Ok(g) => {
-            let pages = adreno::RING_DWORDS as usize * 4 / mem::PAGE + 1 + adreno::SURFACE_PAGES;
-            set(OBJ_GPU3D_REGS, ObjKind::Mmio, adreno::REGS_PAGE, 1, 0);
-            set(OBJ_GPU3D_RBBM, ObjKind::Mmio, 0x0500_0000, 1, 0);
-            set(OBJ_GPU3D_CB0, ObjKind::Mmio, adreno::CB0_PAGE, 1, 0);
-            set(OBJ_GPU3D_GMU_DCVS, ObjKind::Mmio, 0x0507_2000, 1, 0);
-            set(OBJ_GPU3D_GMU_INTR, ObjKind::Mmio, 0x0507_E000, 1, 0);
-            set(OBJ_GPU3D_RING, ObjKind::Dma, g.ring, pages, 0);
-            for (i, v) in [GPU3D_MAGIC, g.ring as u32, g.wptr, adreno::RING_DWORDS, fb0 as u32, twin as u32].iter().enumerate() {
-                // SAFETY: the display driver's command page (a RAM frame the kernel allocated in `display`); the words lie at `GPU3D_INFO`.. inside it.
-                unsafe { core::ptr::write_volatile((crate::frame::phys::va(cmd) + GPU3D_INFO + 4 * i) as *mut u32, *v) };
-            }
-            GPU3D_UP.store(true, Relaxed);
-            kprintln!("[gpu3d] the Adreno is up: ring {:#x}, write pointer {}", g.ring, g.wptr);
-        }
-        Err(e) => kprintln!("[gpu3d] not started: {e}"),
+    let Some(pa) = gpu_sec::prepare(&regions[..n]) else {
+        kprintln!("[gpu3d] no memory for the GPU");
+        return;
+    };
+    set(OBJ_GPU3D_REGS, ObjKind::Mmio, 0x0500_2000, 1, 0);
+    set(OBJ_GPU3D_RBBM, ObjKind::Mmio, 0x0500_0000, GPU_PAGES, 0);
+    set(OBJ_GPU_GMU, ObjKind::Mmio, GMU_BASE, GMU_PAGES, 0);
+    set(OBJ_GPU_PDC, ObjKind::Mmio, 0x0B28_0000, 6, 0);
+    set(OBJ_GPU_PDCSEQ, ObjKind::Mmio, 0x0B48_0000, 1, 0);
+    set(OBJ_GPU3D_RING, ObjKind::Dma, pa, gpu_sec::TOTAL_PAGES, 0);
+    use gpu_sec::*;
+    let words = [GPU3D_MAGIC, pa as u32, 0, (RING_BYTES / 4) as u32, fb0 as u32, twin as u32, (UCODE_AT * 4096) as u32, (UCODE_PAGES * 4096) as u32, (GMU_AT * 4096) as u32, (DEBUG_AT * 4096) as u32];
+    for (i, v) in words.iter().enumerate() {
+        // SAFETY: the display driver's command page (a RAM frame the kernel allocated in `display`); the words lie at `GPU3D_INFO`.. inside it.
+        unsafe { core::ptr::write_volatile((crate::frame::phys::va(cmd) + GPU3D_INFO + 4 * i) as *mut u32, *v) };
     }
+    GPU3D_UP.store(true, Relaxed);
+    kprintln!("[gpu3d] the GPU's memory is set aside at {pa:#x}; the display driver brings it up");
 }
 
 pub fn probe_devices() {
@@ -778,6 +807,10 @@ pub fn probe_devices() {
     set(OBJ_PWR_RPMH, ObjKind::Mmio, 0x179E_0000, 1, 0);
     set(OBJ_PWR_CMDDB, ObjKind::Mmio, 0x85FE_0000, 32, 0);
     set(OBJ_PWR_PIN88, ObjKind::Mmio, 0x0350_0000 + 0x1000 * 88, 1, 0);
+    for (id, page) in [(OBJ_PWR_GCC_G44, 0x44), (OBJ_PWR_GCC_G52, 0x52), (OBJ_PWR_GCC_G71, 0x71), (OBJ_PWR_GCC_G8C, 0x8C)] {
+        set(id, ObjKind::Mmio, 0x0010_0000 + 0x1000 * page, 1, 0);
+    }
+    set(OBJ_PWR_GPUCC, ObjKind::Mmio, 0x0509_0000, 2, 0);
     set(OBJ_PWR_PINS_I2C, ObjKind::Mmio, 0x03D0_0000 + 0x1000 * 89, 2, 0);
     set(OBJ_DSI, ObjKind::Mmio, DSI0, 1, 0);
     set(OBJ_DSI_PKT, ObjKind::Mmio, mdp::SPLASH_PA + DSI_PKT_OFF, 1, 0);
