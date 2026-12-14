@@ -383,11 +383,12 @@ fn load_patch() -> Result<usize, &'static str> {
     Err("no patch in the container")
 }
 
-/// Bring the amplifier's DSP up and read its firmware interface version. The output stage stays off (AMPE and DCA are never set); the amplifier is powered down again at the end.
-pub fn bringup() {
+/// Bring the amplifier's DSP up, load its protection settings and read its firmware interface version. The output stage stays off (AMPE and DCA are not set).
+/// Returns whether the amplifier is ready for `enable`.
+pub fn prepare() -> bool {
     if CONTAINER.len() < 0x40 {
         crate::kprintln!("[tfa] no container file in this build (FAJITA_TFA_CNT)");
-        return;
+        return false;
     }
     crate::kprintln!("[tfa] container {} bytes", CONTAINER.len());
     let r = (|| -> Result<(), &'static str> {
@@ -398,17 +399,82 @@ pub fn bringup() {
         mem_write_word(512, 0, DMEM_XMEM)?; // the boot counter
         bf_set(BF_RST, 0)?; // release the DSP
         wait_ms(20);
-        let fs = bf_get(BF_AUDFS)?;
-        crate::kprintln!("[tfa] DSP released: control {:04x}, status {:04x}, audio rate code {fs}, cf_ctrl {:04x}, cf_status {:04x}", rr(0x00)?, rr(0x10)?, rr(CF_CTRL)?, rr(CF_STATUS)?);
         let v = mem_read_word(FW_VAR_API_VERSION, DMEM_XMEM)?;
-        crate::kprintln!("[tfa] DSP firmware interface version word {v:06x}");
+        crate::kprintln!("[tfa] DSP released, firmware interface version word {v:06x}");
         write_files()?;
         crate::kprintln!("[tfa] all configuration messages accepted; status {:04x}, control {:04x}", rr(0x10)?, rr(0x00)?);
         Ok(())
     })();
-    if let Err(e) = r {
-        crate::kprintln!("[tfa] stopped: {e}");
+    match r {
+        Ok(()) => true,
+        Err(e) => {
+            crate::kprintln!("[tfa] stopped: {e}");
+            power_down();
+            false
+        }
     }
+}
+
+const BF_CFSM: u16 = 0x5130;
+const BF_AMPE: u16 = 0x0030;
+const BF_DCA: u16 = 0x0040;
+
+/// The bits of the status register that were set before the output was enabled and must stay so (over-temperature, over-voltage and under-voltage flags).
+static BASE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+fn manstate() -> Result<u16, &'static str> {
+    bf_get(0x1433)
+}
+
+/// Switch the output on (the vendor's operating state and un-mute): the amplifier's DSP is configured (SBSL), the boost converter on, the DSP's soft mute and the amplifier
+/// still off; then the mute is released and the amplifier enabled. The audio stream must already run.
+pub fn enable() -> Result<(), &'static str> {
+    let st = rr(0x10)?;
+    BASE.store((st & 0x1C) as u32, core::sync::atomic::Ordering::Relaxed);
+    crate::kprintln!("[tfa] enabling: status {st:04x}, state {}, temperature {} C, battery code {}", manstate()?, rr(0x16)? & 0xFF, rr(0x15)? & 0x1FF);
+    bf_set(BF_CFSM, 1)?; // muted by the DSP
+    bf_set(BF_AMPE, 0)?;
+    bf_set(BF_DCA, 1)?; // boost converter
+    bf_set(BF_SBSL, 1)?; // coolflux configured: operating state
+    wait_ms(20);
+    crate::kprintln!("[tfa] operating, muted: status {:04x}, state {}", rr(0x10)?, manstate()?);
+    check()?;
+    bf_set(BF_CFSM, 0)?; // un-mute
+    bf_set(BF_AMPE, 1)?; // output stage on
+    wait_ms(20);
+    crate::kprintln!("[tfa] output on: status {:04x}, state {}, control {:04x}", rr(0x10)?, manstate()?, rr(0x00)?);
+    check()
+}
+
+/// Look for faults: the status flags for over-temperature, over-voltage and under-voltage must not change, no over-current, no watchdog, no alarm state and no
+/// speaker-damage request from the DSP.
+pub fn check() -> Result<(), &'static str> {
+    let st = rr(0x10)?;
+    let base = BASE.load(core::sync::atomic::Ordering::Relaxed) as u16;
+    if st & 0x1C != base {
+        return Err("a protection flag changed");
+    }
+    if st & (1 << 5) != 0 {
+        return Err("over-current");
+    }
+    if st & (1 << 10) != 0 {
+        return Err("watchdog");
+    }
+    if rr(0x11)? & (1 << 9) != 0 {
+        return Err("alarm state");
+    }
+    if rr(CF_CTRL)? & (1 << 13) != 0 {
+        return Err("speaker damage requested by the DSP");
+    }
+    Ok(())
+}
+
+/// Mute, switch the output stage off and put the amplifier into power-down.
+pub fn power_down() {
+    let _ = bf_set(BF_CFSM, 1);
+    let _ = bf_set(BF_AMPE, 0);
+    let _ = bf_set(BF_DCA, 0);
+    wait_ms(10);
     let _ = rw(0x00, 0x8245); // powered down, amplifier off
-    crate::kprintln!("[tfa] powered down again: control {:x?}", amp::read_reg(0x00));
+    crate::kprintln!("[tfa] powered down: control {:x?}, status {:x?}", amp::read_reg(0x00), amp::read_reg(0x10));
 }

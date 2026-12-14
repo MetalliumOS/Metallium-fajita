@@ -541,7 +541,7 @@ impl Session {
     /// Send one APR packet to `svc` (header with `port` as source and destination port and `token`, then `payload`) in one of the DSP's intents (asking for more when
     /// none is left) and wait up to `ms` for the answer: a packet with opcode `expect`, or the basic result of `opcode`. Other packets (events) that arrive meanwhile are
     /// logged and dropped. For a basic result the reply is that packet (p[0] the command, p[1] the status).
-    fn apr_call_exp(&mut self, svc: u8, port: u16, token: u32, opcode: u32, payload: &[u8], expect: u32, ms: u64) -> Result<Reply, &'static str> {
+    fn apr_send(&mut self, svc: u8, port: u16, token: u32, opcode: u32, payload: &[u8]) -> Result<(), &'static str> {
         let Some((lcid, _)) = self.apr else { return Err("no APR channel") };
         let mut tries = 0;
         while self.n_intents == 0 {
@@ -575,8 +575,12 @@ impl Session {
         p[12..16].copy_from_slice(&token.to_le_bytes());
         p[16..20].copy_from_slice(&opcode.to_le_bytes());
         p[20..].copy_from_slice(payload);
-        self.n_replies = 0;
         self.g.cmd(9, lcid, iid, &d[..8 + total]);
+        Ok(())
+    }
+
+    /// Wait up to `ms` for a packet with opcode `expect` or the basic result of `opcode` (earlier packets that nobody asked for are dropped first).
+    fn apr_wait(&mut self, opcode: u32, expect: u32, ms: u64) -> Result<Reply, &'static str> {
         let t = micros();
         loop {
             self.poll();
@@ -594,6 +598,12 @@ impl Session {
                 return Err("no answer");
             }
         }
+    }
+
+    fn apr_call_exp(&mut self, svc: u8, port: u16, token: u32, opcode: u32, payload: &[u8], expect: u32, ms: u64) -> Result<Reply, &'static str> {
+        self.n_replies = 0;
+        self.apr_send(svc, port, token, opcode, payload)?;
+        self.apr_wait(opcode, expect, ms)
     }
 
     /// The common case: the basic result of `opcode`; `Ok(status)`.
@@ -664,9 +674,104 @@ const SVC_ASM: u8 = 7;
 const SVC_ADM: u8 = 8;
 const PCM_BUF_SIZE: u32 = 0x2000;
 
+/// 2 kHz tone, 16-bit stereo, 48 kHz, at 10 % of full scale (the ceiling for tests is 20 %), with a fade of 1024 frames at both ends. A parabola stands in for the sine
+/// (a beep, not a measurement; the tone generator of Metallium-audio replaces it).
+fn tone_chunk(first_frame: u32, total_frames: u32, out: &mut [u8]) {
+    const AMP: i64 = 32767 / 10;
+    const FADE: u32 = 1024;
+    for (i, f) in out.chunks_exact_mut(4).enumerate() {
+        let n = first_frame + i as u32;
+        let phase = ((n as u64 * 2000 * 65536 / 48000) & 0xFFFF) as i64; // 0..65535
+        let h = phase & 0x7FFF;
+        let mut y = (h * (32768 - h)) >> 13; // 0..32768 at the peak
+        if phase & 0x8000 != 0 {
+            y = -y;
+        }
+        let gain = if n < total_frames {
+            let edge = n.min(total_frames - 1 - n).min(FADE) as i64;
+            edge * 1000 / FADE as i64
+        } else {
+            0
+        };
+        let v = (y * AMP / 32768 * gain / 1000) as i16;
+        f[..2].copy_from_slice(&v.to_le_bytes());
+        f[2..].copy_from_slice(&v.to_le_bytes());
+    }
+}
+
+/// Play about half a second of the tone through the two mapped 4 KiB buffers (1024 frames each, 21 ms): both are queued, and each is refilled when the DSP reports it
+/// played. With `amp_ready` the amplifier's output is switched on once the stream runs and watched for faults at every buffer; at the first fault everything is muted.
+fn play(s: &mut Session, port: u16, handle: u32, pcm_buf: u64, amp_ready: bool) {
+    const FRAMES: u32 = 1024;
+    const CHUNKS: u32 = 24;
+    let total = CHUNKS * FRAMES;
+    let mut buf = [0u8; 4096];
+    let send = |s: &mut Session, idx: u32, chunk: u32, buf: &mut [u8; 4096]| {
+        tone_chunk(chunk * FRAMES, total, buf);
+        let at = pcm_buf + idx as u64 * 0x1000;
+        write_bytes(at, buf);
+        let mut w = [0u8; 32];
+        w[0..4].copy_from_slice(&(at as u32).to_le_bytes());
+        w[4..8].copy_from_slice(&((at >> 32) as u32).to_le_bytes());
+        w[8..12].copy_from_slice(&handle.to_le_bytes());
+        w[12..16].copy_from_slice(&0x1000u32.to_le_bytes());
+        w[16..20].copy_from_slice(&chunk.to_le_bytes());
+        s.apr_send(SVC_ASM, port, idx | 0x1000 << 16, 0x0001_0DAB, &w)
+    };
+    s.n_replies = 0;
+    for idx in 0..2 {
+        if let Err(e) = send(s, idx, idx, &mut buf) {
+            crate::kprintln!("[play] first writes: {e}");
+            return;
+        }
+    }
+    let mut next = 2;
+    let mut done = 0;
+    let mut enabled = false;
+    let mut fault = None;
+    while done < CHUNKS {
+        // the DSP reports each buffer when it has played it
+        if s.apr_wait(0x0001_0DAB, 0x0001_0D99, 500).is_err() {
+            crate::kprintln!("[play] no buffer done after {done} buffers");
+            break;
+        }
+        done += 1;
+        if amp_ready && !enabled && done == 2 {
+            // the stream has run for two buffers: the amplifier gets its clock and data, now the output may go on
+            match super::tfa9894::enable() {
+                Ok(()) => enabled = true,
+                Err(e) => {
+                    fault = Some(e);
+                    break;
+                }
+            }
+        } else if enabled {
+            if let Err(e) = super::tfa9894::check() {
+                fault = Some(e);
+                break;
+            }
+        }
+        if next < CHUNKS {
+            if let Err(e) = send(s, (next % 2) as u32, next, &mut buf) {
+                crate::kprintln!("[play] write {next}: {e}");
+                break;
+            }
+            next += 1;
+        }
+    }
+    if amp_ready {
+        super::tfa9894::power_down(); // the output goes off as soon as the tone is over (or anything went wrong)
+    }
+    if let Some(e) = fault {
+        crate::kprintln!("[play] FAULT: {e}: muted");
+    } else {
+        crate::kprintln!("[play] played {done} buffers, amplifier enabled: {enabled}");
+    }
+}
+
 /// The playback chain for the quaternary MI2S port, as Linux sets it up for "MultiMedia1": a copp on the port (ADM), a playback stream (ASM) with its PCM format, a
 /// mapped buffer, the stream routed to the copp, run; then two buffers of silence are written and the DSP's completion events are watched. Torn down after.
-fn stream_test(s: &mut Session) {
+fn stream_test(s: &mut Session, amp_ready: bool) {
     let rd32 = |r: &Reply, i: usize| r.p[i];
     // ADM: open a copp (`q6adm_device_open`): flags 0, playback (path 1), the AFE port, topology NULL (0x10312), 2 channels, 16 bits, 48 kHz, channel map FL FR
     let mut open = [0u8; 28];
@@ -748,19 +853,7 @@ fn stream_test(s: &mut Session) {
     let r = s.apr_call_exp(SVC_ASM, port, session, 0x0001_0DAA, &[0u8; 12], APR_BASIC_RSP_RESULT, 3000);
     crate::kprintln!("[asm] run: {:?}", r.map(|r| r.p));
     if let Some(h) = handle {
-        // two writes of 4 KiB of silence each (0x400 frames = 21 ms)
-        for seq in 0..2u32 {
-            let mut w = [0u8; 32];
-            let at = pcm_buf + seq as u64 * 0x1000;
-            w[0..4].copy_from_slice(&(at as u32).to_le_bytes());
-            w[4..8].copy_from_slice(&((at >> 32) as u32).to_le_bytes());
-            w[8..12].copy_from_slice(&h.to_le_bytes());
-            w[12..16].copy_from_slice(&0x1000u32.to_le_bytes());
-            w[16..20].copy_from_slice(&seq.to_le_bytes());
-            crate::kprintln!("[asm] write {seq}: sending");
-            let r = s.apr_call_exp(SVC_ASM, port, seq | 0x1000 << 16, 0x0001_0DAB, &w, 0x0001_0D99, 3000);
-            crate::kprintln!("[asm] write {seq}: {:?}", r.map(|r| (r.opcode, r.p)));
-        }
+        play(s, port, h, pcm_buf, amp_ready);
     }
     s.run_until(300, |_| false);
     // tear down: stop the stream, unmap, close the copp
@@ -821,10 +914,11 @@ fn audio_frontend(s: &mut Session) {
     let mut st = [0u8; 4];
     st[..2].copy_from_slice(&QUAT_MI2S_RX.to_le_bytes());
     crate::kprintln!("[afe] port start: {:?}", s.apr_call(SVC_AFE, 0, 0x0001_00E5, &st));
-    if option_env!("FAJITA_TFA_DSP").is_some() {
-        super::tfa9894::bringup();
+    let amp_ready = option_env!("FAJITA_TFA_DSP").is_some() && super::tfa9894::prepare();
+    stream_test(s, amp_ready);
+    if amp_ready {
+        super::tfa9894::power_down();
     }
-    stream_test(s);
     s.run_until(1000, |_| false);
     crate::kprintln!("[afe] amplifier status with the port running: {:x?}, control {:x?}", status(), super::amp::read_reg(0));
     crate::kprintln!("[afe] intents left {}", s.n_intents);
