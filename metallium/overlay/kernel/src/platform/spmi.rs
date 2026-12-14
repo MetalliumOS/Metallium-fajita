@@ -40,6 +40,24 @@ fn apid_of(ppid: u32, map: usize) -> Option<usize> {
     })
 }
 
+/// The arbiter's configuration block: the ownership table at +0x700, a word an APID, bits 2:0 = the execution environment that may write the peripheral (`pmic_arb_apid_owner_v2`).
+const CNFG: usize = 0x0C40_A000;
+
+/// The write channel of peripheral `ppid` (slave id << 8 | peripheral) for execution environment 0: its physical address, `chnls` (0x0C60_0000) + 0x10000 an APID (v5:
+/// `pmic_arb_offset_v5`, the read-write channel; the observer channels the input task reads through are 0x80 apart and are another region). Only an APID this environment owns
+/// qualifies (a peripheral can be on several, as Linux's `pmic_arb_read_apid_map_v5` handles it); a channel of one it does not own would answer "denied". A channel is 64 KiB of its
+/// own: a window on it reaches nothing else.
+pub fn write_channel(ppid: u32) -> Option<usize> {
+    if !(0x5000_0000..0x7000_0000).contains(&version()) {
+        return None;
+    }
+    let apid = (0..(CORE_SIZE - APID_MAP_V5) / 4).find(|&apid| {
+        let v = r32(CORE + APID_MAP_V5 + 4 * apid);
+        v != 0 && (v >> 8) & 0xFFF == ppid && r32(CNFG + 0x700 + 4 * apid) & 7 == EE as u32
+    })?;
+    Some(0x0C60_0000 + 0x10000 * apid)
+}
+
 /// Read one register (`sid`: the chip's slave id, 0 for PM8998; `addr`: 16-bit register address).
 pub fn read(sid: u32, addr: u32) -> Option<u8> {
     let v = version();

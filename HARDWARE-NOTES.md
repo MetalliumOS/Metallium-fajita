@@ -60,7 +60,7 @@ Nothing is reserved at or above 0xC000_0000: Metallium manages 0xC000_0000..0x1_
 - Charger: PMI8998 SMB2 (slave 2): CHGR 0x1000 (status 1 at 0x1006 bits 2:0 = charge state), OTG 0x1100, BATIF 0x1200, USB input 0x1300 (RT_STS 0x1310 bit 4 = plugged), DC 0x1400, MISC 0x1500.
   The firmware already charges; reading these through the observer channels is enough for "charging / plugged". Writing them (current limits) is not needed yet.
 - PMI8998 fuel gauge (FG gen3, slave 2 peripherals 0x40, 0x41, 0x44) exists and answers, but the phone's battery is the bq27411 (Linux's tree uses only that).
-- Haptics: PMI8998 haptics peripheral, slave 3, 0xC000 (an LRA in "buffer" play mode in the vendor tree). No mainline driver; only the vendor `qpnp-haptics`. Not started.
+- Haptics: PMI8998 haptics peripheral, slave 3, 0xC000 (an LRA in "buffer" play mode in the vendor tree). **Done 2026-12-14**, see the haptics section below.
 - Backlight: the panel (Samsung AMOLED, `samsung,s6e3fc2x01`) takes brightness as a DCS command: set_display_brightness 0x51 with a 16-bit value (0..1023 range in Linux's `panel-samsung-sofef00.c`), after `0x53 = 0x20` (brightness control on). It needs the DSI host to send DCS commands (the display driver only flips buffers today). Not started.
 
 ## Display host (DSI 0, surveyed 2026-12-14 with FAJITA_DSI_SURVEY=1; nothing written)
@@ -117,3 +117,15 @@ Nothing is reserved at or above 0xC000_0000: Metallium manages 0xC000_0000..0x1_
 - **Touchscreen and gauge power-up moved to the power service** (2026-12-14): the input task asks for engines 10 and 12 and the pin groups; the kernel only switches the supplies. Phone test: RMI4 ready, gauge reads 100 %/4339 mV. (A finger on the glass was not tested.)
 - **RPMh and the touchscreen's supplies moved to the power service** (2026-12-14): it owns the apps RSC's active TCS 0 (one page of DRV 2) and reads the command database (32 pages); the input task asks for the touchscreen's supplies (LDO a28 2856 mV, GPIO 88 switch, 200 ms). Mmio windows are always writable, so the read-only command database is mapped with the write right too. Phone test: RMI4 ready, gauge reads, touches arrive.
 - **The GPU bring-up moved out of the kernel** (2026-12-14): `adreno.rs` (970 lines) is the display driver's `user/src/gpu/adreno.rs` (GMU, HFI, GX, CP, ring), the CX clocks and power domain are the power service's (`OP_GPU_POWER`, `OP_LEVELS` for the RPMh level lists), and the kernel keeps `gpu_sec.rs`: the memory set aside (47 pages, one object: ring, scratch, surface, microcode room, GMU table and log, GMU debug), the SMMU context banks (`IOMMU_SETUP`) and the zap shader (`COPROC_START` 2). Phone test: the same results as when the kernel did it (fences, 2D fills, display-buffer fill and copy, 300-fill ring wrap, level switches); the bring-up takes 1.04 s, now inside the display task before it serves. Object numbers moved to the new platform range (`PLATFORM_EXT_FIRST`, 64 ids), so the audio, DSI and power windows no longer borrow the general tree's network and entropy ids.
+
+## Vibration motor (2026-12-14)
+- The motor is an LRA on the PMI8998's haptics peripheral (PPID 0x3C0; TYPE reads 0x15, SUBTYPE 9). It plays a built-in 8-sample buffer by itself, one resonant period (4255 us, 235 Hz) a sample,
+  so one pass is about 34 ms, repeated 1..128 times (`WF_REPEAT` bits 6:4 = log2). Set-up as the phone's own tree and Linux's 2021 qpnp-haptics patch have it: LRA, buffer source, 2088 mV
+  (field 18 = 0x24 in `VMAX`, 116 mV a step), 800 mA, sine, rate 0x353, brake 3 3 3 3, auto-resonance zxd-eop / high-Z opt1 / period 32 (`LRA_AUTO_RES` 0x47), samples 0x3E.
+- **PMIC arbiter write channels** (v5, 0x5000_0000): `chnls` 0x0C60_0000 + **0x10000 an APID**, command at +0, status at +8, **write data at +0x10** (the observer channels the keys use are
+  0x80 apart in another region, write data does not exist there). The haptics APID is 249 (channel 0x0D5A_0000). Only an APID the environment owns (`cnfg` 0x0C40_A000 + 0x700 + 4 an APID, bits 2:0 = 0)
+  may be written. **My first attempt used the observer layout (0x80 stride, data at +0x20): the first write froze the whole phone into crash dump mode** (it hit another block); recovered through the bootloader.
+- Phone test (`FAJITA_HAPTIC_TEST=1`): every register reads back as written, BUSY (status 0x0A bit 1) is set while playing and clear afterwards, for 300 ms at 100 %, 300 ms at 30 % and a 34 ms click.
+  (The motor's feel was reported by the person holding the phone, not measured.)
+- Placement: the input task (role 14) has the driver (`user/src/haptics.rs`, asks `VIBRATE`); the **power service** (role 24) owns the write channel and writes only the haptics registers the driver needs, with the
+  drive voltage capped at 2088 mV; the kernel's only part is finding the channel (`spmi.rs` `write_channel`, machine description).

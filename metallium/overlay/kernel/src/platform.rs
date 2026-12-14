@@ -610,6 +610,10 @@ pub const OBJ_PWR_GCC_G52: u16 = PLATFORM_EXT_FIRST + 20;
 pub const OBJ_PWR_GCC_G71: u16 = PLATFORM_EXT_FIRST + 21;
 pub const OBJ_PWR_GCC_G8C: u16 = PLATFORM_EXT_FIRST + 22;
 pub const OBJ_PWR_GPUCC: u16 = PLATFORM_EXT_FIRST + 23;
+/// The power service's window on the PMIC arbiter's write channel of the haptics peripheral (slot 17): the channel's own 64 KiB (the first page is the registers).
+pub const OBJ_PWR_PMIC: u16 = PLATFORM_EXT_FIRST + 24;
+/// The haptics peripheral of the PMI8998: slave 3, peripheral 0xC0.
+const HAPTICS_PPID: u32 = 0x3C0;
 /// The display flip: the second scanned-out buffer (slot 27, inside the splash region, 10 MiB after the first) and the display pipe's register block (slot 26); the kernel's
 /// words for them are in the command page at `HANDOVER_INFO` + 32 (the CTL_FLUSH bits of the pipe, the second buffer's address, the first one's).
 pub const OBJ_FRONT2: u16 = 60;
@@ -692,6 +696,7 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
         grant(14, Kind::Memory, OBJ_PWR_GCC_G71, R_MAP | R_WRITE | R_INFO);
         grant(15, Kind::Memory, OBJ_PWR_GCC_G8C, R_MAP | R_WRITE | R_INFO);
         grant(16, Kind::Memory, OBJ_PWR_GPUCC, R_MAP | R_WRITE | R_INFO);
+        grant(17, Kind::Memory, OBJ_PWR_PMIC, R_MAP | R_WRITE | R_INFO);
     }
     if role == 20 {
         grant(6, Kind::Endpoint, crate::ipc::EP_POWERD, R_SEND); // the power service
@@ -811,6 +816,14 @@ pub fn probe_devices() {
         set(id, ObjKind::Mmio, 0x0010_0000 + 0x1000 * page, 1, 0);
     }
     set(OBJ_PWR_GPUCC, ObjKind::Mmio, 0x0509_0000, 2, 0);
+    kprintln!("[fajita] haptics: looking for the PMIC write channel (APID table, ownership table)");
+    match spmi::write_channel(HAPTICS_PPID) {
+        Some(ch) => {
+            kprintln!("[fajita] haptics: write channel at {ch:#x}");
+            set(OBJ_PWR_PMIC, ObjKind::Mmio, ch, 1, 0)
+        }
+        None => kprintln!("[fajita] no PMIC write channel for the haptics: no vibration"),
+    }
     set(OBJ_PWR_PINS_I2C, ObjKind::Mmio, 0x03D0_0000 + 0x1000 * 89, 2, 0);
     set(OBJ_DSI, ObjKind::Mmio, DSI0, 1, 0);
     set(OBJ_DSI_PKT, ObjKind::Mmio, mdp::SPLASH_PA + DSI_PKT_OFF, 1, 0);

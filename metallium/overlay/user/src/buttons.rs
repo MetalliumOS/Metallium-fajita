@@ -149,6 +149,7 @@ pub fn init() {
         None => println!("[buttons] power: no PMIC channel for the PON block"),
     }
     crate::power::init();
+    crate::haptics::init();
     // SAFETY: see `state`: set once, here, before any `poll`.
     unsafe { *(&raw mut STATE) = Some(Buttons { keys, next: 0, survey: option_env!("FAJITA_PMIC_SURVEY").map(|_| Survey::new()) }) };
 }
@@ -159,6 +160,7 @@ pub fn poll<S: Sink>(s: &mut S) {
     let now = ticks();
     crate::gauge::poll(now);
     crate::power::poll(now);
+    crate::haptics::poll(now);
     if let Some(sv) = b.survey.as_mut() {
         sv.poll(now);
     }

@@ -3,7 +3,7 @@
 //! windows it needs (clock controller pages, pin pages), nothing else on the chip; each client is checked by its role against a table of what it may ask for. Requests are
 //! `call(EP_POWERD, [op, arg, 0])`, replies `[status, value, 0]`: status 0 done, 1 refused (not that task's), 2 the hardware did not answer, 3 unknown.
 //! It is also the one owner of the apps RSC's active TCS (RPMh: how a core asks the always-on processor to switch a PMIC regulator on).
-//! Clients: the display driver (role 12): the GPU's CX side (clock branches, power domain, the GMU's clocks); the audio service (role 20): the clock of serial engine 4 (the loudspeaker amplifier's I2C master) and the pins of that bus and of the quaternary MI2S port; the
+//! Clients: the input task (role 14) also writes the haptics peripheral's registers through the PMIC arbiter (`OP_PMIC_WRITE`); the display driver (role 12): the GPU's CX side (clock branches, power domain, the GMU's clocks); the audio service (role 20): the clock of serial engine 4 (the loudspeaker amplifier's I2C master) and the pins of that bus and of the quaternary MI2S port; the
 //! input task (role 14): the clocks of engines 10 (the battery gauge) and 12 (the touchscreen) and the pins of their buses and of the touchscreen's interrupt.
 //! Linux `drivers/clk/qcom/gcc-sdm845.c` (`gcc_qupv3_wrap0_*` branches, `gcc_qupv3_wrap0_s4_clk` root), `drivers/pinctrl/qcom/pinctrl-sdm845.c`, `pinctrl-msm.c`
 //! (pin n's CFG at its tile + 0x1000 * n: bits 1:0 pull, 5:2 function, 8:6 drive = mA/2 - 1, 9 output enable).
@@ -34,6 +34,11 @@ pub const LIST_GFX: u64 = 1;
 pub const LIST_CX: u64 = 2;
 pub const LIST_MX: u64 = 3;
 pub const LIST_GMXC: u64 = 4;
+/// Write one register of a PMIC peripheral through the PMIC arbiter (arg: `ppid << 8 | register`, the value in the request's third word). Only registers a client's device
+/// needs, and only values inside the hardware's limits (the vibration motor's drive voltage), are written: the service holds the one write channel and checks each write.
+pub const OP_PMIC_WRITE: u64 = 6;
+/// The PMI8998's haptics peripheral (slave 3, peripheral 0xC0).
+pub const PPID_HAPTICS: u32 = 0x3C0;
 pub const ENGINE_AMP: u64 = 4;
 pub const ENGINE_GAUGE: u64 = 10;
 pub const ENGINE_TOUCH: u64 = 12;
@@ -46,6 +51,19 @@ pub fn ask(slot: u64, op: u64, arg: u64) -> Result<u64, u64> {
     }
     if r[0] == 0 {
         Ok(r[1])
+    } else {
+        Err(r[0])
+    }
+}
+
+/// `OP_PMIC_WRITE`: write `value` to register `reg` of peripheral `ppid`.
+pub fn pmic_write(slot: u64, ppid: u32, reg: u32, value: u8) -> Result<(), u64> {
+    let (st, r) = call(slot, [OP_PMIC_WRITE, (ppid as u64) << 8 | reg as u64, value as u64]);
+    if st != 0 {
+        return Err(10 + st.unsigned_abs());
+    }
+    if r[0] == 0 {
+        Ok(())
     } else {
         Err(r[0])
     }
@@ -91,6 +109,8 @@ const SVC_GCC_G52: u64 = 13;
 const SVC_GCC_G71: u64 = 14;
 const SVC_GCC_G8C: u64 = 15;
 const SVC_GPUCC: u64 = 16;
+const SVC_PMIC: u64 = 17;
+const PMIC_VA: usize = 0xB230_0000;
 const GCC_G44_VA: usize = 0x8036_0000;
 const GCC_G52_VA: usize = 0x803A_0000;
 const GCC_G71_VA: usize = 0x803C_0000;
@@ -180,6 +200,8 @@ struct Windows {
     g71: usize,
     g8c: usize,
     gpucc: usize,
+    /// The arbiter's write channel of the haptics peripheral (0: the kernel gave none).
+    pmic: usize,
 }
 
 impl Windows {
@@ -438,6 +460,46 @@ impl Windows {
     }
 }
 
+// ---- the PMIC arbiter (Linux `drivers/spmi/spmi-pmic-arb.c`, v5: a channel's command register at +0, status at +8, write data at +0x10; command = opcode << 27 | register << 4 |
+// (bytes - 1), opcode 0 is "extended write long"; status bit 0 done, bits 3:1 failure) ----
+const PMIC_CMD: usize = 0x00;
+const PMIC_STATUS: usize = 0x08;
+const PMIC_WDATA0: usize = 0x10;
+const OP_EXT_WRITEL: u32 = 0;
+/// The haptics registers a client may write (`qpnp-haptics`: Linux's input driver by Caleb Connolly, posted 2021, and the phone's own vendor tree) and what each may hold.
+/// 0x46 module enable, 0x48 brake enable, 0x4C actuator type, 0x4D wave shape, 0x4E play source, 0x4F auto-resonance, 0x51 drive voltage, 0x52 current limit, 0x54 and 0x55 the play rate,
+/// 0x59 short-circuit clear, 0x5C brake pattern, 0x5E repeat counts, 0x60..=0x67 the wave samples, 0x70 play, 0xD0 the secure-access unlock, 0xE3 the test register with the
+/// auto-resonance enable (behind that unlock).
+fn haptics_write_ok(reg: u32, v: u8) -> bool {
+    match reg {
+        0x46 | 0x48 | 0x4C | 0x4D | 0x4E | 0x4F | 0x52 | 0x54 | 0x55 | 0x59 | 0x5C | 0x5E | 0x60..=0x67 | 0x70 | 0xE3 => true,
+        0xD0 => v == 0xA5,
+        // the drive voltage: bits 5:1 are millivolts / 116, and the phone's tree allows 2088 mV (18); the override bit stays off
+        0x51 => v & 0x40 == 0 && (v >> 1) & 0x1F <= 18,
+        _ => false,
+    }
+}
+
+impl Windows {
+    fn pmic_write(&self, ppid: u32, reg: u32, v: u8) -> Result<(), u64> {
+        if self.pmic == 0 || ppid != PPID_HAPTICS || !haptics_write_ok(reg, v) {
+            return Err(1);
+        }
+        wr(self.pmic, PMIC_WDATA0, v as u32);
+        wr(self.pmic, PMIC_CMD, OP_EXT_WRITEL << 27 | (reg & 0xFF) << 4);
+        for _ in 0..200_000 {
+            let st = rd(self.pmic, PMIC_STATUS);
+            if st & 0b1110 != 0 {
+                return Err(2);
+            }
+            if st & 1 != 0 {
+                return Ok(());
+            }
+        }
+        Err(2)
+    }
+}
+
 /// What a role may ask for: engines and pin groups.
 fn allowed(role: u64, op: u64, arg: u64) -> bool {
     match (role, op) {
@@ -446,6 +508,7 @@ fn allowed(role: u64, op: u64, arg: u64) -> bool {
         (ROLE_INPUT, OP_ENGINE_CLOCK) => matches!(arg, ENGINE_GAUGE | ENGINE_TOUCH),
         (ROLE_INPUT, OP_SUPPLY) => arg == SUPPLY_TOUCH,
         (ROLE_GPU, OP_GPU_POWER) => arg == GPU_CX,
+        (ROLE_INPUT, OP_PMIC_WRITE) => arg >> 8 == PPID_HAPTICS as u64,
         (ROLE_GPU, OP_LEVELS) => matches!(arg & 0xFF, LIST_GFX | LIST_CX | LIST_MX | LIST_GMXC),
         (ROLE_INPUT, OP_PIN_GROUP) => matches!(arg, GROUP_GAUGE_I2C | GROUP_TOUCH_I2C | GROUP_TOUCH_IRQ),
         _ => false,
@@ -459,14 +522,16 @@ pub fn powerd() -> ! {
         println!("[powerd] mapping failed");
         exit(1)
     }
-    let w = Windows { gcc_se4: va(GCC_SE4_VA), gcc_qup1: va(GCC_QUP1_VA), vote: va(GCC_VOTE_VA), north: va(PINS_NORTH_VA), i2c: va(PINS_I2C_VA), pin99: va(PIN_99_VA), pin125: va(PIN_125_VA), rpmh: va(RPMH_VA), cmddb: va(CMDDB_VA), pin88: va(PIN_88_VA), g44: va(GCC_G44_VA), g52: va(GCC_G52_VA), g71: va(GCC_G71_VA), g8c: va(GCC_G8C_VA), gpucc: va(GPUCC_VA) };
+    // the PMIC arbiter's write channel of the haptics (optional: a kernel that found none grants nothing, and there is no vibration)
+    let pmic = if cap_info(SVC_PMIC).0 >= 0 && mem_map(SVC_PMIC, PMIC_VA, true) == 0 { va(PMIC_VA) } else { 0 };
+    let w = Windows { gcc_se4: va(GCC_SE4_VA), gcc_qup1: va(GCC_QUP1_VA), vote: va(GCC_VOTE_VA), north: va(PINS_NORTH_VA), i2c: va(PINS_I2C_VA), pin99: va(PIN_99_VA), pin125: va(PIN_125_VA), rpmh: va(RPMH_VA), cmddb: va(CMDDB_VA), pin88: va(PIN_88_VA), g44: va(GCC_G44_VA), g52: va(GCC_G52_VA), g71: va(GCC_G71_VA), g8c: va(GCC_G8C_VA), gpucc: va(GPUCC_VA), pmic };
     loop {
         let m = recv(SVC_EP);
         if !m.is_call {
             continue;
         }
         let role = sysinfo_at(3, m.sender)[5];
-        let r = if !matches!(m.w[0], OP_ENGINE_CLOCK | OP_PIN_GROUP | OP_SUPPLY | OP_GPU_POWER | OP_LEVELS) {
+        let r = if !matches!(m.w[0], OP_ENGINE_CLOCK | OP_PIN_GROUP | OP_SUPPLY | OP_GPU_POWER | OP_LEVELS | OP_PMIC_WRITE) {
             Err(3)
         } else if !allowed(role, m.w[0], m.w[1]) {
             Err(1)
@@ -474,6 +539,8 @@ pub fn powerd() -> ! {
             engine_clock(&w, m.w[1])
         } else if m.w[0] == OP_SUPPLY {
             w.touch_supply().map(|()| 0)
+        } else if m.w[0] == OP_PMIC_WRITE {
+            w.pmic_write((m.w[1] >> 8) as u32, (m.w[1] & 0xFF) as u32, m.w[2] as u8).map(|()| 0)
         } else if m.w[0] == OP_LEVELS {
             match w.levels(m.w[1] & 0xFF, m.w[1] >> 8) {
                 Ok((v, n)) => {
