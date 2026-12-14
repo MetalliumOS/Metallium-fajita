@@ -677,11 +677,11 @@ const PCM_BUF_SIZE: u32 = 0x2000;
 /// 2 kHz tone, 16-bit stereo, 48 kHz, at 10 % of full scale (the ceiling for tests is 20 %), with a fade of 1024 frames at both ends. A parabola stands in for the sine
 /// (a beep, not a measurement; the tone generator of Metallium-audio replaces it).
 fn tone_chunk(first_frame: u32, total_frames: u32, out: &mut [u8]) {
-    const AMP: i64 = 32767 / 10;
+    const AMP: i64 = 32767 / 2; // 50 % at the user's request (first run at 10 % was not heard)
     const FADE: u32 = 1024;
     for (i, f) in out.chunks_exact_mut(4).enumerate() {
         let n = first_frame + i as u32;
-        let phase = ((n as u64 * 2000 * 65536 / 48000) & 0xFFFF) as i64; // 0..65535
+        let phase = ((n as u64 * 1000 * 65536 / 48000) & 0xFFFF) as i64; // 0..65535
         let h = phase & 0x7FFF;
         let mut y = (h * (32768 - h)) >> 13; // 0..32768 at the peak
         if phase & 0x8000 != 0 {
@@ -703,7 +703,7 @@ fn tone_chunk(first_frame: u32, total_frames: u32, out: &mut [u8]) {
 /// played. With `amp_ready` the amplifier's output is switched on once the stream runs and watched for faults at every buffer; at the first fault everything is muted.
 fn play(s: &mut Session, port: u16, handle: u32, pcm_buf: u64, amp_ready: bool) {
     const FRAMES: u32 = 1024;
-    const CHUNKS: u32 = 24;
+    const CHUNKS: u32 = 48;
     let total = CHUNKS * FRAMES;
     let mut buf = [0u8; 4096];
     let send = |s: &mut Session, idx: u32, chunk: u32, buf: &mut [u8; 4096]| {
@@ -746,6 +746,30 @@ fn play(s: &mut Session, port: u16, handle: u32, pcm_buf: u64, amp_ready: bool) 
                 }
             }
         } else if enabled {
+            if done == 8 || done == 32 {
+                // the pads of the four MI2S pins (their input level, bit 0 of the pin's second register): how often does each change in 30000 reads, and how often is it high
+                for n in 58..=61usize {
+                    if done != 8 {
+                        break;
+                    }
+                    let io = super::touch::pin(super::touch::TLMM_NORTH, n) + 4;
+                    let (mut last, mut changes, mut highs) = (super::touch::r(io) & 1, 0u32, 0u32);
+                    for _ in 0..30000 {
+                        let v = super::touch::r(io) & 1;
+                        changes += (v != last) as u32;
+                        highs += v;
+                        last = v;
+                    }
+                    crate::kprintln!("[play] buffer {done}: gpio{n}: {changes} changes, high {highs} of 30000");
+                }
+                let mut r = [0u16; 0x30];
+                for i in 0x10..0x30u8 {
+                    r[i as usize] = super::amp::read_reg(i).unwrap_or(0xDEAD);
+                }
+                crate::kprintln!("[play] buffer {done}: registers 0x10..0x17 {:04x?}", &r[0x10..0x18]);
+                crate::kprintln!("[play] buffer {done}: registers 0x18..0x1f {:04x?}", &r[0x18..0x20]);
+                crate::kprintln!("[play] buffer {done}: registers 0x20..0x2f {:04x?}", &r[0x20..0x30]);
+            }
             if let Err(e) = super::tfa9894::check() {
                 fault = Some(e);
                 break;
@@ -902,7 +926,7 @@ fn audio_frontend(s: &mut Session) {
     let mut i2s = [0u8; 16];
     i2s[0..4].copy_from_slice(&1u32.to_le_bytes()); // minor version
     i2s[4..6].copy_from_slice(&16u16.to_le_bytes()); // bit width
-    i2s[6..8].copy_from_slice(&1u16.to_le_bytes()); // channel mode: SD0
+    i2s[6..8].copy_from_slice(&2u16.to_le_bytes()); // channel mode: SD1 (the 6T's device tree: quaternary MI2S RX `qcom,sd-lines = <1>`, GPIO 61; SD0 is the capture line)
     i2s[8..10].copy_from_slice(&1u16.to_le_bytes()); // stereo
     i2s[10..12].copy_from_slice(&1u16.to_le_bytes()); // word select: internal (the DSP is the clock provider)
     i2s[12..16].copy_from_slice(&48000u32.to_le_bytes());
