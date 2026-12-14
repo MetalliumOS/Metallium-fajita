@@ -438,7 +438,13 @@ pub fn coproc_start(role: u8, id: u64) -> i64 {
     let load = match (role, id) {
         (20, 1) => audio::coproc_start as fn(u64) -> i64,
         (12, 2) if GPU3D_UP.load(Relaxed) => |_| gpu_sec::coproc_zap(),
-        (20, _) | (12, _) => return crate::syscall::E_NOSYS,
+        // the modem task: hand the MBA's memory to the modem (3) and take it back (4); the task copies the image in and starts the core itself
+        (25, 3) => |_| mba_memory(true),
+        (25, 4) => |_| mba_memory(false),
+        // the metadata's page range, the same way (5 to the modem, 6 back)
+        (25, 5) => |_| assign_region(META_REGION, META_REGION_SIZE, true),
+        (25, 6) => |_| assign_region(META_REGION, META_REGION_SIZE, false),
+        (20, _) | (12, _) | (25, _) => return crate::syscall::E_NOSYS,
         _ => return crate::syscall::E_PERM,
     };
     while PAS_BUSY.swap(true, core::sync::atomic::Ordering::Acquire) {
@@ -447,6 +453,22 @@ pub fn coproc_start(role: u8, id: u64) -> i64 {
     let r = load(id);
     PAS_BUSY.store(false, core::sync::atomic::Ordering::Release);
     r
+}
+
+fn mba_memory(to_modem: bool) -> i64 {
+    assign_region(MBA_REGION, MBA_REGION_SIZE, to_modem)
+}
+
+/// Hand `[pa, pa + size)` between the apps and the modem (`qcom_scm_assign_mem`): 0 when the secure monitor did it.
+fn assign_region(pa: u64, size: u64, to_modem: bool) -> i64 {
+    let (src, dest, perm) = if to_modem { (scm::VMID_HLOS, scm::VMID_MSS_MSA, scm::PERM_RW) } else { (scm::VMID_MSS_MSA, scm::VMID_HLOS, scm::PERM_RWX) };
+    let (e, r) = scm::assign_mem(pa, size, src, dest, perm);
+    kprintln!("[fajita] memory {pa:#x}+{size:#x} {}: secure monitor error {e}, result {r:#x}", if to_modem { "to the modem" } else { "back to the apps" });
+    if e != 0 || r != 0 {
+        -2
+    } else {
+        0
+    }
 }
 
 /// `IOMMU_SETUP` (display driver only, which the syscall checks): the GPU's SMMU (`gpu_sec.rs`).
@@ -621,6 +643,17 @@ pub const OBJ_MSS_Q6: u16 = PLATFORM_EXT_FIRST + 28;
 pub const OBJ_MSS_RMB: u16 = PLATFORM_EXT_FIRST + 29;
 pub const OBJ_MSS_AOSS: u16 = PLATFORM_EXT_FIRST + 30;
 pub const OBJ_MSS_PDC: u16 = PLATFORM_EXT_FIRST + 31;
+/// The modem's halt registers (three pages of TCSR: Q6, modem, NoC ports) and the MBA's memory (the phone's `mba_region`, 2 MiB).
+pub const OBJ_MSS_HALT: u16 = PLATFORM_EXT_FIRST + 32;
+pub const OBJ_MSS_MBA: u16 = PLATFORM_EXT_FIRST + 33;
+/// Where the modem image's metadata (ELF headers and hash segment) is put for the MBA to authenticate: 16 KiB of the unmanaged DRAM (`scm::SCM_BUF` + 64 KiB;
+/// the first page of `SCM_BUF` holds the argument lists of the memory-assignment call).
+pub const OBJ_MSS_META: u16 = PLATFORM_EXT_FIRST + 34;
+pub const META_REGION: u64 = 0x9801_0000;
+pub const META_REGION_SIZE: u64 = 0x4000;
+/// Where the modem's boot image (MBA) is loaded: the phone's `mba_region@0x96600000`.
+pub const MBA_REGION: u64 = 0x9660_0000;
+pub const MBA_REGION_SIZE: u64 = 0x20_0000;
 /// The haptics peripheral of the PMI8998: slave 3, peripheral 0xC0.
 const HAPTICS_PPID: u32 = 0x3C0;
 /// The display flip: the second scanned-out buffer (slot 27, inside the splash region, 10 MiB after the first) and the display pipe's register block (slot 26); the kernel's
@@ -716,6 +749,9 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
         grant(2, Kind::Memory, OBJ_MSS_RMB, R_MAP | R_WRITE | R_INFO);
         grant(3, Kind::Memory, OBJ_MSS_AOSS, R_MAP | R_WRITE | R_INFO);
         grant(4, Kind::Memory, OBJ_MSS_PDC, R_MAP | R_WRITE | R_INFO);
+        grant(5, Kind::Memory, OBJ_MSS_HALT, R_MAP | R_WRITE | R_INFO);
+        grant(6, Kind::Memory, OBJ_MSS_MBA, R_MAP | R_WRITE | R_INFO);
+        grant(7, Kind::Memory, OBJ_MSS_META, R_MAP | R_WRITE | R_INFO);
     }
     if role == 20 {
         grant(6, Kind::Endpoint, crate::ipc::EP_POWERD, R_SEND); // the power service
@@ -843,6 +879,9 @@ pub fn probe_devices() {
     set(OBJ_MSS_RMB, ObjKind::Mmio, 0x0418_0000, 1, 0);
     set(OBJ_MSS_AOSS, ObjKind::Mmio, 0x0C2B_0000, 1, 0);
     set(OBJ_MSS_PDC, ObjKind::Mmio, 0x0B2E_0000, 1, 0);
+    set(OBJ_MSS_HALT, ObjKind::Mmio, 0x01F6_3000, 3, 0);
+    set(OBJ_MSS_MBA, ObjKind::Mmio, MBA_REGION as usize, (MBA_REGION_SIZE / 4096) as usize, 0);
+    set(OBJ_MSS_META, ObjKind::Mmio, META_REGION as usize, (META_REGION_SIZE / 4096) as usize, 0);
     kprintln!("[fajita] haptics: looking for the PMIC write channel (APID table, ownership table)");
     match spmi::write_channel(HAPTICS_PPID) {
         Some(ch) => {

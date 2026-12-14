@@ -31,3 +31,38 @@ pub(super) const SVC_PIL: u64 = 2;
 /// DRAM the kernel does not manage and the firmware has not reserved (0x97D0_0000..0x9D40_0000 is free), reached through the device-mapped window
 /// (so nothing caches or speculates into it): the buffer the secure side protects while it checks the image's metadata.
 pub(super) const SCM_BUF: u64 = 0x9800_0000;
+
+/// The memory-protection service (`QCOM_SCM_SVC_MP`): `assign_mem` hands a range of memory from one set of execution environments (VMIDs) to another (`qcom_scm_assign_mem`:
+/// command 0x16, seven arguments: the memory list, its size, the source VMID list, its size, the destination list, its size, 0). Arguments past the third go in a buffer whose address
+/// is the fourth register (`qcom_scm_smc.c`, `N_REGISTER_ARGS`); the lists themselves go in the same unmanaged buffer as the PAS metadata, `SCM_BUF`.
+pub(super) const VMID_HLOS: u32 = 0x3;
+pub(super) const VMID_MSS_MSA: u32 = 0xF;
+pub(super) const PERM_RW: u32 = 0x6;
+pub(super) const PERM_RWX: u32 = 0x7;
+
+/// Hand `[pa, pa + size)` from `src` to `dest` with permission `perm`. Returns the secure monitor's (error, result).
+pub(super) fn assign_mem(pa: u64, size: u64, src: u32, dest: u32, perm: u32) -> (i64, u64) {
+    // layout in SCM_BUF (64-byte aligned pieces as Linux allocates them): +0x00 the memory list {addr u64, size u64}; +0x40 the source VMIDs (u32); +0x80 the destination
+    // {vmid u32, perm u32, ctx u64, ctx_size u32, unused u32}; +0xC0 the arguments past the third (u64 each)
+    let b = SCM_BUF;
+    let w64 = |off: u64, v: u64| {
+        // SAFETY: SCM_BUF is unmanaged DRAM reached through the device window (see its definition); 8-aligned offsets inside its first page.
+        unsafe { core::ptr::write_volatile(super::fdt::low_ptr(b + off) as *mut u64, v) }
+    };
+    for i in 0..32 {
+        w64(8 * i, 0);
+    }
+    w64(0x00, pa);
+    w64(0x08, size);
+    w64(0x40, src as u64);
+    w64(0x80, dest as u64 | (perm as u64) << 32);
+    // arguments 3..6: the source list's size (4 bytes: one VMID), the destination list, its size (24 bytes: one entry), 0
+    w64(0xC0, 4);
+    w64(0xC8, b + 0x80);
+    w64(0xD0, 24);
+    w64(0xD8, 0);
+    // arginfo QCOM_SCM_ARGS(7, RO, VAL, RO, VAL, RO, VAL, VAL); registers: arguments 0..2, then the address of arguments 3..6
+    let arginfo = 7 | 1 << 4 | 1 << 8 | 1 << 12;
+    let (e, r) = scm(0x0C, 0x16, arginfo, [b, 16, b + 0x40, b + 0xC0]);
+    (e, r[0])
+}

@@ -57,6 +57,14 @@ if [ "${FAJITA_GPU3D:-0}" != 0 ]; then
     elif [ -f /usr/lib/firmware/qcom/a630_sqe.fw ]; then cp /usr/lib/firmware/qcom/a630_sqe.fw "$SQE_BIN"
     else echo "FAJITA_GPU3D=1 needs the CP microcode: set SQE_FW=<a630_sqe.fw>" >&2; exit 1; fi
 fi
+# The modem's boot image (MBA) for the modem task (FAJITA_MBA=<file>; never committed). Without it the task loads nothing.
+MBA_BIN="$STAGE/user/src/modemd_mba.mbn"
+: > "$MBA_BIN"
+[ -z "${FAJITA_MBA:-}" ] || cp "$FAJITA_MBA" "$MBA_BIN"
+# ... and the modem image's metadata (its .mdt: ELF headers and hash segment, FAJITA_MODEM_META=<file>), which the MBA authenticates.
+META_BIN="$STAGE/user/src/modemd_meta.bin"
+: > "$META_BIN"
+[ -z "${FAJITA_MODEM_META:-}" ] || cp "$FAJITA_MODEM_META" "$META_BIN"
 # ... and the zap shader. It is signed for one device: use the phone's own (adb root; adb pull /vendor/firmware/a630_zap.elf) as ZAP_FW=<file>.
 # (linux-firmware's sdm845/a630_zap.mbn is the fallback, and the secure side refuses it on a retail phone.)
 ZAP_BIN="$STAGE/kernel/src/platform/a630_zap.mbn"
