@@ -106,6 +106,7 @@ const T_FILE: u8 = 4;
 const T_PATCH: u8 = 5;
 const T_BITFIELD: u8 = 16;
 const T_DEFAULT: u8 = 17;
+const T_CMD: u8 = 21;
 
 fn cstr(o: usize) -> &'static str {
     let mut e = o;
@@ -159,6 +160,121 @@ fn write_settings(count: usize, items: usize, stop_at_default: bool) -> Result<(
                 rw(a, (old & !m) | (v & m))?;
             }
             _ => {}
+        }
+    }
+    Ok(())
+}
+
+// ---- messages to the amplifier's DSP
+
+/// Send one message (the 3-byte command id, then the parameters as 24-bit words) to the DSP, wait for its acknowledgement and check its status word (0 = done).
+fn dsp_msg(msg: &[u8]) -> Result<(), &'static str> {
+    // the message goes to xmem[1..] (xmem[0] is the status word), through the auto-incrementing data port
+    let cf = rr(CF_CTRL)?;
+    let cf = (cf & !(3 << 1) & !(1 << 3)) | (DMEM_XMEM << 1); // data memory = xmem, auto increment on
+    rw(CF_CTRL, cf)?;
+    rw(CF_MAD, 1)?;
+    let mut buf = [0u8; 1 + 240];
+    buf[0] = CF_MEM;
+    for chunk in msg.chunks(240) {
+        buf[1..1 + chunk.len()].copy_from_slice(chunk);
+        if !amp::write_raw(&buf[..1 + chunk.len()]) {
+            return Err("message write failed");
+        }
+    }
+    rw(CF_CTRL, cf | 1 << 8 | 1 << 4)?; // request the command, interrupt the DSP
+    let mut status = u32::MAX;
+    for _ in 0..200 {
+        if rr(CF_STATUS)? >> 8 & 1 == 1 {
+            // the answer: the status word at xmem[0]
+            rw(CF_CTRL, 0x0002)?;
+            rw(CF_MAD, 0)?;
+            let mut b = [0u8; 3];
+            if !amp::read_block(CF_MEM, &mut b) {
+                return Err("status read failed");
+            }
+            status = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
+            if status != 0xC {
+                break; // (not "busy")
+            }
+        }
+        wait_ms(1);
+    }
+    if status == 0 {
+        Ok(())
+    } else {
+        crate::kprintln!("[tfa] message {:02x?} answered with status {:#x}", &msg[..3.min(msg.len())], status);
+        Err("the DSP did not accept the message")
+    }
+}
+
+/// One file of the container (a descriptor: name pointer, size, the file): messages and the speaker file are sent, the volume-step file's first step is sent and its
+/// register settings written. Header types (u16 little endian of two letters): "MG" message, "SP" speaker, "VP" volume steps.
+fn write_file(o: usize) -> Result<(), &'static str> {
+    let hdr = o + 8;
+    let id = u16_at(hdr);
+    let size = u16_at(hdr + 6) as usize; // length of the whole file
+    match id {
+        0x474D => {
+            // "MG": 36-byte header, then the message
+            crate::kprintln!("[tfa] message file {} bytes", size - 36);
+            dsp_msg(&CONTAINER[hdr + 36..hdr + size])
+        }
+        0x5053 => {
+            // "SP": the speaker file: 73-byte header, 3 bytes of firmware version, then the message
+            crate::kprintln!("[tfa] speaker file {} (name {}) {} bytes", cstr(hdr + 36), cstr(hdr + 36 + 8), size - 76);
+            dsp_msg(&CONTAINER[hdr + 76..hdr + size])
+        }
+        0x5056 => {
+            // "VP": header, version (3), number of steps (1), then step 0: registers, messages
+            let mut p = hdr + 36 + 4;
+            let nregs = CONTAINER[p] as usize;
+            let regs = p + 1;
+            p = regs + 4 * nregs;
+            let nmsg = CONTAINER[p] as usize;
+            p += 1;
+            for _ in 0..nmsg {
+                let (t, len) = (CONTAINER[p], (CONTAINER[p + 1] as usize) << 16 | (CONTAINER[p + 2] as usize) << 8 | CONTAINER[p + 3] as usize);
+                let body = p + 4;
+                p = body + if t == 3 { len } else { len * 3 };
+                if t == 3 {
+                    continue; // tuning-tool information, not for the DSP
+                }
+                crate::kprintln!("[tfa] volume step 0: message type {t}, {len} words");
+                dsp_msg(&CONTAINER[body..body + len * 3])?;
+            }
+            for k in 0..nregs {
+                let at = regs + 4 * k;
+                let field = u16::from_le_bytes([CONTAINER[at + 1], CONTAINER[at]]);
+                let value = CONTAINER[at + 2] as u16;
+                crate::kprintln!("[tfa] volume step 0: bit field {field:04x} = {value}");
+                bf_set(field, value)?;
+            }
+            Ok(())
+        }
+        _ => Err("unknown file type in the container"),
+    }
+}
+
+/// The device list's commands and files, then the profile's files (the vendor's `tfaContWriteFiles` and `tfaContWriteFilesProf`).
+fn write_files() -> Result<(), &'static str> {
+    let (count, items) = device_items();
+    for k in 0..count {
+        let (o, t) = ptr(items + 4 * k);
+        match t {
+            T_CMD => {
+                let n = u16_at(o) as usize;
+                dsp_msg(&CONTAINER[o + 2..o + 2 + n])?;
+            }
+            T_FILE => write_file(o)?,
+            _ => {}
+        }
+    }
+    let (pc, pi) = profile_items(0).ok_or("no profile")?;
+    for k in 0..pc {
+        let (o, t) = ptr(pi + 4 * k);
+        if t == T_FILE {
+            write_file(o)?;
         }
     }
     Ok(())
@@ -286,6 +402,8 @@ pub fn bringup() {
         crate::kprintln!("[tfa] DSP released: control {:04x}, status {:04x}, audio rate code {fs}, cf_ctrl {:04x}, cf_status {:04x}", rr(0x00)?, rr(0x10)?, rr(CF_CTRL)?, rr(CF_STATUS)?);
         let v = mem_read_word(FW_VAR_API_VERSION, DMEM_XMEM)?;
         crate::kprintln!("[tfa] DSP firmware interface version word {v:06x}");
+        write_files()?;
+        crate::kprintln!("[tfa] all configuration messages accepted; status {:04x}, control {:04x}", rr(0x10)?, rr(0x00)?);
         Ok(())
     })();
     if let Err(e) = r {
