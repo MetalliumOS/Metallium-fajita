@@ -17,6 +17,7 @@ pub mod adreno;
 pub mod fbcon;
 pub mod fdt;
 pub mod font5x9; // (copied from the general tree's libs/metallium-gfx/src/font.rs by scripts/build-metallium.sh)
+pub mod gauge;
 pub mod geni;
 pub mod mdp;
 pub mod ramlog;
@@ -504,6 +505,11 @@ pub fn init_devices() {
         Ok(()) => kprintln!("[touch] powered: I2C engine 12 clocked, pins set, 1.8 V and 2.8 V on"),
         Err(e) => kprintln!("[touch] not powered: {e} (the input driver still starts; it retries the chip)"),
     }
+    // the battery gauge's I2C engine (it does not depend on the touchscreen's rails)
+    match gauge::power_on() {
+        Ok(()) => {}
+        Err(e) => kprintln!("[gauge] not powered: {e}"),
+    }
     // (debug builds: FAJITA_GPU_PROBE=1 runs stage 1 of the GPU driver: power, clocks, GMU register read-back; see adreno.rs)
     if option_env!("FAJITA_GPU_PROBE").is_some() {
         match adreno::probe() {
@@ -684,7 +690,8 @@ pub fn probe_devices() {
     set(OBJ_KBD_MMIO, ObjKind::Ram, dummy_page(), 1, 0);
     set(OBJ_KBD_QUEUE, ObjKind::Dma, dummy_page(), 1, 0);
     set(OBJ_KBD_PCICFG, ObjKind::Ram, dummy_page(), 1, 0);
-    set(OBJ_TOUCH_I2C, ObjKind::Mmio, touch::I2C_SE, touch::I2C_SE_PAGES, 0);
+    // (one object for the serial engines 10 (the battery gauge, `gauge.rs`), 11 (unused) and 12 (the touchscreen): 0xA88000..0xA94000, the touchscreen's 0x8000 above the start)
+    set(OBJ_TOUCH_I2C, ObjKind::Mmio, gauge::I2C_SE, 12, 0);
     set(OBJ_TOUCH_PIN, ObjKind::Mmio, touch::IRQ_PIN_PAGE, 1, 0);
     set(OBJ_SPMI_CORE, ObjKind::Mmio, spmi::CORE, 2, 0);
     set(OBJ_SPMI_OBS, ObjKind::Mmio, spmi::OBSRVR, 16, 0);

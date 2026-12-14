@@ -53,6 +53,16 @@ Nothing is reserved at or above 0xC000_0000: Metallium manages 0xC000_0000..0x1_
 - Power key = PON block (peripheral 0x08, `qcom,power-on@800`): RT_STS 0x810 bit 0 (KPDPWR; subtype register 0x805 reads 4 = GEN2 primary, so bit 0 not bit 7); set = held. Holding it ~10 s makes the PMIC reset the phone (`qcom,pon_3`).
 - Volume down = PM8998 GPIO 5 (0xC400), volume up = GPIO 6 (0xC500): RT_STS 0x10 bit 0, EN_CTL 0x46 bit 7; active low.
 
+## Battery, charger, haptics (surveyed 2026-12-14)
+- Battery gauge: TI bq27411 (device type register reads 0x0421, the bq27421 command set) on I2C address 0x55, serial engine 10 (0x00A8_8000, GPIO 55/56 function 1, 100 kHz,
+  clock branch 0x18274, root 0x18278, vote bit 24 of 0x5200C). Standard commands: temperature 0x02 (0.1 K), voltage 0x04 (mV), flags 0x06, current 0x10 (mA, signed), percent 0x1C.
+  First read on the phone: 99 %, 4317 mV, +35 mA (charging, nearly full), 29.7 C. The chip is powered by the battery: nothing to switch on.
+- Charger: PMI8998 SMB2 (slave 2): CHGR 0x1000 (status 1 at 0x1006 bits 2:0 = charge state), OTG 0x1100, BATIF 0x1200, USB input 0x1300 (RT_STS 0x1310 bit 4 = plugged), DC 0x1400, MISC 0x1500.
+  The firmware already charges; reading these through the observer channels is enough for "charging / plugged". Writing them (current limits) is not needed yet.
+- PMI8998 fuel gauge (FG gen3, slave 2 peripherals 0x40, 0x41, 0x44) exists and answers, but the phone's battery is the bq27411 (Linux's tree uses only that).
+- Haptics: PMI8998 haptics peripheral, slave 3, 0xC000 (an LRA in "buffer" play mode in the vendor tree). No mainline driver; only the vendor `qpnp-haptics`. Not started.
+- Backlight: the panel (Samsung AMOLED, `samsung,s6e3fc2x01`) takes brightness as a DCS command: set_display_brightness 0x51 with a 16-bit value (0..1023 range in Linux's `panel-samsung-sofef00.c`), after `0x53 = 0x20` (brightness control on). It needs the DSI host to send DCS commands (the display driver only flips buffers today). Not started.
+
 ## Other
 - APSS watchdog 0x1798_0000: WDT_RST 0x4, WDT_EN 0x8, WDT_BITE_TIME 0x14.
 - Debug UART: QUP v3 SE9 at 0x00A8_4000 (GENI), 115200 8N1, only on internal test pads.

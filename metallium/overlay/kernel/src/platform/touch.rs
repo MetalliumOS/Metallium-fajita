@@ -12,31 +12,31 @@
 //! = mA/2 - 1, 9 output enable), IN_OUT at +4 (bit 0 in, bit 1 out). Tiles: NORTH 0x0390_0000, EAST 0x0350_0000.
 use core::ptr::{read_volatile, write_volatile};
 
-const TLMM_NORTH: usize = 0x0340_0000 + 0x0050_0000;
+pub(super) const TLMM_NORTH: usize = 0x0340_0000 + 0x0050_0000;
 const TLMM_EAST: usize = 0x0340_0000 + 0x0010_0000;
 /// The I2C engine (QUP v3 wrapper 1, serial engine 4: "i2c12") and the interrupt pin's register page, handed to the input task.
 pub const I2C_SE: usize = 0x00A9_0000;
 pub const I2C_SE_PAGES: usize = 4;
 pub const IRQ_PIN_PAGE: usize = TLMM_EAST + 0x1000 * 125;
 
-const GCC: usize = 0x0010_0000;
-const GCC_BRANCH_VOTE_1: usize = 0x5200C;
+pub(super) const GCC: usize = 0x0010_0000;
+pub(super) const GCC_BRANCH_VOTE_1: usize = 0x5200C;
 /// (vote bit, branch register): wrapper 1 master AHB, slave AHB, serial engine 4.
 const CLOCKS: [(u32, usize); 3] = [(20, 0x1800C), (21, 0x18010), (26, 0x184D4)];
 const SE4_CMD_RCGR: usize = 0x184D8;
 
-fn r(pa: usize) -> u32 {
+pub(super) fn r(pa: usize) -> u32 {
     // SAFETY: callers pass a GCC or TLMM register (both in the device block `map_devices` maps); aligned volatile read.
     unsafe { read_volatile(pa as *const u32) }
 }
 
-fn w(pa: usize, v: u32) {
+pub(super) fn w(pa: usize, v: u32) {
     // SAFETY: as `r`, for a write: only the GCC vote register, the serial engine's clock root, and the CFG / IN_OUT registers of pins 49, 50,
     // 88, 99 and 125 are written.
     unsafe { write_volatile(pa as *mut u32, v) }
 }
 
-fn pin(tile: usize, n: usize) -> usize {
+pub(super) fn pin(tile: usize, n: usize) -> usize {
     tile + 0x1000 * n
 }
 

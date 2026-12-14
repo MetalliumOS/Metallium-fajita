@@ -83,6 +83,7 @@ impl Key {
 struct Buttons {
     keys: [Option<Key>; 3],
     next: u64,
+    survey: Option<Survey>,
 }
 
 static mut STATE: Option<Buttons> = None;
@@ -104,6 +105,7 @@ fn channel(ppid: u32) -> Option<usize> {
 /// Called once by the input driver: find the three keys' channels and read their first state. Without the arbiter's pages (a machine that is not
 /// the 6T, a kernel that did not map them) there are simply no buttons.
 pub fn init() {
+    crate::gauge::init();
     if mem_map(SLOT_CORE, CORE_H, false) != 0 || mem_map(SLOT_OBS, OBS_H, true) != 0 {
         return;
     }
@@ -147,13 +149,17 @@ pub fn init() {
         None => println!("[buttons] power: no PMIC channel for the PON block"),
     }
     // SAFETY: see `state`: set once, here, before any `poll`.
-    unsafe { *(&raw mut STATE) = Some(Buttons { keys, next: 0 }) };
+    unsafe { *(&raw mut STATE) = Some(Buttons { keys, next: 0, survey: option_env!("FAJITA_PMIC_SURVEY").map(|_| Survey::new()) }) };
 }
 
 /// Called with the input driver's other devices: report the keys that changed. At most once a tick.
 pub fn poll<S: Sink>(s: &mut S) {
     let Some(b) = state() else { return };
     let now = ticks();
+    crate::gauge::poll(now);
+    if let Some(sv) = b.survey.as_mut() {
+        sv.poll(now);
+    }
     if now < b.next {
         return;
     }
@@ -170,5 +176,90 @@ pub fn poll<S: Sink>(s: &mut S) {
         } else {
             k.candidate = Some(v);
         }
+    }
+}
+
+// ---- survey (FAJITA_PMIC_SURVEY=1, debug builds): what the power-management chips hold, read only ----
+
+/// Peripherals to look at (slave id << 8 | peripheral number) and their names: the PMI8998's charger blocks (slave 2: the SMB2 charger at 0x10..0x16),
+/// its fuel gauge (0x40, 0x41, 0x44), its haptics driver (slave 3, 0xC0), and the PM8998's PON block.
+const SURVEY: [(u32, &str); 11] = [
+    (0x210, "charger"),
+    (0x211, "otg"),
+    (0x212, "battery interface"),
+    (0x213, "usb input"),
+    (0x214, "dc input"),
+    (0x215, "misc"),
+    (0x240, "fuel gauge: soc"),
+    (0x241, "fuel gauge: battery info"),
+    (0x244, "fuel gauge: memif"),
+    (0x3C0, "haptics"),
+    (0x008, "pon"),
+];
+const SURVEY_BYTES: usize = 0x40;
+
+struct Survey {
+    last: [[u8; SURVEY_BYTES]; SURVEY.len()],
+    seen: [bool; SURVEY.len()],
+    next: u64,
+    first: bool,
+}
+
+impl Survey {
+    fn new() -> Survey {
+        Survey { last: [[0; SURVEY_BYTES]; SURVEY.len()], seen: [false; SURVEY.len()], next: 0, first: true }
+    }
+
+    /// The first time: every peripheral's first 64 registers, 16 a line. After that every 2 s: only the registers that changed (the fuel gauge's and
+    /// the charger's change when the cable goes in or out).
+    fn poll(&mut self, now: u64) {
+        if now < self.next {
+            return;
+        }
+        self.next = now + 200;
+        for (i, &(ppid, name)) in SURVEY.iter().enumerate() {
+            let Some(chan) = channel(ppid) else {
+                if self.first {
+                    println!("[survey] {name} ({ppid:#05x}): no channel");
+                }
+                continue;
+            };
+            let mut cur = [0u8; SURVEY_BYTES];
+            let mut ok = true;
+            for (r, b) in cur.iter_mut().enumerate() {
+                match read(chan, r as u32) {
+                    Some(v) => *b = v,
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                if self.first {
+                    println!("[survey] {name} ({ppid:#05x}): a read failed");
+                }
+                continue;
+            }
+            if !self.seen[i] {
+                println!("[survey] {name} ({ppid:#05x}):");
+                for line in 0..SURVEY_BYTES / 16 {
+                    let l = &cur[16 * line..16 * line + 16];
+                    println!(
+                        "[survey]   {:02x}: {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x}",
+                        16 * line, l[0], l[1], l[2], l[3], l[4], l[5], l[6], l[7], l[8], l[9], l[10], l[11], l[12], l[13], l[14], l[15]
+                    );
+                }
+                self.seen[i] = true;
+            } else {
+                for r in 0..SURVEY_BYTES {
+                    if cur[r] != self.last[i][r] {
+                        println!("[survey] {name} {r:#04x}: {:02x} -> {:02x}", self.last[i][r], cur[r]);
+                    }
+                }
+            }
+            self.last[i] = cur;
+        }
+        self.first = false;
     }
 }
