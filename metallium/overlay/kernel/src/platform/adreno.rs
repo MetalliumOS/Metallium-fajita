@@ -867,7 +867,7 @@ fn stage4b() -> Result<(), &'static str> {
 
 /// A secure-monitor call, standard convention (`qcom_scm_call`, ARM64 SMCCC): function id from service and command, `arginfo` in x1, up to 4 arguments
 /// in x2..x5. Returns (error, results 1..3); a call the monitor interrupted (error 1) is repeated.
-fn scm(svc: u64, cmd: u64, arginfo: u64, args: [u64; 4]) -> (i64, [u64; 3]) {
+pub(super) fn scm(svc: u64, cmd: u64, arginfo: u64, args: [u64; 4]) -> (i64, [u64; 3]) {
     scm_with(0x4200_0000, svc, cmd, arginfo, args) // standard call, SMC64, owner SIP
 }
 
@@ -892,10 +892,10 @@ fn scm_with(base: u64, svc: u64, cmd: u64, arginfo: u64, args: [u64; 4]) -> (i64
 }
 
 const PAS_ID_GPU: u64 = 13;
-const SVC_PIL: u64 = 2;
+pub(super) const SVC_PIL: u64 = 2;
 /// DRAM the kernel does not manage and the firmware has not reserved (0x97D0_0000..0x9D40_0000 is free), reached through the device-mapped window
 /// (so nothing caches or speculates into it): the buffer the secure side protects while it checks the image's metadata.
-const SCM_BUF: u64 = 0x9800_0000;
+pub(super) const SCM_BUF: u64 = 0x9800_0000;
 /// The phone's GPU region (`/reserved-memory/gpu_region@0x8c415000`, 8 KiB, no-map): where the zap shader's code is loaded.
 const ZAP_REGION: u64 = 0x8C41_5000;
 

@@ -67,6 +67,31 @@ if [ "${FAJITA_GPU_PROBE:-0}" != 0 ] || [ "${FAJITA_GPU3D:-0}" != 0 ]; then
     else echo "FAJITA_GPU_PROBE=1 needs the zap shader: set ZAP_FW=<a630_zap.mbn>" >&2; exit 1; fi
 fi
 
+# The audio DSP's firmware (the phone's own: adb root; adb pull /vendor/firmware_mnt/image/adsp.mdt and adsp.b00..b13 into one directory): the split files are
+# joined into one ELF (each segment file at its program header's file offset, as the kernel's loader expects), only with FAJITA_ADSP_START=1.
+ADSP_BIN="$STAGE/kernel/src/platform/adsp.elf"
+: > "$ADSP_BIN"
+if [ "${FAJITA_ADSP_START:-0}" != 0 ]; then
+    [ -f "${FAJITA_ADSP_FW:-}/adsp.mdt" ] || { echo "FAJITA_ADSP_START=1 needs FAJITA_ADSP_FW=<directory with adsp.mdt and adsp.b00..>" >&2; exit 1; }
+    python3 - "$FAJITA_ADSP_FW" "$ADSP_BIN" <<'PY'
+import struct, sys
+d, out = sys.argv[1], sys.argv[2]
+mdt = open(d + "/adsp.mdt", "rb").read()
+phoff, = struct.unpack_from("<I", mdt, 28)
+phentsize, phnum = struct.unpack_from("<HH", mdt, 42)
+img = bytearray()
+for i in range(phnum):
+    t, off, va, pa, fs, ms, fl, al = struct.unpack_from("<8I", mdt, phoff + i * phentsize)
+    if fs == 0:
+        continue
+    seg = open(d + "/adsp.b%02d" % i, "rb").read()
+    assert len(seg) == fs, (i, len(seg), fs)
+    img.extend(b"\0" * (off + fs - len(img)))
+    img[off:off + fs] = seg
+open(out, "wb").write(img)
+PY
+fi
+
 # the link address: exactly the expected occurrences, or the general tree changed and this script must be looked at
 patch() { # patch <file> <from> <to> <count>
     local n
@@ -76,6 +101,8 @@ patch() { # patch <file> <from> <to> <count>
 }
 patch "$STAGE/kernel/src/boot.S" '#0x4008, lsl #16' '#0xC008, lsl #16' 2
 patch "$STAGE/kernel/linker.ld" '0x40080000' '0xC0080000' 3
+# the kernel maps its image with one 4 KiB table per 2 MiB block (8 hold up to 12 MiB); the audio DSP firmware makes the image 13 MB: 16 tables then
+[ "${FAJITA_ADSP_START:-0}" = 0 ] || patch "$STAGE/kernel/src/mmu.rs" 'pub const KERNEL_L3_N: usize = 8;' 'pub const KERNEL_L3_N: usize = 16;' 1
 # FAJITA_NOKASLR=1 (debug): the kernel stays where the boot loader put it instead of moving to a random place in RAM (to find out whether a placement can reset the phone).
 # FAJITA_KASLR_AT=0x<address> (debug): the kernel always moves to that address (a page-aligned one inside RAM where the image fits).
 [ -z "${FAJITA_KASLR_AT:-}" ] || patch "$STAGE/kernel/src/kaslr.rs" 'let at = LINK_BASE + rng.below(n) as usize \* PAGE;' "let at = ${FAJITA_KASLR_AT}usize;" 1
@@ -223,7 +250,10 @@ fi
 
 # boot image header version 0 (kernel + appended tree + ramdisk), 4 KiB pages, the offsets LineageOS uses for this phone. The OS version and
 # patch level only matter to the keymaster; they are set to the installed LineageOS's so ABL has nothing to complain about.
-mkbootimg --header_version 0 --pagesize 4096 --base 0x00000000 --kernel_offset 0x00008000 --ramdisk_offset 0x01000000 --tags_offset 0x00000100 \
+# (the ramdisk sits 16 MiB above the kernel; the audio DSP firmware makes the kernel 13 MB plus its .bss, which then runs into it: 32 MiB then)
+RAMDISK_OFFSET=0x01000000
+[ "${FAJITA_ADSP_START:-0}" = 0 ] || RAMDISK_OFFSET=0x02000000
+mkbootimg --header_version 0 --pagesize 4096 --base 0x00000000 --kernel_offset 0x00008000 --ramdisk_offset "$RAMDISK_OFFSET" --tags_offset 0x00000100 \
     --os_version 15.0.0 --os_patch_level 2025-05 --cmdline "metallium" \
     --kernel "$OUT/Image.gz-dtb" --ramdisk "$DISK" -o "$OUT/boot.img"
 ls -l "$OUT/boot.img"

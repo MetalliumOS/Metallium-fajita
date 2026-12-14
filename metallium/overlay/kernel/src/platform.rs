@@ -18,6 +18,8 @@ pub mod fbcon;
 pub mod fdt;
 pub mod font5x9; // (copied from the general tree's libs/metallium-gfx/src/font.rs by scripts/build-metallium.sh)
 pub mod dsi;
+pub mod smem;
+pub mod adsp;
 pub mod gauge;
 pub mod geni;
 pub mod mdp;
@@ -527,6 +529,14 @@ pub fn init_devices() {
     // (debug builds: FAJITA_DSI_SURVEY=1 prints the display's DSI host registers, read only; see dsi.rs)
     if option_env!("FAJITA_DSI_SURVEY").is_some() {
         dsi::survey();
+    }
+    // (debug builds: FAJITA_SMEM_SURVEY=1 prints the shared-memory tables the firmware made, read only; see smem.rs)
+    if option_env!("FAJITA_SMEM_SURVEY").is_some() {
+        smem::survey();
+    }
+    // (debug builds: FAJITA_ADSP_START=1 loads the audio DSP's firmware (FAJITA_ADSP_FW=<directory> at build time) and starts it, see adsp.rs)
+    if option_env!("FAJITA_ADSP_START").is_some() {
+        adsp::start_and_watch();
     }
     // (debug builds: FAJITA_DSI_BRIGHT=<levels> sets the panel's brightness through the DSI host, see dsi.rs)
     if let Some(list) = option_env!("FAJITA_DSI_BRIGHT") {
