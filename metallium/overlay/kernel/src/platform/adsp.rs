@@ -371,6 +371,24 @@ fn cmd_name(c: u16) -> &'static str {
     }
 }
 
+/// One APR packet with no payload to service 3 (the DSP's core service) as TX_DATA in the DSP's intent `iid` of our channel `lcid`.
+fn apr_send(g: &Glink, lcid: u16, iid: u32, opcode: u32) {
+    let mut p = [0u8; 20];
+    p[..2].copy_from_slice(&0x0250u16.to_le_bytes()); // sequenced command, header 20 bytes / 4, version 0
+    p[2..4].copy_from_slice(&20u16.to_le_bytes());
+    p[4] = 3; // source service: core
+    p[5] = 5; // source domain: apps
+    p[8] = 3; // destination service: core
+    p[9] = 4; // destination domain: audio DSP
+    p[16..20].copy_from_slice(&opcode.to_le_bytes());
+    let mut d = [0u8; 8 + 24];
+    d[..4].copy_from_slice(&20u32.to_le_bytes()); // chunk size
+    d[4..8].copy_from_slice(&0u32.to_le_bytes()); // left size
+    d[8..28].copy_from_slice(&p);
+    crate::kprintln!("[apr] send opcode {opcode:#x} in intent {iid}");
+    g.cmd(9, lcid, iid, &d[..28]);
+}
+
 fn glink_observe() {
     let (Some(desc), Some(rx)) = (find_item(GLINK_DESC), find_item(GLINK_RX)) else {
         crate::kprintln!("[glink] the DSP has not published its descriptor and FIFO");
@@ -390,6 +408,14 @@ fn glink_observe() {
     g.cmd(0, 1, GLINK_FEATURES, &[]); // VERSION 1
     crate::kprintln!("[glink] VERSION sent");
     let mut next_lcid = 3u16;
+    // channel bookkeeping: remote id -> our id (the channel's name kept for the APR one)
+    let mut lcid_of = [0u16; 16];
+    let mut apr: Option<(u16, u16)> = None; // (our id, their id) of apr_audio_svc
+    let mut apr_open = false;
+    let mut apr_intent: Option<u32> = None; // an intent the DSP gave us for sending
+    let mut sent = 0u32;
+    let mut next_iid = 1u32;
+    let mut last_req = 0u64;
     let t0 = micros();
     while micros() - t0 < 6_000_000 {
         let n = g.avail();
@@ -417,6 +443,12 @@ fn glink_observe() {
                 let nm = core::str::from_utf8(&name[..l.saturating_sub(1)]).unwrap_or("?");
                 crate::kprintln!("[glink] rx OPEN rcid {p1} \"{nm}\"");
                 used = 8 + ((len as u32 + 7) & !7);
+                if (p1 as usize) < 16 {
+                    lcid_of[p1 as usize] = next_lcid;
+                }
+                if nm == "apr_audio_svc" {
+                    apr = Some((next_lcid, p1));
+                }
                 g.cmd(4, p1, 0, &[]); // OPEN_ACK for their id
                 let mut data = [0u8; 32];
                 data[..l].copy_from_slice(&name[..l]);
@@ -424,11 +456,30 @@ fn glink_observe() {
                 crate::kprintln!("[glink]   acknowledged, opened ours as {next_lcid}");
                 next_lcid += 1;
             }
-            4 => crate::kprintln!("[glink] rx OPEN_ACK lcid {p1}"),
+            4 => {
+                crate::kprintln!("[glink] rx OPEN_ACK lcid {p1}");
+                // our receive intents: four buffers of 1024 bytes the DSP may send into
+                if apr.is_some_and(|(l, _)| l == p1) {
+                    apr_open = true;
+                    for _ in 0..4 {
+                        let mut d = [0u8; 8];
+                        d[..4].copy_from_slice(&1024u32.to_le_bytes());
+                        d[4..].copy_from_slice(&next_iid.to_le_bytes());
+                        g.cmd(5, p1, 1, &d);
+                        next_iid += 1;
+                    }
+                }
+            }
             5 => {
                 let mut w = [0u8; 8];
                 g.peek(&mut w, 8);
-                crate::kprintln!("[glink] rx INTENT cid {p1} count {p2} size {} id {}", u32::from_le_bytes([w[0], w[1], w[2], w[3]]), u32::from_le_bytes([w[4], w[5], w[6], w[7]]));
+                let (isz, iid) = (u32::from_le_bytes([w[0], w[1], w[2], w[3]]), u32::from_le_bytes([w[4], w[5], w[6], w[7]]));
+                if apr.is_some_and(|(_, r)| r == p1) {
+                    crate::kprintln!("[glink] rx INTENT cid {p1} (apr) size {isz} id {iid}");
+                    apr_intent.get_or_insert(iid);
+                } else if false {
+                    crate::kprintln!("[glink] rx INTENT cid {p1} count {p2} size {isz} id {iid}");
+                }
                 used = 8 + 8 * p2.max(1);
             }
             9 | 12 => {
@@ -436,11 +487,39 @@ fn glink_observe() {
                 g.peek(&mut w, 8);
                 let (chunk, left) = (u32::from_le_bytes([w[0], w[1], w[2], w[3]]), u32::from_le_bytes([w[4], w[5], w[6], w[7]]));
                 crate::kprintln!("[glink] rx {} cid {p1} intent {p2} chunk {chunk} left {left}", cmd_name(c));
+                let mut buf = [0u8; 64];
+                let l = (chunk as usize).min(64);
+                g.peek(&mut buf[..l], 16);
+                crate::kprintln!("[apr]   {:02x?}", &buf[..l]);
+                if (p1 as usize) < 16 && lcid_of[p1 as usize] != 0 {
+                    g.cmd(6, lcid_of[p1 as usize], p2, &[]); // RX_DONE: the intent is free again
+                }
                 used = 16 + chunk;
+            }
+            7 => {
+                // RX_INTENT_REQ: the DSP wants a receive buffer of p2 bytes from us; refuse (RX_INTENT_REQ_ACK, not granted)
+                crate::kprintln!("[glink] rx RX_INTENT_REQ cid {p1} size {p2}");
+                if (p1 as usize) < 16 && lcid_of[p1 as usize] != 0 {
+                    g.cmd(8, lcid_of[p1 as usize], 0, &[]);
+                }
             }
             _ => crate::kprintln!("[glink] rx {} ({c}) {p1} {p2:#x}", cmd_name(c)),
         }
         g.advance((used + 7) & !7);
+        if let (Some((lcid, _)), true) = (apr, apr_open) {
+            if sent == 0 && micros() - last_req > 1_000_000 {
+                // no intent to send into yet: ask the DSP for one (RX_INTENT_REQ, size in param2), as Linux does before the first send
+                last_req = micros();
+                crate::kprintln!("[glink] request an intent on {lcid}");
+                g.cmd(7, lcid, 64, &[]);
+            }
+            if let (0, Some(iid)) = (sent, apr_intent) {
+                // APR packet to the DSP's core service: header (20 bytes) with no payload; opcode AVCS_CMD_ADSP_EVENT_GET_STATE
+                sent = 1;
+                apr_send(&g, lcid, iid, 0x0001_290C);
+                apr_intent = None; // an intent serves one message (the DSP offers more)
+            }
+        }
     }
     crate::kprintln!("[glink] done: descriptor {:x?}", [rd(desc), rd(desc + 4), rd(desc + 8), rd(desc + 12)]);
 }
