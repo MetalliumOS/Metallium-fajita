@@ -19,6 +19,7 @@ pub mod fdt;
 pub mod font5x9; // (copied from the general tree's libs/metallium-gfx/src/font.rs by scripts/build-metallium.sh)
 pub mod dsi;
 pub mod smem;
+pub mod amp;
 pub mod adsp;
 pub mod gauge;
 pub mod geni;
@@ -529,6 +530,10 @@ pub fn init_devices() {
     // (debug builds: FAJITA_DSI_SURVEY=1 prints the display's DSI host registers, read only; see dsi.rs)
     if option_env!("FAJITA_DSI_SURVEY").is_some() {
         dsi::survey();
+    }
+    // (debug builds: FAJITA_AMP_SURVEY=1 reads the loudspeaker amplifier's identification over I2C, see amp.rs)
+    if option_env!("FAJITA_AMP_SURVEY").is_some() {
+        amp::survey();
     }
     // (debug builds: FAJITA_SMEM_SURVEY=1 prints the shared-memory tables the firmware made, read only; see smem.rs)
     if option_env!("FAJITA_SMEM_SURVEY").is_some() {
