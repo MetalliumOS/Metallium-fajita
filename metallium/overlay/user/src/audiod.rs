@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! The OnePlus 6T's audio service (role 20): the loudspeaker. It drains the general tree's audio ring (`audio.rs`: 48 kHz, 16 bit, two channels, a frame is left | right << 16)
 //! into the audio DSP's playback stream and drives the amplifier, as a confined user task like every other driver here. The pieces:
-//!  * `audiod/dsp.rs`: the shared memory the DSP publishes, SMP2P, GLINK and APR (the DSP's packet protocol for its audio services);
+//!  * `metallium-qcom` (its own repository): shared memory, SMP2P, GLINK and APR; `audiod/mem.rs` gives it the windows the kernel mapped;
 //!  * this file: the DSP's audio front end (AFE: the bit clock and the quaternary MI2S port), its device and stream managers (ADM: the copp, ASM: the playback stream),
 //!    the `Speaker` that implements the audio stack's `Output` (`Metallium-audio`, which knows nothing of this device), and the service loop;
 //!  * `audiod/tfa9894.rs`, `audiod/amp.rs`: the smart amplifier, its bus (`../i2c.rs`) and its protection DSP.
@@ -9,14 +9,15 @@
 //! secure-monitor calls). Linux `sound/soc/qcom/qdsp6/` (`q6afe.c`, `q6adm.c`, `q6asm.c`), `sound/soc/qcom/sdm845.c`.
 //! The DSP can only read memory it is allowed to through its own SMMU, which nobody has set up: the sample buffers live in an item of the shared-memory partition.
 mod amp;
-mod dsp;
+mod mem;
 mod tfa9894;
 
 use crate::audio::*;
 use crate::*;
 use core::ptr::read_volatile;
 use core::sync::atomic::{fence, Ordering};
-use dsp::*;
+use mem::{write_bytes, zero};
+use metallium_qcom::*;
 
 const SVC_EP: u64 = 0;
 const SVC_SE: u64 = 1;
@@ -429,7 +430,7 @@ pub fn audiod() -> ! {
         println!("[audio] mapping failed");
         exit(1)
     }
-    dsp::map(va(SMEM_VA), va(MAILBOX_VA), va(MUTEX_VA));
+    mem::map(va(SMEM_VA), va(MAILBOX_VA), va(MUTEX_VA));
     let ring = va(RING_VA);
     // a restarted service must not trust what a crashed predecessor left
     cset(ring, C_STATE, 0);

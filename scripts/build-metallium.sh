@@ -177,6 +177,9 @@ fi
 # the audio stack (Metallium-audio, next to this repository, or METALLIUM_AUDIO=<checkout>): the audio service (user/src/audiod.rs) implements its `Output`
 AUDIO_DIR="$(cd "${METALLIUM_AUDIO:-$(dirname "$0")/../../Metallium-audio}" 2>/dev/null && pwd)" || { echo "the audio stack is missing: check out Metallium-audio next to this repository or set METALLIUM_AUDIO=<checkout>" >&2; exit 1; }
 sed -i "/^metallium-driver-rt = /a metallium-audio = { path = \"$AUDIO_DIR\" }" "$STAGE/user/Cargo.toml"
+# the Qualcomm remote-processor protocols (Metallium-qcom, next to this repository, or METALLIUM_QCOM=<checkout>)
+QCOM_DIR="$(cd "${METALLIUM_QCOM:-$(dirname "$0")/../../Metallium-qcom}" 2>/dev/null && pwd)" || { echo "the Qualcomm stack is missing: check out Metallium-qcom next to this repository or set METALLIUM_QCOM=<checkout>" >&2; exit 1; }
+sed -i "/^metallium-driver-rt = /a metallium-qcom = { path = \"$QCOM_DIR\" }" "$STAGE/user/Cargo.toml"
 [ -n "${METALLIUM_ENTROPY:-}" ] && sed -i "s#path = \"[^\"]*/Metallium-entropy#path = \"$(cd "$METALLIUM_ENTROPY" && pwd)#" "$STAGE/user/Cargo.toml"
 
 # The greeter (GREETER=<a Metallium-greeter checkout>, as `make ... GREETER=` in the general tree): built here, for the OS target, with the general
