@@ -431,6 +431,19 @@ pub fn map_devices(l1: &mut [u64; 512]) {
     l1[LOW_WINDOW_VA >> 30] = LOW_WINDOW_PA as u64 | crate::mmu::DEVICE_BLOCK;
 }
 
+/// The screen's backlight (POWER op 3): the panel takes its brightness as a DCS command through the DSI host (`dsi.rs`). 0..=100 percent maps to the panel's 8..=1023 on a
+/// curve (the square: a linear slider is far too bright in the lower half), and never to black: the lowest level still shows the screen.
+pub fn set_backlight(percent: u32) -> bool {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if BUSY.swap(true, Relaxed) {
+        return true; // (another request is being sent: this one is dropped, the slider sends the next value in a moment)
+    }
+    let p = percent.min(100);
+    let ok = dsi::set_brightness((8 + p * p * 1015 / 10_000) as u16).is_ok();
+    BUSY.store(false, Relaxed);
+    ok
+}
+
 pub fn psci_power(reset: bool) {
     <Psci as crate::hal::PowerControl>::power(reset)
 }
@@ -514,6 +527,10 @@ pub fn init_devices() {
     // (debug builds: FAJITA_DSI_SURVEY=1 prints the display's DSI host registers, read only; see dsi.rs)
     if option_env!("FAJITA_DSI_SURVEY").is_some() {
         dsi::survey();
+    }
+    // (debug builds: FAJITA_DSI_BRIGHT=<levels> sets the panel's brightness through the DSI host, see dsi.rs)
+    if let Some(list) = option_env!("FAJITA_DSI_BRIGHT") {
+        dsi::brightness_test(list);
     }
     // (debug builds: FAJITA_GPU_PROBE=1 runs stage 1 of the GPU driver: power, clocks, GMU register read-back; see adreno.rs)
     if option_env!("FAJITA_GPU_PROBE").is_some() {
