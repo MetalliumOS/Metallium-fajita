@@ -292,6 +292,159 @@ fn smp2p_handshake() {
     }
 }
 
+// ---- GLINK over shared memory (Linux `drivers/rpmsg/qcom_glink_smem.c`, `qcom_glink_native.c`) -----------------------------------------------------
+//
+// Item 478 (32 bytes, the DSP allocates it): [0] our TX tail, [1] our TX head, [2] our RX tail, [3] our RX head (the DSP's). Item 479 (we allocate it, 16 KiB) is the
+// FIFO we send in, item 480 (the DSP's, 16 KiB) the one we read. A message is an 8-byte header (cmd u16, param1 u16, param2 u32) and its payload, padded to 8 bytes;
+// the mailbox bit 8 tells the DSP to look. This first version only talks enough to see what the DSP offers: it answers the version exchange, acknowledges and
+// mirrors a channel the DSP opens, and logs everything else.
+const GLINK_DESC: usize = 478;
+const GLINK_TX: usize = 479;
+const GLINK_RX: usize = 480;
+const FIFO_LEN: u32 = 0x4000;
+const GLINK_FEATURES: u32 = 1; // GLINK_FEATURE_INTENT_REUSE
+
+struct Glink {
+    desc: u64,
+    tx: u64,
+    rx: u64,
+}
+
+impl Glink {
+    fn avail(&self) -> u32 {
+        let (head, tail) = (rd(self.desc + 12), rd(self.desc + 8));
+        if head < tail { FIFO_LEN - tail + head } else { head - tail }
+    }
+
+    fn peek(&self, out: &mut [u8], offset: u32) {
+        let mut at = rd(self.desc + 8) + offset;
+        for b in out.iter_mut() {
+            if at >= FIFO_LEN {
+                at -= FIFO_LEN;
+            }
+            // SAFETY: inside the 16 KiB receive FIFO (the offsets are taken modulo its length), device window, byte access.
+            *b = unsafe { core::ptr::read_volatile(low_ptr(self.rx + at as u64) as *const u8) };
+            at += 1;
+        }
+    }
+
+    fn advance(&self, n: u32) {
+        let mut tail = rd(self.desc + 8) + n;
+        if tail >= FIFO_LEN {
+            tail -= FIFO_LEN;
+        }
+        wr(self.desc + 8, tail);
+    }
+
+    fn send(&self, hdr: [u8; 8], data: &[u8]) {
+        let mut head = rd(self.desc + 4);
+        for &b in hdr.iter().chain(data) {
+            // SAFETY: inside the 16 KiB transmit FIFO we allocated, device window, byte access; the DSP's read side is limited by the head word written last.
+            unsafe { core::ptr::write_volatile(low_ptr(self.tx + head as u64) as *mut u8, b) };
+            head += 1;
+            if head >= FIFO_LEN {
+                head -= FIFO_LEN;
+            }
+        }
+        head = (head + 7) & !7;
+        if head >= FIFO_LEN {
+            head -= FIFO_LEN;
+        }
+        wr(self.desc + 4, head);
+        wr(MAILBOX, 1 << 8);
+    }
+
+    fn cmd(&self, cmd: u16, p1: u16, p2: u32, data: &[u8]) {
+        let mut h = [0u8; 8];
+        h[..2].copy_from_slice(&cmd.to_le_bytes());
+        h[2..4].copy_from_slice(&p1.to_le_bytes());
+        h[4..].copy_from_slice(&p2.to_le_bytes());
+        self.send(h, data);
+    }
+}
+
+fn cmd_name(c: u16) -> &'static str {
+    match c {
+        0 => "VERSION", 1 => "VERSION_ACK", 2 => "OPEN", 3 => "CLOSE", 4 => "OPEN_ACK", 5 => "INTENT", 6 => "RX_DONE", 7 => "RX_INTENT_REQ",
+        8 => "RX_INTENT_REQ_ACK", 9 => "TX_DATA", 11 => "CLOSE_ACK", 12 => "TX_DATA_CONT", 13 => "READ_NOTIF", 14 => "RX_DONE_W_REUSE", 15 => "SIGNALS",
+        _ => "?",
+    }
+}
+
+fn glink_observe() {
+    let (Some(desc), Some(rx)) = (find_item(GLINK_DESC), find_item(GLINK_RX)) else {
+        crate::kprintln!("[glink] the DSP has not published its descriptor and FIFO");
+        return;
+    };
+    let tx = match alloc_item(GLINK_TX, FIFO_LEN as u64) {
+        Ok(a) => a,
+        Err(e) => {
+            crate::kprintln!("[glink] cannot allocate the transmit FIFO: {e}");
+            return;
+        }
+    };
+    let g = Glink { desc, tx, rx };
+    crate::kprintln!("[glink] descriptor {:x?}, we send in {tx:#x}, read {rx:#x}", [rd(desc), rd(desc + 4), rd(desc + 8), rd(desc + 12)]);
+    wr(desc + 8, rd(desc + 8)); // (our receive tail stays where the DSP left it: it may have written before we came)
+    wr(desc + 4, 0); // our transmit head
+    g.cmd(0, 1, GLINK_FEATURES, &[]); // VERSION 1
+    crate::kprintln!("[glink] VERSION sent");
+    let mut next_lcid = 3u16;
+    let t0 = micros();
+    while micros() - t0 < 6_000_000 {
+        let n = g.avail();
+        if n < 8 {
+            continue;
+        }
+        let mut h = [0u8; 8];
+        g.peek(&mut h, 0);
+        let (c, p1, p2) = (u16::from_le_bytes([h[0], h[1]]), u16::from_le_bytes([h[2], h[3]]), u32::from_le_bytes([h[4], h[5], h[6], h[7]]));
+        let mut used = 8u32;
+        match c {
+            0 => {
+                crate::kprintln!("[glink] rx VERSION {p1} features {p2:#x}");
+                g.cmd(1, 1, GLINK_FEATURES & p2, &[]);
+            }
+            1 => crate::kprintln!("[glink] rx VERSION_ACK {p1} features {p2:#x}"),
+            2 => {
+                let len = p2 as usize; // name length incl. NUL
+                let mut name = [0u8; 32];
+                let l = len.min(32);
+                if n < 8 + ((len as u32 + 7) & !7) {
+                    continue;
+                }
+                g.peek(&mut name[..l], 8);
+                let nm = core::str::from_utf8(&name[..l.saturating_sub(1)]).unwrap_or("?");
+                crate::kprintln!("[glink] rx OPEN rcid {p1} \"{nm}\"");
+                used = 8 + ((len as u32 + 7) & !7);
+                g.cmd(4, p1, 0, &[]); // OPEN_ACK for their id
+                let mut data = [0u8; 32];
+                data[..l].copy_from_slice(&name[..l]);
+                g.cmd(2, next_lcid, len as u32, &data[..((len + 7) & !7).min(32)]); // and our own OPEN of the same name
+                crate::kprintln!("[glink]   acknowledged, opened ours as {next_lcid}");
+                next_lcid += 1;
+            }
+            4 => crate::kprintln!("[glink] rx OPEN_ACK lcid {p1}"),
+            5 => {
+                let mut w = [0u8; 8];
+                g.peek(&mut w, 8);
+                crate::kprintln!("[glink] rx INTENT cid {p1} count {p2} size {} id {}", u32::from_le_bytes([w[0], w[1], w[2], w[3]]), u32::from_le_bytes([w[4], w[5], w[6], w[7]]));
+                used = 8 + 8 * p2.max(1);
+            }
+            9 | 12 => {
+                let mut w = [0u8; 8];
+                g.peek(&mut w, 8);
+                let (chunk, left) = (u32::from_le_bytes([w[0], w[1], w[2], w[3]]), u32::from_le_bytes([w[4], w[5], w[6], w[7]]));
+                crate::kprintln!("[glink] rx {} cid {p1} intent {p2} chunk {chunk} left {left}", cmd_name(c));
+                used = 16 + chunk;
+            }
+            _ => crate::kprintln!("[glink] rx {} ({c}) {p1} {p2:#x}", cmd_name(c)),
+        }
+        g.advance((used + 7) & !7);
+    }
+    crate::kprintln!("[glink] done: descriptor {:x?}", [rd(desc), rd(desc + 4), rd(desc + 8), rd(desc + 12)]);
+}
+
 /// Start the DSP, then for 10 s watch its shared-memory partition (read only) for the entries it publishes.
 pub fn start_and_watch() {
     if let Err(e) = start() {
@@ -310,4 +463,5 @@ pub fn start_and_watch() {
     }
     super::smem::items(SMEM_PART_ADSP, 0x30000, last as usize);
     smp2p_handshake();
+    glink_observe();
 }
