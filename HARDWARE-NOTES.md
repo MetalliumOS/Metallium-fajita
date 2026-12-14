@@ -114,3 +114,4 @@ Nothing is reserved at or above 0xC000_0000: Metallium manages 0xC000_0000..0x1_
 - **The backlight is the display driver's** (2026-12-14): `user/src/gpu/dsi.rs` sends the DCS brightness command (kernel objects: DSI controller 0's registers and the packet page); the desktop's screen task asks with `GPU_BACKLIGHT`. The kernel's DSI survey and brightness test are gone.
 
 - **The power service** (2026-12-14, role 24, `user/src/powerd.rs`): clocks serial engine 4 and sets the amplifier bus and MI2S pins for the audio service, through windows on two clock-controller pages and six pin pages. Phone test: same tone, same amplifier states.
+- **Touchscreen and gauge power-up moved to the power service** (2026-12-14): the input task asks for engines 10 and 12 and the pin groups; the kernel only switches the supplies. Phone test: RMI4 ready, gauge reads 100 %/4339 mV. (A finger on the glass was not tested.)

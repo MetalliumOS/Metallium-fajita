@@ -461,8 +461,29 @@ impl Touch {
 
 /// Called once by the input driver: whether this machine has the touchscreen's objects. (The chip itself may answer later: `poll` keeps
 /// trying, so the input driver, and with it the greeter's question "is there a pointer", is up either way.)
+/// The clocks of the gauge's and the touchscreen's serial engines and the pins of their buses and of the touchscreen's interrupt, from the platform power service (role 24).
+/// (The supplies are still the kernel's, `kernel/src/platform/touch.rs`: they come on at boot, long before.)
+fn power_up() -> Result<(), &'static str> {
+    use crate::powerd::*;
+    const SLOT_POWERD: u64 = 18;
+    // the engines' CLK_SEL registers: the object starts at serial engine 10, the touchscreen's engine 12 is 0x8000 above
+    for (engine, off) in [(ENGINE_GAUGE, 0usize), (ENGINE_TOUCH, 0x8000)] {
+        let level = ask(SLOT_POWERD, OP_ENGINE_CLOCK, engine).map_err(|_| "the power service would not clock a serial engine")?;
+        // SAFETY: SE_GENI_CLK_SEL (0x7C) of the engine at `off` in the window mapped at SE_H (device memory), now clocked; aligned.
+        unsafe { write_volatile((va(SE_H) + off + 0x7C) as *mut u32, level as u32) };
+    }
+    for g in [GROUP_GAUGE_I2C, GROUP_TOUCH_I2C, GROUP_TOUCH_IRQ] {
+        ask(SLOT_POWERD, OP_PIN_GROUP, g).map_err(|_| "the power service would not set the pins")?;
+    }
+    Ok(())
+}
+
 pub fn init() -> bool {
     if mem_map(SLOT_SE, SE_H, true) != 0 || mem_map(SLOT_PIN, PIN_H, true) != 0 {
+        return false;
+    }
+    if let Err(e) = power_up() {
+        println!("[touch] not powered: {e}");
         return false;
     }
     let mut t = Touch {

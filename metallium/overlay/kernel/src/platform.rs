@@ -508,13 +508,8 @@ pub fn init_devices() {
         kprintln!("[touch] debug build: not powered (FAJITA_NO_TOUCH)");
     }
     match if skip { Err("skipped") } else { touch::power_on() } {
-        Ok(()) => kprintln!("[touch] powered: I2C engine 12 clocked, pins set, 1.8 V and 2.8 V on"),
+        Ok(()) => kprintln!("[touch] powered: 1.8 V and 2.8 V on (clocks and pins: the power service)"),
         Err(e) => kprintln!("[touch] not powered: {e} (the input driver still starts; it retries the chip)"),
-    }
-    // the battery gauge's I2C engine (it does not depend on the touchscreen's rails)
-    match gauge::power_on() {
-        Ok(()) => {}
-        Err(e) => kprintln!("[gauge] not powered: {e}"),
     }
     // The loudspeaker (FAJITA_ADSP_START=1 at build time; FAJITA_ADSP_FW=<directory> has the DSP's firmware): its clocks and pins here, the rest is the audio service (role 20)
     if option_env!("FAJITA_ADSP_START").is_some() {
@@ -610,11 +605,15 @@ pub const OBJ_SPMI_OBS: u16 = 63;
 /// (slot 19; 32 MiB into the region, far behind the scanned-out buffers). From the general tree's free object numbers.
 pub const OBJ_DSI: u16 = 46;
 /// The platform power service's (role 24) windows, from the general tree's network objects' numbers 32..35 (this phone has no network driver yet; the numbering space needs a wider platform range before it does): the clock controller's page with serial engine 4's branches and clock root (slot 1),
-/// its page with the branch vote register (slot 2), the four pins of the quaternary MI2S port (slot 3) and the two of the amplifier's I2C bus (slot 4); the endpoint is slot 0.
+/// its page with the branch vote register (slot 2), pins 49..=61 of the north tile (slot 3: the touchscreen's, the gauge's and the quaternary MI2S port's), the two pins of the amplifier's
+/// I2C bus (slot 4), the clock controller's page with wrapper 1's branches and serial engines 2 and 4's clock roots (slot 5), pin 99 (slot 7) and the touchscreen's interrupt pin 125
+/// (slot 8, `OBJ_TOUCH_PIN`); the endpoint is slot 0.
 pub const OBJ_PWR_GCC_SE4: u16 = 32;
 pub const OBJ_PWR_GCC_VOTE: u16 = 33;
-pub const OBJ_PWR_PINS_MI2S: u16 = 34;
+pub const OBJ_PWR_PINS_NORTH: u16 = 34;
 pub const OBJ_PWR_PINS_I2C: u16 = 35;
+pub const OBJ_PWR_GCC_QUP1: u16 = 36;
+pub const OBJ_PWR_PIN99: u16 = 37;
 pub const OBJ_DSI_PKT: u16 = 47;
 pub const DSI0: usize = 0x0AE9_4000;
 pub const DSI_PKT_OFF: usize = 0x200_0000;
@@ -658,8 +657,11 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
         grant(0, Kind::Endpoint, crate::ipc::EP_POWERD, R_RECV);
         grant(1, Kind::Memory, OBJ_PWR_GCC_SE4, R_MAP | R_WRITE | R_INFO);
         grant(2, Kind::Memory, OBJ_PWR_GCC_VOTE, R_MAP | R_WRITE | R_INFO);
-        grant(3, Kind::Memory, OBJ_PWR_PINS_MI2S, R_MAP | R_WRITE | R_INFO);
+        grant(3, Kind::Memory, OBJ_PWR_PINS_NORTH, R_MAP | R_WRITE | R_INFO);
         grant(4, Kind::Memory, OBJ_PWR_PINS_I2C, R_MAP | R_WRITE | R_INFO);
+        grant(5, Kind::Memory, OBJ_PWR_GCC_QUP1, R_MAP | R_WRITE | R_INFO);
+        grant(7, Kind::Memory, OBJ_PWR_PIN99, R_MAP | R_WRITE | R_INFO);
+        grant(8, Kind::Memory, OBJ_TOUCH_PIN, R_MAP | R_WRITE | R_INFO);
     }
     if role == 20 {
         grant(6, Kind::Endpoint, crate::ipc::EP_POWERD, R_SEND); // the power service
@@ -671,6 +673,7 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
         grant(5, Kind::Memory, OBJ_AUDIO_RING, R_MAP | R_WRITE | R_INFO);
     }
     if role == 14 {
+        grant(18, Kind::Endpoint, crate::ipc::EP_POWERD, R_SEND); // the power service
         grant(12, Kind::Memory, OBJ_TOUCH_I2C, R_MAP | R_WRITE | R_INFO);
         grant(13, Kind::Memory, OBJ_TOUCH_PIN, R_MAP | R_WRITE | R_INFO);
         grant(16, Kind::Memory, OBJ_SPMI_CORE, R_MAP | R_WRITE | R_INFO);
@@ -768,7 +771,9 @@ pub fn probe_devices() {
     }
     set(OBJ_PWR_GCC_SE4, ObjKind::Mmio, 0x0010_0000 + 0x17000, 1, 0);
     set(OBJ_PWR_GCC_VOTE, ObjKind::Mmio, 0x0010_0000 + 0x52000, 1, 0);
-    set(OBJ_PWR_PINS_MI2S, ObjKind::Mmio, 0x0390_0000 + 0x1000 * 58, 4, 0);
+    set(OBJ_PWR_PINS_NORTH, ObjKind::Mmio, 0x0390_0000 + 0x1000 * 49, 13, 0);
+    set(OBJ_PWR_GCC_QUP1, ObjKind::Mmio, 0x0010_0000 + 0x18000, 1, 0);
+    set(OBJ_PWR_PIN99, ObjKind::Mmio, 0x0390_0000 + 0x1000 * 99, 1, 0);
     set(OBJ_PWR_PINS_I2C, ObjKind::Mmio, 0x03D0_0000 + 0x1000 * 89, 2, 0);
     set(OBJ_DSI, ObjKind::Mmio, DSI0, 1, 0);
     set(OBJ_DSI_PKT, ObjKind::Mmio, mdp::SPLASH_PA + DSI_PKT_OFF, 1, 0);

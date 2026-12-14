@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Power and wiring for the 6T's touchscreen (Synaptics S3706, RMI4 over I2C at address 0x20 on QUP serial engine 12), before its user-space
+//! Supplies for the 6T's touchscreen (Synaptics S3706, RMI4 over I2C at address 0x20 on QUP serial engine 12), before its user-space
 //! driver (`user/src/touch.rs`, in the input task) talks to it. From the phone's own tree and mainline `sdm845-oneplus-common.dtsi`:
 //!
 //! * `vdd` 2.8-3.0 V from PM8998 LDO 28 (an RPMh resource, `rpmh.rs`), `vio` 1.8 V from a switch enabled by TLMM GPIO 88;
@@ -53,41 +53,8 @@ fn wait_ms(ms: u64) {
     }
 }
 
-/// Everything the chip needs to answer on the bus. `Err` names the step that failed (later steps were not done).
+/// The chip's supplies (the clocks and pins are the power service's: `user/src/powerd.rs`). `Err` names the step that failed (later steps were not done).
 pub fn power_on() -> Result<(), &'static str> {
-    // the engine's clocks
-    w(GCC + GCC_BRANCH_VOTE_1, r(GCC + GCC_BRANCH_VOTE_1) | CLOCKS.iter().fold(0, |m, &(bit, _)| m | 1 << bit));
-    for &(_, branch) in CLOCKS.iter() {
-        if !(0..1_000_000).any(|_| r(GCC + branch) & 1 << 31 == 0) {
-            return Err("a serial-engine clock did not start");
-        }
-    }
-    // its clock root: 19.2 MHz from the crystal (CFG 0x1: source 0, divider 1), unless the boot firmware left it in DFS mode (then the engine
-    // picks its rate itself, from SE_GENI_CLK_SEL)
-    // (DFS: the levels are SE_PERF_DFSR(l) at CMD_RCGR + 0x1C + 4l, laid out like CFG_RCGR: divider 4:0, source 10:8, mode 13:12; 19.2 MHz is
-    // source 0 (the crystal), divider field 1, no M/N. The engine selects a level in its SE_GENI_CLK_SEL register, 0x7C.)
-    let level = if r(GCC + SE4_CMD_RCGR + 0x14) & 1 == 0 {
-        w(GCC + SE4_CMD_RCGR + 4, 0x1);
-        w(GCC + SE4_CMD_RCGR, r(GCC + SE4_CMD_RCGR) | 1);
-        if !(0..1_000_000).any(|_| r(GCC + SE4_CMD_RCGR) & 1 == 0) {
-            return Err("the serial engine's clock root did not update");
-        }
-        0
-    } else {
-        (0..8).find(|&l| {
-            let c = r(GCC + SE4_CMD_RCGR + 0x1C + 4 * l);
-            c & 0x1F == 1 && (c >> 8) & 7 == 0 && (c >> 12) & 3 == 0
-        }).ok_or("no 19.2 MHz level in the serial engine's clock table")?
-    };
-    // SAFETY: SE_GENI_CLK_SEL of serial engine 12 (I2C_SE, device block), now clocked (above); aligned volatile write.
-    unsafe { write_volatile((I2C_SE + 0x7C) as *mut u32, level as u32) };
-    crate::kprintln!("[touch] serial engine 12 clock: 19.2 MHz (DFS level {level})");
-    // pins: I2C on 49/50; 99 and 125 inputs with pull-up, 16 mA; 88 an output, high (the 1.8 V switch)
-    for n in [49, 50] {
-        w(pin(TLMM_NORTH, n), 1 << 2); // function qup12, 2 mA, no pull
-    }
-    w(pin(TLMM_NORTH, 99), 7 << 6 | 3);
-    w(pin(TLMM_EAST, 125), 7 << 6 | 3);
     // the supplies: vdd first (LDO 28 at 2.856 V, the bottom of its range in the tree), then vio
     let a = super::rpmh::ldo_on(b"ldoa28", 2856)?;
     crate::kprintln!("[touch] LDO 28 (RPMh {a:#x}) on at 2856 mV");

@@ -25,6 +25,7 @@ const SVC_SMEM: u64 = 2;
 const SVC_MAILBOX: u64 = 3;
 const SVC_MUTEX: u64 = 4;
 const SVC_RING: u64 = 5;
+const SLOT_POWERD: u64 = 6;
 const SE_VA: usize = 0x8020_0000;
 const MAILBOX_VA: usize = 0x8021_0000;
 const MUTEX_VA: usize = 0x8022_0000;
@@ -169,11 +170,11 @@ const I2S: q6::I2s = q6::I2s { port: QUAT_MI2S_RX, bit_clock_id: 0x106, data_lin
 /// The clock of serial engine 4 and the pins of the amplifier's bus and of the MI2S port, from the platform power service (role 24).
 fn power_up() -> Result<(), &'static str> {
     use crate::powerd::*;
-    let level = ask(OP_ENGINE_CLOCK, ENGINE_AMP).map_err(|_| "the power service would not clock the amplifier's bus")?;
+    let level = ask(SLOT_POWERD, OP_ENGINE_CLOCK, ENGINE_AMP).map_err(|_| "the power service would not clock the amplifier's bus")?;
     // SAFETY: SE_GENI_CLK_SEL (0x7C) of serial engine 4, in the window mapped at SE_VA (device memory), now clocked; aligned.
     unsafe { core::ptr::write_volatile((va(SE_VA) + 0x7C) as *mut u32, level as u32) };
-    ask(OP_PIN_GROUP, GROUP_AMP_I2C).map_err(|_| "the power service would not set the bus pins")?;
-    ask(OP_PIN_GROUP, GROUP_QUAT_MI2S).map_err(|_| "the power service would not set the audio pins")?;
+    ask(SLOT_POWERD, OP_PIN_GROUP, GROUP_AMP_I2C).map_err(|_| "the power service would not set the bus pins")?;
+    ask(SLOT_POWERD, OP_PIN_GROUP, GROUP_QUAT_MI2S).map_err(|_| "the power service would not set the audio pins")?;
     Ok(())
 }
 
