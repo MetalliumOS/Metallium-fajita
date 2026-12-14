@@ -173,6 +173,9 @@ if [ -d "$GFX/crates/metallium-a6xx" ]; then
 fi
 # the general tree's sibling repositories, if they are checked out somewhere else than next to it
 [ -n "${METALLIUM_NET:-}" ] && sed -i "s#path = \"[^\"]*/Metallium-networking#path = \"$(cd "$METALLIUM_NET" && pwd)#" "$STAGE/user/Cargo.toml"
+# the audio stack (Metallium-audio, next to this repository, or METALLIUM_AUDIO=<checkout>): the loudspeaker driver implements its `Output`
+AUDIO_DIR="$(cd "${METALLIUM_AUDIO:-$(dirname "$0")/../../Metallium-audio}" 2>/dev/null && pwd)" || { echo "the audio stack is missing: check out Metallium-audio next to this repository or set METALLIUM_AUDIO=<checkout>" >&2; exit 1; }
+sed -i "/^metallium-fdt = /a metallium-audio = { path = \"$AUDIO_DIR\" }" "$STAGE/kernel/Cargo.toml"
 [ -n "${METALLIUM_ENTROPY:-}" ] && sed -i "s#path = \"[^\"]*/Metallium-entropy#path = \"$(cd "$METALLIUM_ENTROPY" && pwd)#" "$STAGE/user/Cargo.toml"
 
 # The greeter (GREETER=<a Metallium-greeter checkout>, as `make ... GREETER=` in the general tree): built here, for the OS target, with the general

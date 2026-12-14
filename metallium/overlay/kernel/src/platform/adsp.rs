@@ -674,123 +674,158 @@ const SVC_ASM: u8 = 7;
 const SVC_ADM: u8 = 8;
 const PCM_BUF_SIZE: u32 = 0x2000;
 
-/// 2 kHz tone, 16-bit stereo, 48 kHz, at 10 % of full scale (the ceiling for tests is 20 %), with a fade of 1024 frames at both ends. A parabola stands in for the sine
-/// (a beep, not a measurement; the tone generator of Metallium-audio replaces it).
-fn tone_chunk(first_frame: u32, total_frames: u32, out: &mut [u8]) {
-    const AMP: i64 = 32767 / 2; // 50 % at the user's request (first run at 10 % was not heard)
-    const FADE: u32 = 1024;
-    for (i, f) in out.chunks_exact_mut(4).enumerate() {
-        let n = first_frame + i as u32;
-        let phase = ((n as u64 * 1000 * 65536 / 48000) & 0xFFFF) as i64; // 0..65535
-        let h = phase & 0x7FFF;
-        let mut y = (h * (32768 - h)) >> 13; // 0..32768 at the peak
-        if phase & 0x8000 != 0 {
-            y = -y;
-        }
-        let gain = if n < total_frames {
-            let edge = n.min(total_frames - 1 - n).min(FADE) as i64;
-            edge * 1000 / FADE as i64
-        } else {
-            0
-        };
-        let v = (y * AMP / 32768 * gain / 1000) as i16;
-        f[..2].copy_from_slice(&v.to_le_bytes());
-        f[2..].copy_from_slice(&v.to_le_bytes());
-    }
+/// The speaker as the audio stack sees it (`metallium_audio::Output`): 48 kHz, 16-bit, stereo into the DSP's playback stream. Samples are collected into 4 KiB buffers
+/// (1024 frames, 21 ms) in the shared-memory item the DSP may read; two buffers are in flight, each refilled when the DSP reports it played. The amplifier's output is
+/// switched on once the second buffer is queued (the stream is running by then) and watched for faults at every buffer; at the first fault everything is muted.
+struct Speaker<'a> {
+    s: &'a mut Session,
+    port: u16,
+    handle: u32,
+    pcm_buf: u64,
+    amp_ready: bool,
+    enabled: bool,
+    started: bool,
+    fault: Option<&'static str>,
+    stage: [i16; 2048],
+    staged: usize,
+    seq: u32,
+    in_flight: u32,
 }
 
-/// Play about half a second of the tone through the two mapped 4 KiB buffers (1024 frames each, 21 ms): both are queued, and each is refilled when the DSP reports it
-/// played. With `amp_ready` the amplifier's output is switched on once the stream runs and watched for faults at every buffer; at the first fault everything is muted.
-fn play(s: &mut Session, port: u16, handle: u32, pcm_buf: u64, amp_ready: bool) {
-    const FRAMES: u32 = 1024;
-    const CHUNKS: u32 = 48;
-    let total = CHUNKS * FRAMES;
-    let mut buf = [0u8; 4096];
-    let send = |s: &mut Session, idx: u32, chunk: u32, buf: &mut [u8; 4096]| {
-        tone_chunk(chunk * FRAMES, total, buf);
-        let at = pcm_buf + idx as u64 * 0x1000;
-        write_bytes(at, buf);
+impl Speaker<'_> {
+    /// One buffer is full: wait for a free slot, copy it into the shared item and queue it.
+    fn flush(&mut self) -> Result<(), metallium_audio::OutputError> {
+        use metallium_audio::OutputError::Device;
+        if self.fault.is_some() {
+            return Err(Device);
+        }
+        while self.in_flight >= 2 {
+            if self.s.apr_wait(0x0001_0DAB, 0x0001_0D99, 500).is_err() {
+                crate::kprintln!("[speaker] no buffer done");
+                self.fault = Some("the DSP stopped answering");
+                return Err(Device);
+            }
+            self.in_flight -= 1;
+            if self.enabled {
+                if let Err(e) = super::tfa9894::check() {
+                    self.fault = Some(e);
+                    return Err(Device);
+                }
+            }
+        }
+        let idx = self.seq % 2;
+        let at = self.pcm_buf + idx as u64 * 0x1000;
+        let mut bytes = [0u8; 4096];
+        for (i, v) in self.stage.iter().enumerate() {
+            bytes[2 * i..2 * i + 2].copy_from_slice(&v.to_le_bytes());
+        }
+        write_bytes(at, &bytes);
         let mut w = [0u8; 32];
         w[0..4].copy_from_slice(&(at as u32).to_le_bytes());
         w[4..8].copy_from_slice(&((at >> 32) as u32).to_le_bytes());
-        w[8..12].copy_from_slice(&handle.to_le_bytes());
+        w[8..12].copy_from_slice(&self.handle.to_le_bytes());
         w[12..16].copy_from_slice(&0x1000u32.to_le_bytes());
-        w[16..20].copy_from_slice(&chunk.to_le_bytes());
-        s.apr_send(SVC_ASM, port, idx | 0x1000 << 16, 0x0001_0DAB, &w)
-    };
-    s.n_replies = 0;
-    for idx in 0..2 {
-        if let Err(e) = send(s, idx, idx, &mut buf) {
-            crate::kprintln!("[play] first writes: {e}");
-            return;
+        w[16..20].copy_from_slice(&self.seq.to_le_bytes());
+        if self.s.apr_send(SVC_ASM, self.port, idx | 0x1000 << 16, 0x0001_0DAB, &w).is_err() {
+            self.fault = Some("could not queue a buffer");
+            return Err(Device);
+        }
+        self.seq += 1;
+        self.in_flight += 1;
+        self.staged = 0;
+        if self.amp_ready && !self.enabled && self.seq == 2 {
+            match super::tfa9894::enable() {
+                Ok(()) => self.enabled = true,
+                Err(e) => {
+                    self.fault = Some(e);
+                    return Err(Device);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl metallium_audio::Output for Speaker<'_> {
+    fn preferred(&self) -> metallium_audio::Format {
+        metallium_audio::Format::new(48000, 2)
+    }
+
+    fn start(&mut self, format: metallium_audio::Format) -> Result<(), metallium_audio::OutputError> {
+        if format != self.preferred() {
+            return Err(metallium_audio::OutputError::Unsupported);
+        }
+        self.s.n_replies = 0;
+        self.started = true;
+        Ok(())
+    }
+
+    fn write(&mut self, samples: &[i16]) -> Result<usize, metallium_audio::OutputError> {
+        if !self.started {
+            return Err(metallium_audio::OutputError::NotStarted);
+        }
+        let whole = samples.len() / 2 * 2;
+        let mut taken = 0;
+        while taken < whole {
+            let n = (self.stage.len() - self.staged).min(whole - taken);
+            self.stage[self.staged..self.staged + n].copy_from_slice(&samples[taken..taken + n]);
+            self.staged += n;
+            taken += n;
+            if self.staged == self.stage.len() {
+                self.flush()?;
+            }
+        }
+        Ok(taken)
+    }
+
+    /// The last partial buffer is padded with silence and played, then the output is muted and powered down.
+    fn stop(&mut self) -> Result<(), metallium_audio::OutputError> {
+        if !self.started {
+            return Err(metallium_audio::OutputError::NotStarted);
+        }
+        self.started = false;
+        if self.staged > 0 && self.fault.is_none() {
+            self.stage[self.staged..].fill(0);
+            let _ = self.flush();
+        }
+        while self.in_flight > 0 && self.fault.is_none() {
+            if self.s.apr_wait(0x0001_0DAB, 0x0001_0D99, 500).is_err() {
+                break;
+            }
+            self.in_flight -= 1;
+        }
+        if self.amp_ready {
+            super::tfa9894::power_down(); // the output goes off as soon as the sound is over (or anything went wrong)
+        }
+        match self.fault {
+            Some(e) => {
+                crate::kprintln!("[speaker] FAULT: {e}: muted");
+                Err(metallium_audio::OutputError::Device)
+            }
+            None => Ok(()),
         }
     }
-    let mut next = 2;
-    let mut done = 0;
-    let mut enabled = false;
-    let mut fault = None;
-    while done < CHUNKS {
-        // the DSP reports each buffer when it has played it
-        if s.apr_wait(0x0001_0DAB, 0x0001_0D99, 500).is_err() {
-            crate::kprintln!("[play] no buffer done after {done} buffers");
+}
+
+/// Play one second of 1 kHz through the speaker with the audio stack's tone generator.
+fn play(s: &mut Session, port: u16, handle: u32, pcm_buf: u64, amp_ready: bool) {
+    use metallium_audio::{Format, Output, Tone};
+    let mut sp = Speaker { s, port, handle, pcm_buf, amp_ready, enabled: false, started: false, fault: None, stage: [0; 2048], staged: 0, seq: 0, in_flight: 0 };
+    let format = Format::new(48000, 2);
+    let mut tone = Tone::new(format, 1000, 50); // (50 % as asked after the 10 % test was not heard)
+    if let Err(e) = sp.start(format) {
+        crate::kprintln!("[speaker] start: {e:?}");
+        return;
+    }
+    let mut block = [0i16; 960]; // 10 ms
+    for _ in 0..100 {
+        tone.next(&mut block);
+        if sp.write(&block).is_err() {
             break;
         }
-        done += 1;
-        if amp_ready && !enabled && done == 2 {
-            // the stream has run for two buffers: the amplifier gets its clock and data, now the output may go on
-            match super::tfa9894::enable() {
-                Ok(()) => enabled = true,
-                Err(e) => {
-                    fault = Some(e);
-                    break;
-                }
-            }
-        } else if enabled {
-            if done == 8 || done == 32 {
-                // the pads of the four MI2S pins (their input level, bit 0 of the pin's second register): how often does each change in 30000 reads, and how often is it high
-                for n in 58..=61usize {
-                    if done != 8 {
-                        break;
-                    }
-                    let io = super::touch::pin(super::touch::TLMM_NORTH, n) + 4;
-                    let (mut last, mut changes, mut highs) = (super::touch::r(io) & 1, 0u32, 0u32);
-                    for _ in 0..30000 {
-                        let v = super::touch::r(io) & 1;
-                        changes += (v != last) as u32;
-                        highs += v;
-                        last = v;
-                    }
-                    crate::kprintln!("[play] buffer {done}: gpio{n}: {changes} changes, high {highs} of 30000");
-                }
-                let mut r = [0u16; 0x30];
-                for i in 0x10..0x30u8 {
-                    r[i as usize] = super::amp::read_reg(i).unwrap_or(0xDEAD);
-                }
-                crate::kprintln!("[play] buffer {done}: registers 0x10..0x17 {:04x?}", &r[0x10..0x18]);
-                crate::kprintln!("[play] buffer {done}: registers 0x18..0x1f {:04x?}", &r[0x18..0x20]);
-                crate::kprintln!("[play] buffer {done}: registers 0x20..0x2f {:04x?}", &r[0x20..0x30]);
-            }
-            if let Err(e) = super::tfa9894::check() {
-                fault = Some(e);
-                break;
-            }
-        }
-        if next < CHUNKS {
-            if let Err(e) = send(s, (next % 2) as u32, next, &mut buf) {
-                crate::kprintln!("[play] write {next}: {e}");
-                break;
-            }
-            next += 1;
-        }
     }
-    if amp_ready {
-        super::tfa9894::power_down(); // the output goes off as soon as the tone is over (or anything went wrong)
-    }
-    if let Some(e) = fault {
-        crate::kprintln!("[play] FAULT: {e}: muted");
-    } else {
-        crate::kprintln!("[play] played {done} buffers, amplifier enabled: {enabled}");
-    }
+    let r = sp.stop();
+    crate::kprintln!("[speaker] played {} buffers, amplifier enabled: {}, result {:?}", sp.seq, sp.enabled, r);
 }
 
 /// The playback chain for the quaternary MI2S port, as Linux sets it up for "MultiMedia1": a copp on the port (ADM), a playback stream (ASM) with its PCM format, a
