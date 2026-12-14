@@ -39,6 +39,9 @@ pub const LIST_GMXC: u64 = 4;
 pub const OP_PMIC_WRITE: u64 = 6;
 /// The PMI8998's haptics peripheral (slave 3, peripheral 0xC0).
 pub const PPID_HAPTICS: u32 = 0x3C0;
+/// Power the modem subsystem's clocks and rails (arg 1 on, 0 off): the crystal, the CX, MX and MSS rails at their highest levels, the MSS bus branches, the PRNG and boot ROM
+/// branches and the 19.2 MHz-derived GPLL0 branch the modem's boot wants (`qcom_q6v5_mss.c`, `sdm845_mss`). Only the modem task (role 25) may.
+pub const OP_MODEM_POWER: u64 = 7;
 pub const ENGINE_AMP: u64 = 4;
 pub const ENGINE_GAUGE: u64 = 10;
 pub const ENGINE_TOUCH: u64 = 12;
@@ -107,9 +110,16 @@ const PIN_88_VA: usize = 0x8038_0000;
 const SVC_GCC_G44: u64 = 12;
 const SVC_GCC_G52: u64 = 13;
 const SVC_GCC_G71: u64 = 14;
-const SVC_GCC_G8C: u64 = 15;
+const SVC_GCC_G8C: u64 = 21; // (slot 15 is every task's console)
 const SVC_GPUCC: u64 = 16;
 const SVC_PMIC: u64 = 17;
+const SVC_GCC_G8A: u64 = 18;
+const SVC_GCC_G34: u64 = 19;
+const SVC_GCC_G38: u64 = 20;
+const GCC_G8A_VA: usize = 0x8035_0000;
+const GCC_G34_VA: usize = 0x8037_0000;
+const GCC_G38_VA: usize = 0x8039_0000;
+const ROLE_MODEM: u64 = 25;
 const PMIC_VA: usize = 0xB230_0000;
 const GCC_G44_VA: usize = 0x8036_0000;
 const GCC_G52_VA: usize = 0x803A_0000;
@@ -202,6 +212,10 @@ struct Windows {
     gpucc: usize,
     /// The arbiter's write channel of the haptics peripheral (0: the kernel gave none).
     pmic: usize,
+    /// The modem's clock windows (0: the kernel gave none).
+    g8a: usize,
+    g34: usize,
+    g38: usize,
 }
 
 impl Windows {
@@ -508,10 +522,76 @@ fn allowed(role: u64, op: u64, arg: u64) -> bool {
         (ROLE_INPUT, OP_ENGINE_CLOCK) => matches!(arg, ENGINE_GAUGE | ENGINE_TOUCH),
         (ROLE_INPUT, OP_SUPPLY) => arg == SUPPLY_TOUCH,
         (ROLE_GPU, OP_GPU_POWER) => arg == GPU_CX,
+        (ROLE_MODEM, OP_MODEM_POWER) => arg <= 1,
         (ROLE_INPUT, OP_PMIC_WRITE) => arg >> 8 == PPID_HAPTICS as u64,
         (ROLE_GPU, OP_LEVELS) => matches!(arg & 0xFF, LIST_GFX | LIST_CX | LIST_MX | LIST_GMXC),
         (ROLE_INPUT, OP_PIN_GROUP) => matches!(arg, GROUP_GAUGE_I2C | GROUP_TOUCH_I2C | GROUP_TOUCH_IRQ),
         _ => false,
+    }
+}
+
+// ---- the modem subsystem's clocks and rails (Linux `drivers/clk/qcom/gcc-sdm845.c`, `drivers/remoteproc/qcom_q6v5_mss.c` `sdm845_mss`, `drivers/soc/qcom/rpmhpd.c` for the ARC level
+// votes: the resource's cmd-db address, the level as data, highest = INT_MAX; `clk-rpmh.c` for the crystal's "xo.lvl" = 3) ----
+/// The MSS block of GCC (page 0x8A): cfg_ahb (the "iface" clock), mfab_axis ("mnoc_axi"), snoc_axi, memnoc ("bus").
+const MSS_CFG_AHB: usize = 0x000;
+const MSS_MFAB_AXIS: usize = 0x004;
+const MSS_SNOC_AXI: usize = 0x150;
+const MSS_MEMNOC_AXI: usize = 0x154;
+/// Branch votes in the clock vote register (page 0x52, +4): bit 17 gcc_mss_gpll0_div ("gpll0_mss"), bit 13 prng_ahb, bit 10 boot_rom_ahb ("mem").
+const VOTE_MODEM: u32 = 1 << 17 | 1 << 13 | 1 << 10;
+const PRNG_AHB: usize = 0x004;
+const BOOT_ROM_AHB: usize = 0x004;
+
+impl Windows {
+    fn arc_level(&self, list: &[u8]) -> Option<u32> {
+        let mut all = [0u16; 16];
+        let n = self.aux_u16(list, &mut all).min(16);
+        all[..n].iter().copied().max().map(|l| l as u32)
+    }
+
+    fn modem_power(&self, on: bool) -> Result<(), u64> {
+        if self.g8a == 0 || self.g34 == 0 || self.g38 == 0 {
+            return Err(2);
+        }
+        let (cx, mx, mss, xo) = (self.address(b"cx.lvl"), self.address(b"mx.lvl"), self.address(b"mss.lvl"), self.address(b"xo.lvl"));
+        let (Some(cx), Some(mx), Some(mss), Some(xo)) = (cx, mx, mss, xo) else {
+            println!("[powerd] modem: a rail is missing from the command database (cx {cx:?} mx {mx:?} mss {mss:?} xo {xo:?})");
+            return Err(2);
+        };
+        let level = |n: &[u8]| if on { self.arc_level(n).unwrap_or(0) } else { 0 };
+        if on {
+            self.rpmh_write(&[(xo, 3), (cx, level(b"cx.lvl")), (mx, level(b"mx.lvl")), (mss, level(b"mss.lvl"))])?;
+            println!("[powerd] modem: rails voted (cx {}, mx {}, mss {})", level(b"cx.lvl"), level(b"mx.lvl"), level(b"mss.lvl"));
+            // the vote bits first (the shared vote register), then the MSS-local branches in the driver's order: iface, snoc_axi, bus, mnoc_axi
+            wr(self.g52, GCC_PLL_VOTE, rd(self.g52, GCC_PLL_VOTE) | VOTE_MODEM);
+            let ok = spin(|| rd(self.g34, PRNG_AHB) & CBCR_OFF == 0)
+                && spin(|| rd(self.g38, BOOT_ROM_AHB) & CBCR_OFF == 0)
+                && self.branch(self.g8a, MSS_CFG_AHB, false)
+                && self.branch(self.g8a, MSS_SNOC_AXI, false)
+                && self.branch(self.g8a, MSS_MEMNOC_AXI, true)
+                && self.branch(self.g8a, MSS_MFAB_AXIS, true);
+            println!(
+                "[powerd] modem: clocks {}: cfg_ahb {:#x} snoc_axi {:#x} memnoc {:#x} mfab_axis {:#x} prng {:#x} bootrom {:#x}",
+                if ok { "on" } else { "DID NOT START" },
+                rd(self.g8a, MSS_CFG_AHB),
+                rd(self.g8a, MSS_SNOC_AXI),
+                rd(self.g8a, MSS_MEMNOC_AXI),
+                rd(self.g8a, MSS_MFAB_AXIS),
+                rd(self.g34, PRNG_AHB),
+                rd(self.g38, BOOT_ROM_AHB)
+            );
+            if !ok {
+                return Err(2);
+            }
+        } else {
+            for off in [MSS_MFAB_AXIS, MSS_MEMNOC_AXI, MSS_SNOC_AXI, MSS_CFG_AHB] {
+                wr(self.g8a, off, rd(self.g8a, off) & !CBCR_ENABLE);
+            }
+            wr(self.g52, GCC_PLL_VOTE, rd(self.g52, GCC_PLL_VOTE) & !VOTE_MODEM);
+            self.rpmh_write(&[(mss, 0), (mx, 0), (cx, 0)])?;
+            println!("[powerd] modem: clocks and rails released");
+        }
+        Ok(())
     }
 }
 
@@ -524,14 +604,20 @@ pub fn powerd() -> ! {
     }
     // the PMIC arbiter's write channel of the haptics (optional: a kernel that found none grants nothing, and there is no vibration)
     let pmic = if cap_info(SVC_PMIC).0 >= 0 && mem_map(SVC_PMIC, PMIC_VA, true) == 0 { va(PMIC_VA) } else { 0 };
-    let w = Windows { gcc_se4: va(GCC_SE4_VA), gcc_qup1: va(GCC_QUP1_VA), vote: va(GCC_VOTE_VA), north: va(PINS_NORTH_VA), i2c: va(PINS_I2C_VA), pin99: va(PIN_99_VA), pin125: va(PIN_125_VA), rpmh: va(RPMH_VA), cmddb: va(CMDDB_VA), pin88: va(PIN_88_VA), g44: va(GCC_G44_VA), g52: va(GCC_G52_VA), g71: va(GCC_G71_VA), g8c: va(GCC_G8C_VA), gpucc: va(GPUCC_VA), pmic };
+    let w = Windows { gcc_se4: va(GCC_SE4_VA), gcc_qup1: va(GCC_QUP1_VA), vote: va(GCC_VOTE_VA), north: va(PINS_NORTH_VA), i2c: va(PINS_I2C_VA), pin99: va(PIN_99_VA), pin125: va(PIN_125_VA), rpmh: va(RPMH_VA), cmddb: va(CMDDB_VA), pin88: va(PIN_88_VA), g44: va(GCC_G44_VA), g52: va(GCC_G52_VA), g71: va(GCC_G71_VA), g8c: va(GCC_G8C_VA), gpucc: va(GPUCC_VA), pmic, g8a: if cap_info(SVC_GCC_G8A).0 >= 0 && mem_map(SVC_GCC_G8A, GCC_G8A_VA, true) == 0 { va(GCC_G8A_VA) } else { 0 }, g34: if cap_info(SVC_GCC_G34).0 >= 0 && mem_map(SVC_GCC_G34, GCC_G34_VA, true) == 0 { va(GCC_G34_VA) } else { 0 }, g38: if cap_info(SVC_GCC_G38).0 >= 0 && mem_map(SVC_GCC_G38, GCC_G38_VA, true) == 0 { va(GCC_G38_VA) } else { 0 } };
+    // (debug builds: FAJITA_MODEM_POWER_TEST=1 turns the modem's clocks and rails on for a second and off again, and logs what the clock branches report)
+    if option_env!("FAJITA_MODEM_POWER_TEST").is_some() {
+        println!("[powerd] modem power test: {:?}", w.modem_power(true));
+        sleep_us(1_000_000);
+        println!("[powerd] modem power test off: {:?}", w.modem_power(false));
+    };
     loop {
         let m = recv(SVC_EP);
         if !m.is_call {
             continue;
         }
         let role = sysinfo_at(3, m.sender)[5];
-        let r = if !matches!(m.w[0], OP_ENGINE_CLOCK | OP_PIN_GROUP | OP_SUPPLY | OP_GPU_POWER | OP_LEVELS | OP_PMIC_WRITE) {
+        let r = if !matches!(m.w[0], OP_ENGINE_CLOCK | OP_PIN_GROUP | OP_SUPPLY | OP_GPU_POWER | OP_LEVELS | OP_PMIC_WRITE | OP_MODEM_POWER) {
             Err(3)
         } else if !allowed(role, m.w[0], m.w[1]) {
             Err(1)
@@ -549,6 +635,8 @@ pub fn powerd() -> ! {
                 }
                 Err(e) => Err(e),
             }
+        } else if m.w[0] == OP_MODEM_POWER {
+            w.modem_power(m.w[1] == 1).map(|()| 0)
         } else if m.w[0] == OP_GPU_POWER {
             w.gpu_cx().map(|()| 0)
         } else {

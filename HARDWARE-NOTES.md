@@ -129,3 +129,12 @@ Nothing is reserved at or above 0xC000_0000: Metallium manages 0xC000_0000..0x1_
   (The motor's feel was reported by the person holding the phone, not measured.)
 - Placement: the input task (role 14) has the driver (`user/src/haptics.rs`, asks `VIBRATE`); the **power service** (role 24) owns the write channel and writes only the haptics registers the driver needs, with the
   drive voltage capped at 2088 mV; the kernel's only part is finding the channel (`spmi.rs` `write_channel`, machine description).
+
+## Modem subsystem power (2026-12-14, first step of wifi: the WCN3990's firmware service lives on the modem)
+- The phone's tree: `qcom,mss@4080000` (`pil-q6v55-mss`), MBA self-authenticates the modem image (`qcom,pil-self-auth`), SCM memory protect id 0x0f; Linux's `sdm845_mss` clocks: proxy xo + prng; reset iface + snoc_axi; active bus, mem, gpll0_mss, mnoc_axi; power domains cx, mx, mss at the top level.
+- Mapping to GCC (`gcc-sdm845.c`): iface = gcc_mss_cfg_ahb 0x8A000, snoc_axi = gcc_mss_snoc_axi 0x8A150, bus = gcc_mss_q6_memnoc_axi 0x8A154 (voted), mnoc_axi = gcc_mss_mfab_axis 0x8A004 (voted),
+  mem = gcc_boot_rom_ahb 0x38004 (vote bit 10 at 0x52004), prng = gcc_prng_ahb 0x34004 (bit 13), gpll0_mss = gcc_mss_gpll0_div_clk_src (bit 17 at 0x52004).
+- Rails: RPMh ARC "cx.lvl", "mx.lvl", "mss.lvl" (addresses from the command database, data = level; the highest in the list, 384), the crystal "xo.lvl" = 3.
+- Phone test (`FAJITA_MODEM_POWER_TEST=1`): rails voted, all branches report running (no halt bits), then released. The modem is not started yet (next: reset sequence, MBA load, modem load).
+- **Found while testing: the power service had never logged.** Its clock-controller window for the GPU (page 0x8C) was granted in slot 15, which is every task's console slot: moved to slot 21.
+

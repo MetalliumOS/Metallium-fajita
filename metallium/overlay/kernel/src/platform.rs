@@ -612,6 +612,10 @@ pub const OBJ_PWR_GCC_G8C: u16 = PLATFORM_EXT_FIRST + 22;
 pub const OBJ_PWR_GPUCC: u16 = PLATFORM_EXT_FIRST + 23;
 /// The power service's window on the PMIC arbiter's write channel of the haptics peripheral (slot 17): the channel's own 64 KiB (the first page is the registers).
 pub const OBJ_PWR_PMIC: u16 = PLATFORM_EXT_FIRST + 24;
+/// The modem's clock branches in the clock controller: the MSS block (page 0x8A) and the PRNG and boot ROM bus branches (pages 0x34, 0x38), for the power service.
+pub const OBJ_PWR_GCC_G8A: u16 = PLATFORM_EXT_FIRST + 25;
+pub const OBJ_PWR_GCC_G34: u16 = PLATFORM_EXT_FIRST + 26;
+pub const OBJ_PWR_GCC_G38: u16 = PLATFORM_EXT_FIRST + 27;
 /// The haptics peripheral of the PMI8998: slave 3, peripheral 0xC0.
 const HAPTICS_PPID: u32 = 0x3C0;
 /// The display flip: the second scanned-out buffer (slot 27, inside the splash region, 10 MiB after the first) and the display pipe's register block (slot 26); the kernel's
@@ -694,9 +698,12 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
         grant(12, Kind::Memory, OBJ_PWR_GCC_G44, R_MAP | R_WRITE | R_INFO);
         grant(13, Kind::Memory, OBJ_PWR_GCC_G52, R_MAP | R_WRITE | R_INFO);
         grant(14, Kind::Memory, OBJ_PWR_GCC_G71, R_MAP | R_WRITE | R_INFO);
-        grant(15, Kind::Memory, OBJ_PWR_GCC_G8C, R_MAP | R_WRITE | R_INFO);
+        grant(21, Kind::Memory, OBJ_PWR_GCC_G8C, R_MAP | R_WRITE | R_INFO);
         grant(16, Kind::Memory, OBJ_PWR_GPUCC, R_MAP | R_WRITE | R_INFO);
         grant(17, Kind::Memory, OBJ_PWR_PMIC, R_MAP | R_WRITE | R_INFO);
+        grant(18, Kind::Memory, OBJ_PWR_GCC_G8A, R_MAP | R_WRITE | R_INFO);
+        grant(19, Kind::Memory, OBJ_PWR_GCC_G34, R_MAP | R_WRITE | R_INFO);
+        grant(20, Kind::Memory, OBJ_PWR_GCC_G38, R_MAP | R_WRITE | R_INFO);
     }
     if role == 20 {
         grant(6, Kind::Endpoint, crate::ipc::EP_POWERD, R_SEND); // the power service
@@ -812,7 +819,7 @@ pub fn probe_devices() {
     set(OBJ_PWR_RPMH, ObjKind::Mmio, 0x179E_0000, 1, 0);
     set(OBJ_PWR_CMDDB, ObjKind::Mmio, 0x85FE_0000, 32, 0);
     set(OBJ_PWR_PIN88, ObjKind::Mmio, 0x0350_0000 + 0x1000 * 88, 1, 0);
-    for (id, page) in [(OBJ_PWR_GCC_G44, 0x44), (OBJ_PWR_GCC_G52, 0x52), (OBJ_PWR_GCC_G71, 0x71), (OBJ_PWR_GCC_G8C, 0x8C)] {
+    for (id, page) in [(OBJ_PWR_GCC_G44, 0x44), (OBJ_PWR_GCC_G52, 0x52), (OBJ_PWR_GCC_G71, 0x71), (OBJ_PWR_GCC_G8C, 0x8C), (OBJ_PWR_GCC_G8A, 0x8A), (OBJ_PWR_GCC_G34, 0x34), (OBJ_PWR_GCC_G38, 0x38)] {
         set(id, ObjKind::Mmio, 0x0010_0000 + 0x1000 * page, 1, 0);
     }
     set(OBJ_PWR_GPUCC, ObjKind::Mmio, 0x0509_0000, 2, 0);
