@@ -53,4 +53,4 @@ Nothing in them is a stack. (The RMI4 and bq27xxx register layouts are specific 
 4. **USB device log**: user task (or stays as an explicitly debug-only console).
 5. **Clock, regulator and pin control** (`touch.rs`, `gauge.rs`, `usb.rs`, `rpmh.rs`): a power/clock task with the register windows, instead of the kernel doing it at boot.
 
-6. **Qualcomm protocols** (done 2026-12-14): shared memory, SMP2P, GLINK and APR moved from `audiod/dsp.rs` into the stack repository `Metallium-qcom` (MIT/Apache); Fajita keeps `audiod/mem.rs`, the `Env` over the windows the kernel mapped.
+6. **Qualcomm protocols** (done 2026-12-14): shared memory, SMP2P, GLINK, APR and the DSP audio service commands (AFE, ADM, ASM: `q6`) moved from the kernel-era `audiod/dsp.rs` and `audiod.rs` into the stack repository `Metallium-qcom` (MIT/Apache); Fajita keeps `audiod/mem.rs`, the `Env` over the windows the kernel mapped.

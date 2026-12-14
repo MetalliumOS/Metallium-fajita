@@ -17,7 +17,7 @@ use crate::*;
 use core::ptr::read_volatile;
 use core::sync::atomic::{fence, Ordering};
 use mem::{write_bytes, zero};
-use metallium_qcom::*;
+use metallium_qcom::{alloc_item, open_session, q6, smp2p_handshake, Session};
 
 const SVC_EP: u64 = 0;
 const SVC_SE: u64 = 1;
@@ -31,8 +31,6 @@ const MUTEX_VA: usize = 0x8022_0000;
 const SMEM_VA: usize = 0xB100_0000;
 
 const COPROC_ADSP: u64 = 1;
-const SVC_ASM: u8 = 7;
-const SVC_ADM: u8 = 8;
 const PCM_BUF_SIZE: u32 = 0x2000;
 const QUAT_MI2S_RX: u16 = 0x1006;
 /// The item of the shared-memory partition the sample buffers live in.
@@ -43,8 +41,7 @@ const PCM_ITEM: usize = 900;
 /// switched on once the second buffer is queued (the stream is running by then) and watched for faults at every buffer; at the first fault everything is muted.
 struct Speaker<'a> {
     s: &'a mut Session,
-    port: u16,
-    handle: u32,
+    stream: &'a q6::Stream,
     pcm_buf: u64,
     amp_ready: bool,
     enabled: bool,
@@ -64,7 +61,7 @@ impl Speaker<'_> {
             return Err(Device);
         }
         while self.in_flight >= 2 {
-            if self.s.apr_wait(0x0001_0DAB, 0x0001_0D99, 500).is_err() {
+            if self.stream.wait_done(self.s, 500).is_err() {
                 println!("[speaker] no buffer done");
                 self.fault = Some("the DSP stopped answering");
                 return Err(Device);
@@ -84,13 +81,7 @@ impl Speaker<'_> {
             bytes[2 * i..2 * i + 2].copy_from_slice(&v.to_le_bytes());
         }
         write_bytes(at, &bytes);
-        let mut w = [0u8; 32];
-        w[0..4].copy_from_slice(&(at as u32).to_le_bytes());
-        w[4..8].copy_from_slice(&((at >> 32) as u32).to_le_bytes());
-        w[8..12].copy_from_slice(&self.handle.to_le_bytes());
-        w[12..16].copy_from_slice(&0x1000u32.to_le_bytes());
-        w[16..20].copy_from_slice(&self.seq.to_le_bytes());
-        if self.s.apr_send(SVC_ASM, self.port, idx | 0x1000 << 16, 0x0001_0DAB, &w).is_err() {
+        if self.stream.queue(self.s, idx, at, 0x1000, self.seq).is_err() {
             self.fault = Some("could not queue a buffer");
             return Err(Device);
         }
@@ -153,7 +144,7 @@ impl metallium_audio::Output for Speaker<'_> {
             let _ = self.flush();
         }
         while self.in_flight > 0 && self.fault.is_none() {
-            if self.s.apr_wait(0x0001_0DAB, 0x0001_0D99, 500).is_err() {
+            if self.stream.wait_done(self.s, 500).is_err() {
                 break;
             }
             self.in_flight -= 1;
@@ -171,156 +162,9 @@ impl metallium_audio::Output for Speaker<'_> {
     }
 }
 
-/// An open playback chain: the copp on the port (ADM), the playback stream (ASM) and its mapped buffer.
-struct Stream {
-    copp: u16,
-    port: u16,
-    session: u32,
-    handle: u32,
-    pcm_buf: u64,
-}
-
-/// The playback chain for the quaternary MI2S port, as Linux sets it up for "MultiMedia1": a copp on the port (ADM), a playback stream (ASM) with its PCM format, a
-/// mapped buffer, the stream routed to the copp, run.
-fn open_stream(s: &mut Session) -> Result<Stream, &'static str> {
-    // ADM: open a copp (`q6adm_device_open`): flags 0, playback (path 1), the AFE port, topology NULL (0x10312), 2 channels, 16 bits, 48 kHz, channel map FL FR
-    let mut open = [0u8; 28];
-    open[2..4].copy_from_slice(&1u16.to_le_bytes());
-    open[4..6].copy_from_slice(&QUAT_MI2S_RX.to_le_bytes());
-    open[8..12].copy_from_slice(&0x0001_0312u32.to_le_bytes());
-    open[12..14].copy_from_slice(&2u16.to_le_bytes());
-    open[14..16].copy_from_slice(&16u16.to_le_bytes());
-    open[16..20].copy_from_slice(&48000u32.to_le_bytes());
-    open[20] = 1; // FL
-    open[21] = 2; // FR
-    let r = s.apr_call_exp(SVC_ADM, QUAT_MI2S_RX, (QUAT_MI2S_RX as u32) << 16, 0x0001_0326, &open, 0x0001_0329, 3000)?;
-    if r.opcode != 0x0001_0329 || r.p[0] != 0 {
-        return Err("the DSP refused the device (copp)");
-    }
-    let copp = (r.p[1] & 0xFFFF) as u16;
-    let (session, stream) = (1u32, 1u32);
-    let port = ((session << 8) | stream) as u16;
-    // ASM: open a playback stream: legacy session, sink = matrix, 16 bits, no post-processing, multi-channel PCM
-    let mut o = [0u8; 16];
-    o[6..8].copy_from_slice(&16u16.to_le_bytes());
-    o[8..12].copy_from_slice(&0x0001_0C68u32.to_le_bytes());
-    o[12..16].copy_from_slice(&0x0001_0DA5u32.to_le_bytes());
-    let r = s.apr_call_exp(SVC_ASM, port, session, 0x0001_0DB3, &o, APR_BASIC_RSP_RESULT, 3000);
-    if !matches!(r, Ok(r) if r.p[1] == 0) {
-        close_copp(s, copp);
-        return Err("the DSP refused the playback stream");
-    }
-    // the PCM format of the stream
-    let mut f = [0u8; 24];
-    f[..4].copy_from_slice(&20u32.to_le_bytes()); // format block size
-    f[4..6].copy_from_slice(&2u16.to_le_bytes());
-    f[6..8].copy_from_slice(&16u16.to_le_bytes());
-    f[8..12].copy_from_slice(&48000u32.to_le_bytes());
-    f[12..14].copy_from_slice(&1u16.to_le_bytes()); // signed
-    f[16] = 1;
-    f[17] = 2;
-    let r = s.apr_call_exp(SVC_ASM, port, session, 0x0001_0D98, &f, APR_BASIC_RSP_RESULT, 3000);
-    // the buffer: an item of the shared-memory partition with the DSP, aligned to a page: memory the DSP is certain to be allowed to read
-    let pcm_buf = match alloc_item(PCM_ITEM, PCM_BUF_SIZE as u64 + 0x1000) {
-        Ok(a) => (a + 0xFFF) & !0xFFF,
-        Err(e) => {
-            close_stream_only(s, port, session);
-            close_copp(s, copp);
-            return Err(e);
-        }
-    };
-    zero(pcm_buf, PCM_BUF_SIZE as u64);
-    let mut m = [0u8; 20];
-    m[0..2].copy_from_slice(&3u16.to_le_bytes()); // ADSP_MEMORY_MAP_SHMEM8_4K_POOL
-    m[2..4].copy_from_slice(&1u16.to_le_bytes());
-    m[8..12].copy_from_slice(&(pcm_buf as u32).to_le_bytes());
-    m[12..16].copy_from_slice(&((pcm_buf >> 32) as u32).to_le_bytes());
-    m[16..20].copy_from_slice(&PCM_BUF_SIZE.to_le_bytes());
-    let handle = match s.apr_call_exp(SVC_ASM, 0, session << 8, 0x0001_0D92, &m, 0x0001_0D93, 3000) {
-        Ok(r) if r.opcode == 0x0001_0D93 => r.p[0],
-        _ => {
-            close_stream_only(s, port, session);
-            close_copp(s, copp);
-            return Err("the DSP did not map the sample buffer");
-        }
-    };
-    // route the stream to the copp (ADM_CMD_MATRIX_MAP_ROUTINGS_V5: RX matrix, one session, one copp)
-    let mut mm = [0u8; 16];
-    mm[4..8].copy_from_slice(&1u32.to_le_bytes());
-    mm[8..10].copy_from_slice(&(session as u16).to_le_bytes());
-    mm[10..12].copy_from_slice(&1u16.to_le_bytes());
-    mm[12..14].copy_from_slice(&copp.to_le_bytes());
-    let routed = s.apr_call_exp(SVC_ADM, 0, 0, 0x0001_0325, &mm, APR_BASIC_RSP_RESULT, 3000);
-    let run = s.apr_call_exp(SVC_ASM, port, session, 0x0001_0DAA, &[0u8; 12], APR_BASIC_RSP_RESULT, 3000);
-    let st = Stream { copp, port, session, handle, pcm_buf };
-    if !(matches!(r, Ok(_)) && matches!(routed, Ok(r) if r.p[1] == 0) && matches!(run, Ok(r) if r.p[1] == 0)) {
-        close_stream(s, &st);
-        return Err("the DSP did not route or run the stream");
-    }
-    Ok(st)
-}
-
-fn close_stream_only(s: &mut Session, port: u16, session: u32) {
-    let _ = s.apr_call_exp(SVC_ASM, port, session, 0x0001_0BCD, &[], APR_BASIC_RSP_RESULT, 3000);
-}
-
-fn close_copp(s: &mut Session, copp: u16) {
-    s.dport = Some(copp);
-    let _ = s.apr_call_exp(SVC_ADM, QUAT_MI2S_RX, (QUAT_MI2S_RX as u32) << 16, 0x0001_0327, &[], APR_BASIC_RSP_RESULT, 3000);
-}
-
-/// Tear down: stop the stream, unmap the buffer, close the copp.
-fn close_stream(s: &mut Session, st: &Stream) {
-    s.run_until(300, |_| false);
-    close_stream_only(s, st.port, st.session);
-    let _ = s.apr_call_exp(SVC_ASM, 0, st.session << 8, 0x0001_0D94, &st.handle.to_le_bytes(), APR_BASIC_RSP_RESULT, 3000);
-    close_copp(s, st.copp);
-}
-
-/// The front end for the quaternary MI2S output, as Linux's `q6afe` and the SDM845 sound card set it up: the bit clock, the port's I2S configuration, then the port started.
-fn afe_up(s: &mut Session) -> Result<(), &'static str> {
-    // the bit clock: AFE_MODULE_CLOCK_SET / AFE_PARAM_ID_CLOCK_SET, internal source, 1.536 MHz (48 kHz x 16 bits x 2 channels)
-    let mut clk = [0u8; 20];
-    clk[0..4].copy_from_slice(&1u32.to_le_bytes()); // minor version
-    clk[4..8].copy_from_slice(&0x106u32.to_le_bytes()); // QUAD_MI2S_IBIT
-    clk[8..12].copy_from_slice(&1_536_000u32.to_le_bytes());
-    clk[12..14].copy_from_slice(&1u16.to_le_bytes()); // attribute: couple no
-    clk[14..16].copy_from_slice(&0u16.to_le_bytes()); // root: default
-    clk[16..20].copy_from_slice(&1u32.to_le_bytes()); // enable
-    let ok = |r: Result<(u32, u32), &'static str>| matches!(r, Ok((_, 0)));
-    if !ok(s.afe_set_param(None, 0x0001_028F, 0x0001_0290, &clk)) {
-        return Err("the DSP refused the bit clock");
-    }
-    // the I2S configuration of the port: AFE_MODULE_AUDIO_DEV_INTERFACE / AFE_PARAM_ID_I2S_CONFIG
-    let mut i2s = [0u8; 20];
-    i2s[0..4].copy_from_slice(&1u32.to_le_bytes()); // minor version
-    i2s[4..6].copy_from_slice(&16u16.to_le_bytes()); // bit width
-    i2s[6..8].copy_from_slice(&2u16.to_le_bytes()); // channel mode: SD1 (the 6T's device tree: quaternary MI2S RX `qcom,sd-lines = <1>`, GPIO 61; SD0 is the capture line)
-    i2s[8..10].copy_from_slice(&1u16.to_le_bytes()); // stereo
-    i2s[10..12].copy_from_slice(&1u16.to_le_bytes()); // word select: internal (the DSP is the clock provider)
-    i2s[12..16].copy_from_slice(&48000u32.to_le_bytes());
-    // (data format 0 = linear PCM and the reserved half-word are the last four bytes, zero)
-    if !ok(s.afe_set_param(Some(QUAT_MI2S_RX), 0x0001_020C, 0x0001_020D, &i2s)) {
-        return Err("the DSP refused the port's configuration");
-    }
-    let mut st = [0u8; 4];
-    st[..2].copy_from_slice(&QUAT_MI2S_RX.to_le_bytes());
-    if !ok(s.apr_call(SVC_AFE, 0, 0x0001_00E5, &st)) {
-        return Err("the DSP did not start the port");
-    }
-    Ok(())
-}
-
-fn afe_down(s: &mut Session) {
-    let mut st = [0u8; 4];
-    st[..2].copy_from_slice(&QUAT_MI2S_RX.to_le_bytes());
-    let _ = s.apr_call(SVC_AFE, 0, 0x0001_00E6, &st);
-    let mut off = [0u8; 20];
-    off[0..4].copy_from_slice(&1u32.to_le_bytes());
-    off[4..8].copy_from_slice(&0x106u32.to_le_bytes());
-    off[12..14].copy_from_slice(&1u16.to_le_bytes());
-    let _ = s.afe_set_param(None, 0x0001_028F, 0x0001_0290, &off);
-}
+/// The 6T's loudspeaker port: the quaternary MI2S receive port (0x1006) with its internal bit clock (0x106), 48 kHz, 16 bits, on the SD1 data line (the 6T's device tree:
+/// `qcom,sd-lines = <1>` = GPIO 61; SD0 is the capture line: a tone on the wrong line is silent).
+const I2S: q6::I2s = q6::I2s { port: QUAT_MI2S_RX, bit_clock_id: 0x106, data_lines: 2, rate: 48000, bits: 16 };
 
 /// The DSP, its shared memory handshake and the GLINK session with the audio services: once, at the first sound.
 fn bring_up() -> Result<Session, &'static str> {
@@ -333,17 +177,14 @@ fn bring_up() -> Result<Session, &'static str> {
     smp2p_handshake()?;
     let mut s = open_session()?;
     // the core service answers: the DSP's audio services are up
-    match s.apr_call_exp(SVC_CORE, 0, 0, 0x0001_290C, &[], 0x0001_290D, 2000) {
-        Ok(r) => println!("[audio] DSP core state {:x?}", r.p),
-        Err(e) => return Err(e),
-    }
+    println!("[audio] DSP core state {:x?}", q6::core_ready(&mut s)?);
     Ok(s)
 }
 
 /// Play what the ring holds until it has been empty for a while.
 fn play(s: &mut Session, ring: usize) {
     use metallium_audio::Output;
-    if let Err(e) = afe_up(s) {
+    if let Err(e) = q6::afe_up(s, &I2S) {
         println!("[audio] {e}");
         discard(ring);
         return;
@@ -354,11 +195,12 @@ fn play(s: &mut Session, ring: usize) {
         println!("[audio] no TFA9894 answers on the amplifier's bus (register 3: {id:x?}): no sound from the loudspeaker");
     }
     let amp_ready = id.is_some_and(|id| id & 0xFF == 0x94) && tfa9894::prepare();
-    let st = match open_stream(s) {
-        Ok(st) => st,
+    // the sample buffer: an item of the shared-memory partition with the DSP, aligned to a page: memory the DSP is certain to be allowed to read
+    let pcm_buf = match alloc_item(PCM_ITEM, PCM_BUF_SIZE as u64 + 0x1000) {
+        Ok(a) => (a + 0xFFF) & !0xFFF,
         Err(e) => {
-            println!("[audio] {e}");
-            afe_down(s);
+            println!("[audio] no sample buffer: {e}");
+            q6::afe_down(s, &I2S);
             if amp_ready {
                 tfa9894::power_down();
             }
@@ -366,7 +208,21 @@ fn play(s: &mut Session, ring: usize) {
             return;
         }
     };
-    let mut sp = Speaker { s, port: st.port, handle: st.handle, pcm_buf: st.pcm_buf, amp_ready, enabled: false, started: false, fault: None, stage: [0; 2048], staged: 0, seq: 0, in_flight: 0 };
+    zero(pcm_buf, PCM_BUF_SIZE as u64);
+    let cfg = q6::StreamConfig { afe_port: QUAT_MI2S_RX, rate: 48000, session: 1, buffer_pa: pcm_buf, buffer_len: PCM_BUF_SIZE };
+    let st = match q6::open_stream(s, &cfg) {
+        Ok(st) => st,
+        Err(e) => {
+            println!("[audio] {e}");
+            q6::afe_down(s, &I2S);
+            if amp_ready {
+                tfa9894::power_down();
+            }
+            discard(ring);
+            return;
+        }
+    };
+    let mut sp = Speaker { s, stream: &st, pcm_buf, amp_ready, enabled: false, started: false, fault: None, stage: [0; 2048], staged: 0, seq: 0, in_flight: 0 };
     let format = sp.preferred();
     if sp.start(format).is_ok() {
         cset(ring, C_STATE, 1);
@@ -407,8 +263,8 @@ fn play(s: &mut Session, ring: usize) {
         let _ = sp.stop();
     }
     cset(ring, C_STATE, 0);
-    close_stream(sp.s, &st);
-    afe_down(sp.s);
+    q6::close_stream(sp.s, &st);
+    q6::afe_down(sp.s, &I2S);
     discard(ring);
 }
 
