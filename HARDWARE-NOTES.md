@@ -50,6 +50,7 @@ Nothing is reserved at or above 0xC000_0000: Metallium manages 0xC000_0000..0x1_
 ## PMIC (PM8998 over SPMI)
 - PMIC arbiter: core 0x0C44_0000, observer 0x0E60_0000, EE 0. APID table at core + 0x800; observer channel = 0x8000 * apid; CMD 0x0,
   STATUS 0x8, RDATA0 0x18; EXT_READL = opcode 1.
+- Power key = PON block (peripheral 0x08, `qcom,power-on@800`): RT_STS 0x810 bit 0 (KPDPWR; subtype register 0x805 reads 4 = GEN2 primary, so bit 0 not bit 7); set = held. Holding it ~10 s makes the PMIC reset the phone (`qcom,pon_3`).
 - Volume down = PM8998 GPIO 5 (0xC400), volume up = GPIO 6 (0xC500): RT_STS 0x10 bit 0, EN_CTL 0x46 bit 7; active low.
 
 ## Other

@@ -23,7 +23,9 @@ Metallium-OS itself (Apache-2.0 OR MIT) contains none of this code, and nothing 
 | `…/platform/mdp.rs` | finds the display pipe ABL left scanning the splash framebuffer and "kicks" the command-mode panel to show a new frame |
 | `…/platform/fbcon.rs` | the kernel log drawn on the screen until the display driver takes over |
 | `…/platform/ramlog.rs` | the kernel log written into the pstore console zone, readable from LineageOS after a reboot (the 6T has no serial port) |
-| `…/platform/spmi.rs` | read-only access to the PM8998 PMIC over SPMI: the volume keys |
+| `…/platform/spmi.rs` | read-only access to the PM8998 PMIC over SPMI: the volume keys at boot (the self-test chord) |
+| `metallium/overlay/user/src/buttons.rs` | the input task's hardware keys: volume up, volume down and power, polled through the PMIC arbiter's read-only observer channels (kernel objects 62 and 63, slots 16 and 17), debounced, reported as the key numbers 115, 114 and 116 |
+| `metallium/overlay/user/src/touch.rs` | the touchscreen (Synaptics S3706, RMI4): up to ten fingers as multitouch contacts, the first finger down also as the pointer the greeter and the shell use |
 | `…/platform/usb.rs` | powers the USB-C controller (DWC3); with `FAJITA_USB_HOST=1` it also switches it to host mode for the general xHCI driver and reports the SMMU state |
 | `…/platform/usbdev.rs` | the USB-C port as a **device**, the default: a serial port (CDC-ACM) to the build computer that streams the kernel log live and takes commands (see "The USB cable" below) |
 | `…/platform/wdog.rs` | switches off the APSS watchdog |
@@ -67,7 +69,7 @@ restart is LineageOS as before.
 
 ## Debug builds
 `FAJITA_SCREENLOG=1` keeps the kernel log on the screen for the whole run (a restart cannot carry the log out: the phone resets cold and the pstore header decays, so LineageOS
-discards it). `FAJITA_TOUCH_STATUS=1` prints a status line of the touch driver every 5 s (reads, finger samples, how often it is polled, how long a sleep really takes);
+discards it). `FAJITA_TOUCH_LOG=1` prints a line for every finger that goes down or up (slot, position, pressure); the keys always log their presses (`[buttons] power pressed`). `FAJITA_TOUCH_STATUS=1` prints a status line of the touch driver every 5 s (reads, finger samples, how often it is polled, how long a sleep really takes);
 `FAJITA_GPU_PROBE=1` runs stage 1 of the Adreno 630 driver at boot (`platform/adreno.rs`: GPU power domain and clocks, the GMU's firmware and boot, the HFI exchange, the GPU's SMMU context bank, the CP's microcode and ring, the zap shader (`ZAP_FW=<the phone's own a630_zap.elf>`) and a command that writes memory; each step is logged before the next block is touched, so the last line says where a hang stopped); `FAJITA_GPU_TIMING=1` prints one line every 5 s from the display driver (presents, slowest copy and kick). `FAJITA_WATCHDOG=<seconds>` restarts the phone after that time.
 
 ## Reading the log without a screen photo

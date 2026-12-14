@@ -587,6 +587,9 @@ pub const OBJ_GPU3D_GMU_INTR: u16 = 59;
 /// words for them are in the command page at `HANDOVER_INFO` + 32 (the CTL_FLUSH bits of the pipe, the second buffer's address, the first one's).
 pub const OBJ_FRONT2: u16 = 60;
 pub const OBJ_MDP_PIPE: u16 = 61;
+/// The PMIC arbiter's channel table (2 pages, slot 16) and its observer channels of execution environment 0 (16 pages, slot 17), for the input task's hardware keys (`user/src/buttons.rs`).
+pub const OBJ_SPMI_CORE: u16 = 62;
+pub const OBJ_SPMI_OBS: u16 = 63;
 static FLIP_UP: AtomicBool = AtomicBool::new(false);
 /// The two scanned-out buffers as one region (physical address, bytes), for the GPU to copy into (`gpu3d`); 0 when there is only one.
 static FRONTS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
@@ -609,6 +612,8 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
     if role == 14 {
         grant(12, Kind::Memory, OBJ_TOUCH_I2C, R_MAP | R_WRITE | R_INFO);
         grant(13, Kind::Memory, OBJ_TOUCH_PIN, R_MAP | R_WRITE | R_INFO);
+        grant(16, Kind::Memory, OBJ_SPMI_CORE, R_MAP | R_WRITE | R_INFO);
+        grant(17, Kind::Memory, OBJ_SPMI_OBS, R_MAP | R_WRITE | R_INFO);
     }
 }
 
@@ -681,6 +686,8 @@ pub fn probe_devices() {
     set(OBJ_KBD_PCICFG, ObjKind::Ram, dummy_page(), 1, 0);
     set(OBJ_TOUCH_I2C, ObjKind::Mmio, touch::I2C_SE, touch::I2C_SE_PAGES, 0);
     set(OBJ_TOUCH_PIN, ObjKind::Mmio, touch::IRQ_PIN_PAGE, 1, 0);
+    set(OBJ_SPMI_CORE, ObjKind::Mmio, spmi::CORE, 2, 0);
+    set(OBJ_SPMI_OBS, ObjKind::Mmio, spmi::OBSRVR, 16, 0);
     if USB_READY.load(Relaxed) {
         set(OBJ_USB_MMIO, ObjKind::Mmio, usb::DWC3, usb::DWC3_PAGES, 0);
         set(OBJ_USB_PCICFG, ObjKind::Ram, dummy_page(), 1, 0);

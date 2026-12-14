@@ -10,9 +10,9 @@
 //! RDATA0 at 0x18). Addresses from the phone's tree (`qcom,spmi-pmic-arb`: core 0x0C44_0000, obsrvr 0x0E60_0000, ee 0).
 use core::ptr::{read_volatile, write_volatile};
 
-const CORE: usize = 0x0C44_0000;
+pub const CORE: usize = 0x0C44_0000;
 const CORE_SIZE: usize = 0x1100;
-const OBSRVR: usize = 0x0E60_0000;
+pub const OBSRVR: usize = 0x0E60_0000;
 const APID_MAP: usize = 0x800;
 const APID_MAP_V5: usize = 0x900;
 const EE: usize = 0;

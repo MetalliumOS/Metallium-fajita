@@ -118,10 +118,13 @@ fi
 # The touchscreen (user/src/touch.rs, this overlay's): a pointer source for the general input driver (role 14), which already turns absolute
 # pointer events into what the greeter's on-screen keyboard reads. Four hooks, each checked: the module, polling it with the other devices,
 # counting it as a device, and reporting "has a pointer".
-patch "$STAGE/user/src/main.rs" '^mod kbd;$' 'mod kbd;\nmod touch; \/\/ (the phone'"'"'s touchscreen: metallium-fajita overlay)' 1
-patch "$STAGE/user/src/kbd.rs" '^    fn pump(&mut self) {$' '    fn pump(\&mut self) {\n        crate::touch::poll(self);' 1
+patch "$STAGE/user/src/main.rs" '^mod kbd;$' 'mod kbd;\nmod touch; \/\/ (the phone'"'"'s touchscreen: metallium-fajita overlay)\nmod buttons; \/\/ (its volume and power keys: the same)' 1
+patch "$STAGE/user/src/kbd.rs" '^    fn pump(&mut self) {$' '    fn pump(\&mut self) {\n        crate::touch::poll(self);\n        crate::buttons::poll(self);' 1
+# the multitouch events of the touchscreen: the sink gets a `touch` call (the default does nothing: the USB keyboards and mice have none), the input driver's own handler takes it
+patch "$STAGE/user/src/xhci.rs" '^    fn pointer(&mut self, ty: u16, code: u16, value: u32);$' '    fn pointer(\&mut self, ty: u16, code: u16, value: u32);\n    \/\/\/ A multitouch (type B) event of a touchscreen: slot, tracking id, position, pressure, then the end of the frame.\n    fn touch(\&mut self, _ty: u16, _code: u16, _value: u32) {}' 1
+patch "$STAGE/user/src/kbd.rs" '^        self.pointer_event(ty, code, value);$' '        self.pointer_event(ty, code, value);\n    }\n    fn touch(\&mut self, ty: u16, code: u16, value: u32) {\n        self.touch_event(ty, code, value);' 1
 patch "$STAGE/user/src/kbd.rs" 'self.usb.as_ref().is_some_and(|u| u.pointers > 0) as u64) << 8$' 'self.usb.as_ref().is_some_and(|u| u.pointers > 0) as u64 | crate::touch::present() as u64) << 8' 1
-patch "$STAGE/user/src/kbd.rs" '^    let usb = if cap_info(7).0 == 0 {$' '    let touch = crate::touch::init();\n    let usb = if cap_info(7).0 == 0 {' 1
+patch "$STAGE/user/src/kbd.rs" '^    let usb = if cap_info(7).0 == 0 {$' '    let touch = crate::touch::init();\n    crate::buttons::init();\n    let usb = if cap_info(7).0 == 0 {' 1
 patch "$STAGE/user/src/kbd.rs" 'second.is_none() .. usb.is_none() {$' 'second.is_none() \&\& usb.is_none() \&\& !touch {' 1
 # the on-screen log's font
 cp "$GENERAL/libs/metallium-gfx/src/font.rs" "$STAGE/kernel/src/platform/font5x9.rs"

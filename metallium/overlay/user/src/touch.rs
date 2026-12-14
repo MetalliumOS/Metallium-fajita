@@ -66,9 +66,26 @@ const EV_ABS: u16 = 3;
 const ABS_X: u16 = 0;
 const ABS_Y: u16 = 1;
 const BTN_LEFT: u16 = 0x110;
+// the multitouch protocol (Linux "type B": a slot per finger), as the input driver's `touch_event` takes it
+const ABS_MT_SLOT: u16 = 0x2f;
+const ABS_MT_POSITION_X: u16 = 0x35;
+const ABS_MT_POSITION_Y: u16 = 0x36;
+const ABS_MT_TRACKING_ID: u16 = 0x39;
+const ABS_MT_PRESSURE: u16 = 0x3a;
+/// The input driver follows ten fingers (its `MT_SLOTS`), and so does this: the chip's finger objects 0..10 are the slots.
+const SLOTS: usize = 10;
 /// The panel's last pixel column and row (`sdm845-oneplus-fajita.dts`): touch coordinates are pixels, clipped to these.
 const CLIP_X: u32 = 1079;
 const CLIP_Y: u32 = 2339;
+
+/// One finger slot: the contact's tracking id (0: nothing there; a new contact gets a new id), its position in the driver's 0..=32767 range and its pressure.
+#[derive(Clone, Copy, Default)]
+struct Contact {
+    tid: u32,
+    x: u32,
+    y: u32,
+    z: u8,
+}
 
 /// One RMI4 function from the table: its four register bases (page included) and its first interrupt bit.
 #[derive(Clone, Copy, Default)]
@@ -96,7 +113,10 @@ struct Touch {
     objects: usize,
     max_x: u32,
     max_y: u32,
-    down: bool,
+    /// The finger slots (the chip's finger objects, in order), which slot drives the pointer (the first finger put down, until it lifts), the next tracking id.
+    slots: [Contact; SLOTS],
+    primary: Option<usize>,
+    next_tid: u32,
     retry_at: u64,
     failures: u32,
     /// Debug status (a build with FAJITA_TOUCH_STATUS: one line every 5 s): reports read, the last error, when the next line is due.
@@ -108,10 +128,10 @@ struct Touch {
     fingers: u32,
     last_xy: (u32, u32),
     /// Lift-off detection: when the chip last raised F12's interrupt bit (it does every frame while a finger is down), whether it ever has,
-    /// the previous finger object's bytes and how many reads in a row returned them unchanged.
+    /// the previous frame's finger objects and how many reads in a row returned them unchanged.
     last_irq: u64,
     irq_seen: bool,
-    prev_obj: [u8; 8],
+    prev_block: [u8; 8 * SLOTS],
     same: u32,
     /// Debug (FAJITA_TOUCH_STATUS): how often `poll` is called and the longest gap between two calls, in 10 ms ticks, since the last status line.
     calls: u32,
@@ -420,7 +440,7 @@ impl Touch {
         Ok(())
     }
 
-    /// Read what the chip has and turn the first finger into pointer events.
+    /// Read what the chip has: every finger as multitouch events (`Sink::touch`), and the first one put down also as the pointer (`Sink::pointer`).
     fn report<S: Sink>(&mut self, s: &mut S) -> Result<(), &'static str> {
         let mut status = [0u8; 4];
         let n = self.irq_regs.min(4);
@@ -444,53 +464,123 @@ impl Touch {
         }
         let lifted = |t: &Self| if t.irq_seen { now.saturating_sub(t.last_irq) > 5 } else { t.same >= 5 };
         if self.irq_seen && !irq {
-            if self.down && lifted(self) {
-                self.release(s);
+            if self.any_down() && lifted(self) {
+                self.release_all(s);
             }
             return Ok(());
         }
         let mut pkt = [0u8; 256];
         let (d, len) = (self.f12.data, self.pkt_size);
         self.read(d, &mut pkt[..len])?;
-        let finger = (0..self.objects).map(|i| &pkt[self.obj_offset + 8 * i..self.obj_offset + 8 * i + 8]).find(|o| (1..=4).contains(&o[0]));
-        match finger {
-            Some(o) => {
-                let obj: [u8; 8] = o.try_into().unwrap_or([0; 8]);
-                self.same = if obj == self.prev_obj { self.same + 1 } else { 0 };
-                self.prev_obj = obj;
-                if lifted(self) {
-                    if self.down {
-                        self.release(s);
-                    }
-                    return Ok(());
+        // The chip tracks the fingers itself: finger object i is slot i, and an object of another type than finger, stylus or "unclassified"
+        // (none, palm, ...) means nothing touches that slot (Linux `rmi_f12_process_objects` / `rmi_2d_sensor_abs_report`: slot state = type != none;
+        // a palm is not reported as a finger here, so the shell never sees it). The 50 ms rule above remains for a chip that stops sending
+        // frames without a lift frame.
+        let n = self.objects.min(SLOTS);
+        let block = &pkt[self.obj_offset..self.obj_offset + 8 * n];
+        self.same = if block == &self.prev_block[..8 * n] { self.same + 1 } else { 0 };
+        self.prev_block[..8 * n].copy_from_slice(block);
+        if lifted(self) {
+            if self.any_down() {
+                self.release_all(s);
+            }
+            return Ok(());
+        }
+        let mut changed = false;
+        for i in 0..n {
+            let o = &block[8 * i..8 * i + 8];
+            let touching = matches!(o[0], 1 | 2 | 4);
+            let was = self.slots[i];
+            if !touching {
+                if was.tid != 0 {
+                    self.lift(s, i);
+                    changed = true;
                 }
-                let (x, y) = (u16::from_le_bytes([o[1], o[2]]) as u32, u16::from_le_bytes([o[3], o[4]]) as u32);
-                self.fingers += 1;
-                self.last_xy = (x, y);
-                // The chip reports screen pixels; the range it advertises (control 8) is larger than the panel, which is why Linux's tree for
-                // this phone clips it (`syna,clip-x-high = <1079>`, `syna,clip-y-high = <2339>`).
-                s.pointer(EV_ABS, ABS_X, x.min(CLIP_X) * 32767 / CLIP_X);
-                s.pointer(EV_ABS, ABS_Y, y.min(CLIP_Y) * 32767 / CLIP_Y);
-                s.pointer(EV_SYN, 0, 0);
-                if !self.down {
-                    self.down = true;
+                continue;
+            }
+            let (x, y) = (u16::from_le_bytes([o[1], o[2]]) as u32, u16::from_le_bytes([o[3], o[4]]) as u32);
+            // The chip reports screen pixels; the range it advertises (control 8) is larger than the panel, which is why Linux's tree for
+            // this phone clips it (`syna,clip-x-high = <1079>`, `syna,clip-y-high = <2339>`).
+            let now_c = Contact { tid: was.tid, x: x.min(CLIP_X) * 32767 / CLIP_X, y: y.min(CLIP_Y) * 32767 / CLIP_Y, z: o[5] };
+            self.fingers += 1;
+            self.last_xy = (x, y);
+            if was.tid == 0 {
+                let tid = self.next_tid;
+                self.next_tid = if tid == u32::MAX - 1 { 1 } else { tid + 1 };
+                self.slots[i] = Contact { tid, ..now_c };
+                s.touch(EV_ABS, ABS_MT_SLOT, i as u32);
+                s.touch(EV_ABS, ABS_MT_TRACKING_ID, tid);
+                self.log("down", i);
+                self.put(s, i);
+                changed = true;
+                if self.primary.is_none() {
+                    self.primary = Some(i);
+                    self.point(s, i);
                     s.pointer(EV_KEY, BTN_LEFT, 1);
                 }
-            }
-            None => {
-                self.same = 0;
-                self.prev_obj = [0; 8];
-                if self.down {
-                    self.release(s);
+            } else if (was.x, was.y, was.z) != (now_c.x, now_c.y, now_c.z) {
+                self.slots[i] = now_c;
+                s.touch(EV_ABS, ABS_MT_SLOT, i as u32);
+                self.put(s, i);
+                changed = true;
+                if self.primary == Some(i) {
+                    self.point(s, i);
                 }
             }
+        }
+        if changed {
+            s.touch(EV_SYN, 0, 0);
         }
         Ok(())
     }
 
-    fn release<S: Sink>(&mut self, s: &mut S) {
-        self.down = false;
-        s.pointer(EV_KEY, BTN_LEFT, 0);
+    /// Slot `i`'s position and pressure as multitouch events (the slot is already selected).
+    fn put<S: Sink>(&self, s: &mut S, i: usize) {
+        let c = self.slots[i];
+        s.touch(EV_ABS, ABS_MT_POSITION_X, c.x);
+        s.touch(EV_ABS, ABS_MT_POSITION_Y, c.y);
+        s.touch(EV_ABS, ABS_MT_PRESSURE, c.z as u32);
+    }
+
+    /// The pointer follows slot `i` (the first finger down): position, then the frame ends.
+    fn point<S: Sink>(&self, s: &mut S, i: usize) {
+        s.pointer(EV_ABS, ABS_X, self.slots[i].x);
+        s.pointer(EV_ABS, ABS_Y, self.slots[i].y);
+        s.pointer(EV_SYN, 0, 0);
+    }
+
+    /// Slot `i`'s finger is gone (its frame is not ended here: the caller ends it).
+    fn lift<S: Sink>(&mut self, s: &mut S, i: usize) {
+        self.log("up", i);
+        self.slots[i] = Contact::default();
+        s.touch(EV_ABS, ABS_MT_SLOT, i as u32);
+        s.touch(EV_ABS, ABS_MT_TRACKING_ID, u32::MAX);
+        if self.primary == Some(i) {
+            self.primary = None;
+            s.pointer(EV_KEY, BTN_LEFT, 0);
+        }
+    }
+
+    /// Debug (FAJITA_TOUCH_LOG): one line for every finger that goes down or up, with how many are down then.
+    fn log(&self, what: &str, i: usize) {
+        if option_env!("FAJITA_TOUCH_LOG").is_some() {
+            let c = self.slots[i];
+            let n = self.slots.iter().filter(|c| c.tid != 0).count();
+            println!("[touch] slot {i} {what} at {},{} pressure {} (fingers down before: {n})", c.x, c.y, c.z);
+        }
+    }
+
+    fn any_down(&self) -> bool {
+        self.slots.iter().any(|c| c.tid != 0)
+    }
+
+    fn release_all<S: Sink>(&mut self, s: &mut S) {
+        for i in 0..SLOTS {
+            if self.slots[i].tid != 0 {
+                self.lift(s, i);
+            }
+        }
+        s.touch(EV_SYN, 0, 0);
     }
 
     fn try_configure(&mut self) {
@@ -529,7 +619,9 @@ pub fn init() -> bool {
         objects: 0,
         max_x: 0,
         max_y: 0,
-        down: false,
+        slots: [Contact::default(); SLOTS],
+        primary: None,
+        next_tid: 1,
         retry_at: 0,
         failures: 0,
         reports: 0,
@@ -540,7 +632,7 @@ pub fn init() -> bool {
         last_xy: (0, 0),
         last_irq: 0,
         irq_seen: false,
-        prev_obj: [0; 8],
+        prev_block: [0; 8 * SLOTS],
         same: 0,
         calls: 0,
         last_call: 0,
@@ -589,7 +681,7 @@ pub fn poll<S: Sink>(s: &mut S) {
         println!(
             "[touch] status: {}, {}, pin {}, F12 interrupt {}, {} read(s), {} finger sample(s), last at {:?} (sensor range {}x{}), {} failure(s), last error: {}",
             if t.ready { "ready" } else { "not ready" },
-            if t.down { "pressed" } else { "released" },
+            if t.any_down() { "pressed" } else { "released" },
             if t.pin_low() { "low" } else { "high" },
             if t.irq_seen { "seen" } else { "never seen" },
             t.reports,
