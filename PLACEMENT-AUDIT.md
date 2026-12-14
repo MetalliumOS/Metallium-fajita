@@ -48,7 +48,7 @@ Nothing in them is a stack. (The RMI4 and bq27xxx register layouts are specific 
 
 1. **Audio service**: move `adsp.rs`, `smem.rs`, `amp.rs`, `tfa9894.rs` into the role 20 user task (`overlay/user/src/audiod.rs`), behind the general tree's audio ring protocol
    (`user/src/audio.rs`), with a kernel call that only starts the DSP. **Done 2026-12-14.** The kernel keeps `platform/audio.rs`: serial engine 4's clock, the I2C and MI2S pins (interim, like item 5) and `COPROC_START` (the secure-monitor calls). The driver is `user/src/audiod.rs` + `audiod/{dsp,amp,tfa9894}.rs`; phone-tested, same tone, no amplifier faults. `adsp.rs`, `smem.rs`, `amp.rs`, `tfa9894.rs` are gone from the kernel.
-2. **Backlight**: the panel brightness command moves to the display driver task; the kernel's `POWER` op 3 and `dsi.rs` go away.
+2. **Backlight** (done 2026-12-14): the panel's brightness command is the display driver's (`user/src/gpu/dsi.rs`, op `GPU_BACKLIGHT`); the kernel's `POWER` op 3, `set_backlight` and `dsi.rs` are gone; Eclipse asks the display driver.
 3. **GPU**: `adreno.rs`: clocks, power domain and GMU are done by the GPU task with register windows; the kernel keeps only the secure-monitor call for the zap shader.
 4. **USB device log**: user task (or stays as an explicitly debug-only console).
 5. **Clock, regulator and pin control** (`touch.rs`, `gauge.rs`, `usb.rs`, `rpmh.rs`): a power/clock task with the register windows, instead of the kernel doing it at boot.

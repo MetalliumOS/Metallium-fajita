@@ -17,7 +17,6 @@ pub mod adreno;
 pub mod fbcon;
 pub mod fdt;
 pub mod font5x9; // (copied from the general tree's libs/metallium-gfx/src/font.rs by scripts/build-metallium.sh)
-pub mod dsi;
 pub mod audio;
 pub mod gauge;
 pub mod geni;
@@ -437,19 +436,6 @@ pub fn coproc_start(id: u64) -> i64 {
     audio::coproc_start(id)
 }
 
-/// The screen's backlight (POWER op 3): the panel takes its brightness as a DCS command through the DSI host (`dsi.rs`). 0..=100 percent maps to the panel's 8..=1023 on a
-/// curve (the square: a linear slider is far too bright in the lower half), and never to black: the lowest level still shows the screen.
-pub fn set_backlight(percent: u32) -> bool {
-    static BUSY: AtomicBool = AtomicBool::new(false);
-    if BUSY.swap(true, Relaxed) {
-        return true; // (another request is being sent: this one is dropped, the slider sends the next value in a moment)
-    }
-    let p = percent.min(100);
-    let ok = dsi::set_brightness((8 + p * p * 1015 / 10_000) as u16).is_ok();
-    BUSY.store(false, Relaxed);
-    ok
-}
-
 pub fn psci_power(reset: bool) {
     <Psci as crate::hal::PowerControl>::power(reset)
 }
@@ -530,20 +516,12 @@ pub fn init_devices() {
         Ok(()) => {}
         Err(e) => kprintln!("[gauge] not powered: {e}"),
     }
-    // (debug builds: FAJITA_DSI_SURVEY=1 prints the display's DSI host registers, read only; see dsi.rs)
-    if option_env!("FAJITA_DSI_SURVEY").is_some() {
-        dsi::survey();
-    }
     // The loudspeaker (FAJITA_ADSP_START=1 at build time; FAJITA_ADSP_FW=<directory> has the DSP's firmware): its clocks and pins here, the rest is the audio service (role 20)
     if option_env!("FAJITA_ADSP_START").is_some() {
         match audio::power_on() {
             Ok(()) => AUDIO_UP.store(true, Relaxed),
             Err(e) => kprintln!("[audio] not powered: {e}"),
         }
-    }
-    // (debug builds: FAJITA_DSI_BRIGHT=<levels> sets the panel's brightness through the DSI host, see dsi.rs)
-    if let Some(list) = option_env!("FAJITA_DSI_BRIGHT") {
-        dsi::brightness_test(list);
     }
     // (debug builds: FAJITA_GPU_PROBE=1 runs stage 1 of the GPU driver: power, clocks, GMU register read-back; see adreno.rs)
     if option_env!("FAJITA_GPU_PROBE").is_some() {
@@ -631,6 +609,12 @@ pub const OBJ_MDP_PIPE: u16 = 61;
 /// The PMIC arbiter's channel table (2 pages, slot 16) and its observer channels of execution environment 0 (16 pages, slot 17), for the input task's hardware keys (`user/src/buttons.rs`).
 pub const OBJ_SPMI_CORE: u16 = 62;
 pub const OBJ_SPMI_OBS: u16 = 63;
+/// The display driver's (role 12) windows for the panel's brightness command: DSI controller 0's registers (slot 18) and the page of the splash region where the command packet is built
+/// (slot 19; 32 MiB into the region, far behind the scanned-out buffers). From the general tree's free object numbers.
+pub const OBJ_DSI: u16 = 46;
+pub const OBJ_DSI_PKT: u16 = 47;
+pub const DSI0: usize = 0x0AE9_4000;
+pub const DSI_PKT_OFF: usize = 0x200_0000;
 /// The audio service's (role 20) objects, from the general tree's free numbers: the amplifier's I2C engine (slot 1), the shared-memory partition with the audio DSP (2),
 /// the mailbox page that raises its interrupt (3), the shared memory's hardware mutex (4), and the sample ring shared with the shell (5; the client side is the general tree's).
 pub const OBJ_AUDIO_SE: u16 = 41;
@@ -654,6 +638,10 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
         grant(13, Kind::Memory, OBJ_GPU3D_CB0, R_MAP | R_WRITE | R_INFO);
         grant(24, Kind::Memory, OBJ_GPU3D_GMU_DCVS, R_MAP | R_WRITE | R_INFO);
         grant(25, Kind::Memory, OBJ_GPU3D_GMU_INTR, R_MAP | R_WRITE | R_INFO);
+    }
+    if role == 12 {
+        grant(18, Kind::Memory, OBJ_DSI, R_MAP | R_WRITE | R_INFO);
+        grant(19, Kind::Memory, OBJ_DSI_PKT, R_MAP | R_WRITE | R_INFO);
     }
     if role == 12 && FLIP_UP.load(Relaxed) {
         grant(26, Kind::Memory, OBJ_MDP_PIPE, R_MAP | R_WRITE | R_INFO);
@@ -766,6 +754,8 @@ pub fn probe_devices() {
             }
         }
     }
+    set(OBJ_DSI, ObjKind::Mmio, DSI0, 1, 0);
+    set(OBJ_DSI_PKT, ObjKind::Mmio, mdp::SPLASH_PA + DSI_PKT_OFF, 1, 0);
     set(OBJ_SPMI_CORE, ObjKind::Mmio, spmi::CORE, 2, 0);
     set(OBJ_SPMI_OBS, ObjKind::Mmio, spmi::OBSRVR, 16, 0);
     if USB_READY.load(Relaxed) {

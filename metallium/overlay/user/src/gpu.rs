@@ -7,6 +7,7 @@
 //! CTL path is kicked (CTL_FLUSH, then CTL_START; slot 1 is the page of CTL registers). The kernel found the screen's geometry and the CTL the
 //! boot loader uses (`platform/mdp.rs`) and left them in this driver's command page (slot 3) at 0x100; writing `TAKEN` into its first word
 //! tells the kernel to stop drawing its log on the screen.
+mod dsi;
 use core::cell::Cell;
 use metallium_driver_rt::proto::gpu::*;
 use metallium_driver_rt::*;
@@ -651,6 +652,19 @@ pub fn gpu_driver() -> ! {
     };
     // the Adreno (builds with FAJITA_GPU3D): prove the queue works from here, then keep it for the clients
     let mut g3d = Gpu3d::init();
+    // the panel's brightness command (`GPU_BACKLIGHT`): the kernel mapped DSI controller 0 and the packet page for this driver
+    let mut dsi = dsi::Dsi::open();
+    // (debug builds: FAJITA_BACKLIGHT_TEST=1 dims the panel to 10 % for a second and back, and says what each command did)
+    if option_env!("FAJITA_BACKLIGHT_TEST").is_some() {
+        if let Some(d) = dsi.as_mut() {
+            for pct in [100, 10, 100] {
+                println!("[gpu] backlight {pct} %: {:?}", d.set_percent(pct));
+                sleep_us(1_000_000);
+            }
+        } else {
+            println!("[gpu] backlight test: no DSI windows");
+        }
+    }
     if let Some(g) = g3d.as_mut() {
         let scratch = g.ring_pa + g.size as u64 * 4;
         let word = (va(G3D_RING_VA) + g.size as usize * 4 + 64) as *const u32;
@@ -974,6 +988,16 @@ pub fn gpu_driver() -> ! {
                     println!("[gpu] fill of buffer {buffer}, {}x{} at {},{}: refused", r.2, r.3, r.0, r.1);
                 }
                 reply([if done { 0 } else { 1 }, 0, 0]);
+            }
+            GPU_BACKLIGHT => {
+                // only the desktop's screen task (role 13) sets the brightness
+                if sysinfo_at(3, m.sender)[5] != 13 {
+                    reply([2, 0, 0]);
+                } else if m.w[1] > 100 {
+                    reply([3, 0, 0]);
+                } else {
+                    reply([if dsi.as_mut().is_some_and(|d| d.set_percent(m.w[1] as u32).is_ok()) { 0 } else { 1 }, 0, 0]);
+                }
             }
             GPU_HELLO => {
                 reply(if m.w[1] == crate::proto::gpu::VERSION as u64 { [0, crate::proto::gpu::VERSION as u64, 0] } else { [crate::proto::HELLO_VERSION, crate::proto::gpu::VERSION as u64, 0] });
