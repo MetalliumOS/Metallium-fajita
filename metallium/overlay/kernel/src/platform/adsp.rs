@@ -375,6 +375,13 @@ const APR_BASIC_RSP_RESULT: u32 = 0x0001_10E8;
 const SVC_CORE: u8 = 3;
 const SVC_AFE: u8 = 4;
 
+#[derive(Clone, Copy, Default)]
+struct Reply {
+    opcode: u32,
+    /// The first four words of the payload (for a basic result: the command acknowledged and its status).
+    p: [u32; 4],
+}
+
 /// One GLINK session with the DSP: the channels it opened, the intents it gave us for the APR channel, and the last APR result.
 struct Session {
     g: Glink,
@@ -386,7 +393,10 @@ struct Session {
     n_intents: usize,
     next_iid: u32,
     last_req: u64,
-    rsp: Option<(u32, u32)>, // (the command acknowledged, status) of the last APR_BASIC_RSP_RESULT
+    replies: [Reply; 8], // APR packets received and not yet looked at (oldest first)
+    n_replies: usize,
+    /// Destination port of the next APR packet when it differs from the source port (taken once).
+    dport: Option<u16>,
     verbose: bool,
 }
 
@@ -476,11 +486,19 @@ impl Session {
                     let hdr = (((buf[0] >> 4) & 0xF) as usize * 4).max(20);
                     let opcode = u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]);
                     crate::kprintln!("[apr] rx service {} opcode {opcode:#x}, {chunk} bytes, header {hdr}: {:02x?}", buf[4], &buf[hdr.min(l)..l.min(hdr + 24)]);
-                    if opcode == APR_BASIC_RSP_RESULT && l >= hdr + 8 {
-                        self.rsp = Some((u32::from_le_bytes([buf[hdr], buf[hdr + 1], buf[hdr + 2], buf[hdr + 3]]), u32::from_le_bytes([buf[hdr + 4], buf[hdr + 5], buf[hdr + 6], buf[hdr + 7]])));
-                    } else {
-                        self.rsp = Some((opcode, 0));
+                    let mut r = Reply { opcode, p: [0; 4] };
+                    for (i, w) in r.p.iter_mut().enumerate() {
+                        let at = hdr + 4 * i;
+                        if at + 4 <= l {
+                            *w = u32::from_le_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]]);
+                        }
                     }
+                    if self.n_replies == self.replies.len() {
+                        self.replies.copy_within(1.., 0);
+                        self.n_replies -= 1;
+                    }
+                    self.replies[self.n_replies] = r;
+                    self.n_replies += 1;
                 } else {
                     crate::kprintln!("[glink] rx {} cid {p1} intent {p2} chunk {chunk}", cmd_name(c));
                 }
@@ -520,9 +538,10 @@ impl Session {
         done(self)
     }
 
-    /// Send one APR packet to `svc` (header, then `payload`) in one of the DSP's intents (asking for more when none is left) and wait up to 2 s for the DSP's
-    /// answer: `Ok((command acknowledged, status))` for a basic result, `Ok((opcode, 0))` for any other answer.
-    fn apr_call(&mut self, svc: u8, token: u32, opcode: u32, payload: &[u8]) -> Result<(u32, u32), &'static str> {
+    /// Send one APR packet to `svc` (header with `port` as source and destination port and `token`, then `payload`) in one of the DSP's intents (asking for more when
+    /// none is left) and wait up to `ms` for the answer: a packet with opcode `expect`, or the basic result of `opcode`. Other packets (events) that arrive meanwhile are
+    /// logged and dropped. For a basic result the reply is that packet (p[0] the command, p[1] the status).
+    fn apr_call_exp(&mut self, svc: u8, port: u16, token: u32, opcode: u32, payload: &[u8], expect: u32, ms: u64) -> Result<Reply, &'static str> {
         let Some((lcid, _)) = self.apr else { return Err("no APR channel") };
         let mut tries = 0;
         while self.n_intents == 0 {
@@ -538,6 +557,9 @@ impl Session {
         self.intents.copy_within(1..self.n_intents, 0);
         self.n_intents -= 1;
         let total = 20 + payload.len();
+        if total > 120 {
+            return Err("packet too long for an intent");
+        }
         let mut d = [0u8; 8 + 128];
         d[..4].copy_from_slice(&(total as u32).to_le_bytes()); // chunk size
         // (left size 0)
@@ -546,18 +568,38 @@ impl Session {
         p[2..4].copy_from_slice(&(total as u16).to_le_bytes());
         p[4] = svc;
         p[5] = 5; // apps
+        p[6..8].copy_from_slice(&port.to_le_bytes());
         p[8] = svc;
         p[9] = 4; // audio DSP
+        p[10..12].copy_from_slice(&self.dport.take().unwrap_or(port).to_le_bytes());
         p[12..16].copy_from_slice(&token.to_le_bytes());
         p[16..20].copy_from_slice(&opcode.to_le_bytes());
         p[20..].copy_from_slice(payload);
-        self.rsp = None;
+        self.n_replies = 0;
         self.g.cmd(9, lcid, iid, &d[..8 + total]);
-        let ok = self.run_until(2000, |s| s.rsp.is_some());
-        match (ok, self.rsp) {
-            (true, Some(r)) => Ok(r),
-            _ => Err("no answer"),
+        let t = micros();
+        loop {
+            self.poll();
+            let mut i = 0;
+            while i < self.n_replies {
+                let r = self.replies[i];
+                if r.opcode == expect || (r.opcode == APR_BASIC_RSP_RESULT && r.p[0] == opcode) {
+                    self.replies.copy_within(i + 1.., i);
+                    self.n_replies -= 1;
+                    return Ok(r);
+                }
+                i += 1;
+            }
+            if micros() - t > ms * 1000 {
+                return Err("no answer");
+            }
         }
+    }
+
+    /// The common case: the basic result of `opcode`; `Ok(status)`.
+    fn apr_call(&mut self, svc: u8, token: u32, opcode: u32, payload: &[u8]) -> Result<(u32, u32), &'static str> {
+        let r = self.apr_call_exp(svc, 0, token, opcode, payload, APR_BASIC_RSP_RESULT, 2000)?;
+        Ok((r.p[0], r.p[1]))
     }
 
     /// AFE_PORT_CMD_SET_PARAM_V2 / AFE_SVC_CMD_SET_PARAM wrappers.
@@ -602,7 +644,7 @@ fn glink_observe() {
     let g = Glink { desc, tx, rx };
     wr(desc + 4, 0); // our transmit head
     g.cmd(0, 1, GLINK_FEATURES, &[]); // VERSION 1
-    let mut s = Session { g, next_lcid: 3, lcid_of: [0; 16], apr: None, apr_open: false, intents: [0; 64], n_intents: 0, next_iid: 1, last_req: 0, rsp: None, verbose: false };
+    let mut s = Session { g, next_lcid: 3, lcid_of: [0; 16], apr: None, apr_open: false, intents: [0; 64], n_intents: 0, next_iid: 1, last_req: 0, replies: [Reply::default(); 8], n_replies: 0, dport: None, verbose: false };
     if !s.run_until(4000, |s| s.apr_open && s.n_intents > 0) {
         // the DSP gives no send intent until asked
         if let Some((lcid, _)) = s.apr {
@@ -618,12 +660,127 @@ fn glink_observe() {
     crate::kprintln!("[glink] done: descriptor {:x?}", [rd(desc), rd(desc + 4), rd(desc + 8), rd(desc + 12)]);
 }
 
+const SVC_ASM: u8 = 7;
+const SVC_ADM: u8 = 8;
+const PCM_BUF_SIZE: u32 = 0x2000;
+
+/// The playback chain for the quaternary MI2S port, as Linux sets it up for "MultiMedia1": a copp on the port (ADM), a playback stream (ASM) with its PCM format, a
+/// mapped buffer, the stream routed to the copp, run; then two buffers of silence are written and the DSP's completion events are watched. Torn down after.
+fn stream_test(s: &mut Session) {
+    let rd32 = |r: &Reply, i: usize| r.p[i];
+    // ADM: open a copp (`q6adm_device_open`): flags 0, playback (path 1), the AFE port, topology NULL (0x10312), 2 channels, 16 bits, 48 kHz, channel map FL FR
+    let mut open = [0u8; 28];
+    open[2..4].copy_from_slice(&1u16.to_le_bytes());
+    open[4..6].copy_from_slice(&QUAT_MI2S_RX.to_le_bytes());
+    open[8..12].copy_from_slice(&0x0001_0312u32.to_le_bytes());
+    open[12..14].copy_from_slice(&2u16.to_le_bytes());
+    open[14..16].copy_from_slice(&16u16.to_le_bytes());
+    open[16..20].copy_from_slice(&48000u32.to_le_bytes());
+    open[20] = 1; // FL
+    open[21] = 2; // FR
+    let copp = match s.apr_call_exp(SVC_ADM, QUAT_MI2S_RX, (QUAT_MI2S_RX as u32) << 16, 0x0001_0326, &open, 0x0001_0329, 3000) {
+        Ok(r) => {
+            crate::kprintln!("[asm] copp open: reply {:#x} {:x?}", r.opcode, r.p);
+            if r.opcode == 0x0001_0329 { (r.p[1] & 0xFFFF) as u16 } else { 0xFF }
+        }
+        Err(e) => {
+            crate::kprintln!("[asm] copp open: {e}");
+            return;
+        }
+    };
+    let (session, stream) = (1u32, 1u32);
+    let port = ((session << 8) | stream) as u16;
+    // ASM: open a playback stream: legacy session, sink = matrix, 16 bits, no post-processing, multi-channel PCM
+    let mut o = [0u8; 16];
+    o[4..6].copy_from_slice(&0u16.to_le_bytes());
+    o[6..8].copy_from_slice(&16u16.to_le_bytes());
+    o[8..12].copy_from_slice(&0x0001_0C68u32.to_le_bytes());
+    o[12..16].copy_from_slice(&0x0001_0DA5u32.to_le_bytes());
+    let r = s.apr_call_exp(SVC_ASM, port, session, 0x0001_0DB3, &o, APR_BASIC_RSP_RESULT, 3000);
+    crate::kprintln!("[asm] stream open: {:?}", r.map(|r| r.p));
+    // the PCM format of the stream
+    let mut f = [0u8; 24];
+    f[..4].copy_from_slice(&20u32.to_le_bytes()); // format block size
+    f[4..6].copy_from_slice(&2u16.to_le_bytes());
+    f[6..8].copy_from_slice(&16u16.to_le_bytes());
+    f[8..12].copy_from_slice(&48000u32.to_le_bytes());
+    f[12..14].copy_from_slice(&1u16.to_le_bytes()); // signed
+    f[16] = 1;
+    f[17] = 2;
+    let r = s.apr_call_exp(SVC_ASM, port, session, 0x0001_0D98, &f, APR_BASIC_RSP_RESULT, 3000);
+    crate::kprintln!("[asm] media format: {:?}", r.map(|r| r.p));
+    // the buffer: silence (zeros) in the free DRAM, mapped to the DSP (a pool of 4 KiB pages, one region)
+    // the buffer lives in the shared-memory partition with the DSP (an item of its own, aligned to a page): memory the DSP is certain to be allowed to read
+    let pcm_buf = match alloc_item(900, PCM_BUF_SIZE as u64 + 0x1000) {
+        Ok(a) => (a + 0xFFF) & !0xFFF,
+        Err(e) => {
+            crate::kprintln!("[asm] no buffer: {e}");
+            return;
+        }
+    };
+    crate::kprintln!("[asm] PCM buffer at {pcm_buf:#x}");
+    zero(pcm_buf, PCM_BUF_SIZE as u64);
+    let mut m = [0u8; 20];
+    m[0..2].copy_from_slice(&3u16.to_le_bytes()); // ADSP_MEMORY_MAP_SHMEM8_4K_POOL
+    m[2..4].copy_from_slice(&1u16.to_le_bytes());
+    m[8..12].copy_from_slice(&(pcm_buf as u32).to_le_bytes());
+    m[12..16].copy_from_slice(&((pcm_buf >> 32) as u32).to_le_bytes());
+    m[16..20].copy_from_slice(&PCM_BUF_SIZE.to_le_bytes());
+    let handle = match s.apr_call_exp(SVC_ASM, 0, session << 8, 0x0001_0D92, &m, 0x0001_0D93, 3000) {
+        Ok(r) => {
+            crate::kprintln!("[asm] map buffer: reply {:#x} {:x?}", r.opcode, r.p);
+            if r.opcode == 0x0001_0D93 { Some(rd32(&r, 0)) } else { None }
+        }
+        Err(e) => {
+            crate::kprintln!("[asm] map buffer: {e}");
+            None
+        }
+    };
+    // route the stream to the copp (ADM_CMD_MATRIX_MAP_ROUTINGS_V5: RX matrix, one session, one copp)
+    let mut mm = [0u8; 16];
+    mm[4..8].copy_from_slice(&1u32.to_le_bytes());
+    mm[8..10].copy_from_slice(&(session as u16).to_le_bytes());
+    mm[10..12].copy_from_slice(&1u16.to_le_bytes());
+    mm[12..14].copy_from_slice(&copp.to_le_bytes());
+    let r = s.apr_call_exp(SVC_ADM, 0, 0, 0x0001_0325, &mm, APR_BASIC_RSP_RESULT, 3000);
+    crate::kprintln!("[asm] route: {:?}", r.map(|r| r.p));
+    // run the stream
+    let r = s.apr_call_exp(SVC_ASM, port, session, 0x0001_0DAA, &[0u8; 12], APR_BASIC_RSP_RESULT, 3000);
+    crate::kprintln!("[asm] run: {:?}", r.map(|r| r.p));
+    if let Some(h) = handle {
+        // two writes of 4 KiB of silence each (0x400 frames = 21 ms)
+        for seq in 0..2u32 {
+            let mut w = [0u8; 32];
+            let at = pcm_buf + seq as u64 * 0x1000;
+            w[0..4].copy_from_slice(&(at as u32).to_le_bytes());
+            w[4..8].copy_from_slice(&((at >> 32) as u32).to_le_bytes());
+            w[8..12].copy_from_slice(&h.to_le_bytes());
+            w[12..16].copy_from_slice(&0x1000u32.to_le_bytes());
+            w[16..20].copy_from_slice(&seq.to_le_bytes());
+            crate::kprintln!("[asm] write {seq}: sending");
+            let r = s.apr_call_exp(SVC_ASM, port, seq | 0x1000 << 16, 0x0001_0DAB, &w, 0x0001_0D99, 3000);
+            crate::kprintln!("[asm] write {seq}: {:?}", r.map(|r| (r.opcode, r.p)));
+        }
+    }
+    s.run_until(300, |_| false);
+    // tear down: stop the stream, unmap, close the copp
+    let r = s.apr_call_exp(SVC_ASM, port, session, 0x0001_0BCD, &[], APR_BASIC_RSP_RESULT, 3000);
+    crate::kprintln!("[asm] stream close: {:?}", r.map(|r| r.p));
+    if let Some(h) = handle {
+        let r = s.apr_call_exp(SVC_ASM, 0, session << 8, 0x0001_0D94, &h.to_le_bytes(), APR_BASIC_RSP_RESULT, 3000);
+        crate::kprintln!("[asm] unmap: {:?}", r.map(|r| r.p));
+    }
+    s.dport = Some(copp);
+    let r = s.apr_call_exp(SVC_ADM, QUAT_MI2S_RX, (QUAT_MI2S_RX as u32) << 16, 0x0001_0327, &[], APR_BASIC_RSP_RESULT, 3000);
+    crate::kprintln!("[asm] copp close: {:?}", r.map(|r| r.p));
+}
+
 const QUAT_MI2S_RX: u16 = 0x1006;
 
 /// The front end for the quaternary MI2S output, as Linux's `q6afe` and the SDM845 sound card set it up: the bit clock, the port's I2S configuration, then the port started.
 fn audio_frontend(s: &mut Session) {
-    match s.apr_call(SVC_CORE, 0, 0x0001_290C, &[]) {
-        Ok(r) => crate::kprintln!("[afe] core state answer {r:x?}"),
+    match s.apr_call_exp(SVC_CORE, 0, 0, 0x0001_290C, &[], 0x0001_290D, 2000) {
+        Ok(r) => crate::kprintln!("[afe] core state answer {:x?}", r.p),
         Err(e) => crate::kprintln!("[afe] core state: {e}"),
     }
     // the port's four pins (GPIO 58 bit clock, 59 word select, 60 and 61 data, NORTH tile, function 1 = qua_mi2s, 8 mA, no pull; `sdm845.dtsi` quat_mi2s_active): the
@@ -664,6 +821,7 @@ fn audio_frontend(s: &mut Session) {
     let mut st = [0u8; 4];
     st[..2].copy_from_slice(&QUAT_MI2S_RX.to_le_bytes());
     crate::kprintln!("[afe] port start: {:?}", s.apr_call(SVC_AFE, 0, 0x0001_00E5, &st));
+    stream_test(s);
     s.run_until(1000, |_| false);
     crate::kprintln!("[afe] amplifier status with the port running: {:x?}, control {:x?}", status(), super::amp::read_reg(0));
     crate::kprintln!("[afe] intents left {}", s.n_intents);
@@ -672,7 +830,6 @@ fn audio_frontend(s: &mut Session) {
         dump_smp2p("remote before stop", i);
     }
     // is the DSP still answering at all? (the core service)
-    crate::kprintln!("[afe] core state again: {:?}", s.apr_call(SVC_CORE, 0, 0x0001_290C, &[]));
     crate::kprintln!("[afe] port stop: {:?}", s.apr_call(SVC_AFE, 0, 0x0001_00E6, &st));
     crate::kprintln!("[afe] amplifier status after the stop: {:x?}", status());
     super::amp::write_reg(0x00, 0x8245); // back to power-down
