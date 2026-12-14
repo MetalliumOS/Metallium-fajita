@@ -166,6 +166,24 @@ fn read(addr: u32, out: &mut [u8]) -> Result<(), &'static str> {
     finish()
 }
 
+static DEPTH: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// A 16-bit register of the amplifier, once `survey` has set the bus up (None before that or when the chip does not answer).
+pub fn read_reg(reg: u8) -> Option<u16> {
+    let depth = DEPTH.load(core::sync::atomic::Ordering::Relaxed);
+    if depth == 0 {
+        return None;
+    }
+    let mut v = [0u8; 2];
+    write(0x34, &[reg], depth).and_then(|_| read(0x34, &mut v)).ok().map(|_| u16::from_be_bytes(v))
+}
+
+/// Write a 16-bit register (big endian) of the amplifier, once `survey` has set the bus up.
+pub fn write_reg(reg: u8, val: u16) -> bool {
+    let depth = DEPTH.load(core::sync::atomic::Ordering::Relaxed);
+    depth != 0 && write(0x34, &[reg, (val >> 8) as u8, val as u8], depth).is_ok()
+}
+
 pub fn survey() {
     if let Err(e) = power_on() {
         crate::kprintln!("[amp] not powered: {e}");
@@ -180,6 +198,7 @@ pub fn survey() {
     };
     crate::kprintln!("[amp] pins: gpio89 (SDA) cfg {:#x} in {}, gpio90 (SCL) cfg {:#x} in {}", r(pin(TLMM_SOUTH, 89)), r(pin(TLMM_SOUTH, 89) + 4) & 1, r(pin(TLMM_SOUTH, 90)), r(pin(TLMM_SOUTH, 90) + 4) & 1);
     crate::kprintln!("[amp] engine: fw rev {:#x}, tx depth {depth}, status {:#x}, geni status {:#x}", se_r(FW_REVISION_RO), se_r(M_IRQ_STATUS), se_r(0x40));
+    DEPTH.store(depth, core::sync::atomic::Ordering::Relaxed);
     // who answers a one-byte read?
     let mut found = [0u8; 16];
     let mut n = 0;

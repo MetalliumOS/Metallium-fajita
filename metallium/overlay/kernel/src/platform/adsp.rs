@@ -626,6 +626,19 @@ fn audio_frontend(s: &mut Session) {
         Ok(r) => crate::kprintln!("[afe] core state answer {r:x?}"),
         Err(e) => crate::kprintln!("[afe] core state: {e}"),
     }
+    // the port's four pins (GPIO 58 bit clock, 59 word select, 60 and 61 data, NORTH tile, function 1 = qua_mi2s, 8 mA, no pull; `sdm845.dtsi` quat_mi2s_active): the
+    // two clock pins start high (output-high in the tree)
+    for n in 58..=61 {
+        super::touch::w(super::touch::pin(super::touch::TLMM_NORTH, n), 1 << 2 | 3 << 6);
+    }
+    // The amplifier's status register is 0x10 (PLLS bit 1, CLKS bit 6, NOCLK bit 8: `tfa9894_tfafieldnames_N2.h`); register 0 holds its controls (PWDN bit 0, CFE bit 2,
+    // AMPE bit 3): it sits in power-down (0x8245) where the status says nothing. For this check only PWDN is cleared (the amplifier stays disabled: AMPE 0) and set again after.
+    let status = || super::amp::read_reg(0x10);
+    crate::kprintln!("[afe] amplifier status (powered down): {:x?}", status());
+    super::amp::write_reg(0x00, 0x8244);
+    let t = micros();
+    while micros() - t < 20_000 {}
+    crate::kprintln!("[afe] amplifier powered up, no clock yet: control {:x?}, status {:x?}", super::amp::read_reg(0x00), status());
     // the bit clock: AFE_MODULE_CLOCK_SET / AFE_PARAM_ID_CLOCK_SET, internal source, 1.536 MHz (48 kHz x 16 bits x 2 channels)
     let mut clk = [0u8; 20];
     clk[0..4].copy_from_slice(&1u32.to_le_bytes()); // minor version
@@ -652,6 +665,7 @@ fn audio_frontend(s: &mut Session) {
     st[..2].copy_from_slice(&QUAT_MI2S_RX.to_le_bytes());
     crate::kprintln!("[afe] port start: {:?}", s.apr_call(SVC_AFE, 0, 0x0001_00E5, &st));
     s.run_until(1000, |_| false);
+    crate::kprintln!("[afe] amplifier status with the port running: {:x?}, control {:x?}", status(), super::amp::read_reg(0));
     crate::kprintln!("[afe] intents left {}", s.n_intents);
     s.verbose = true;
     if let Some(i) = find_item(SMP2P_IN) {
@@ -660,6 +674,8 @@ fn audio_frontend(s: &mut Session) {
     // is the DSP still answering at all? (the core service)
     crate::kprintln!("[afe] core state again: {:?}", s.apr_call(SVC_CORE, 0, 0x0001_290C, &[]));
     crate::kprintln!("[afe] port stop: {:?}", s.apr_call(SVC_AFE, 0, 0x0001_00E6, &st));
+    crate::kprintln!("[afe] amplifier status after the stop: {:x?}", status());
+    super::amp::write_reg(0x00, 0x8245); // back to power-down
     if let Some(i) = find_item(SMP2P_IN) {
         dump_smp2p("remote after stop", i);
     }
