@@ -46,7 +46,7 @@ fn r32(va: usize) -> u32 {
 }
 
 /// One byte of a peripheral register through its observer channel; `None` if the arbiter reports a failure or never finishes.
-fn read(chan: usize, reg: u32) -> Option<u8> {
+pub(crate) fn read(chan: usize, reg: u32) -> Option<u8> {
     // SAFETY: the command register of an observer channel (a read-only channel: a command only starts a read); aligned volatile write.
     unsafe { core::ptr::write_volatile((chan + CMD) as *mut u32, OP_EXT_READL << 27 | (reg & 0xFF) << 4) };
     for _ in 0..20_000 {
@@ -94,7 +94,7 @@ fn state() -> Option<&'static mut Buttons> {
 }
 
 /// The observer channel of the peripheral `ppid` (slave id << 8 | peripheral number).
-fn channel(ppid: u32) -> Option<usize> {
+pub(crate) fn channel(ppid: u32) -> Option<usize> {
     (0..APIDS).find(|&apid| {
         let v = r32(va(CORE_H) + APID_MAP_V5 + 4 * apid);
         v != 0 && (v >> 8) & 0xFFF == ppid
@@ -148,6 +148,7 @@ pub fn init() {
         }
         None => println!("[buttons] power: no PMIC channel for the PON block"),
     }
+    crate::power::init();
     // SAFETY: see `state`: set once, here, before any `poll`.
     unsafe { *(&raw mut STATE) = Some(Buttons { keys, next: 0, survey: option_env!("FAJITA_PMIC_SURVEY").map(|_| Survey::new()) }) };
 }
@@ -157,6 +158,7 @@ pub fn poll<S: Sink>(s: &mut S) {
     let Some(b) = state() else { return };
     let now = ticks();
     crate::gauge::poll(now);
+    crate::power::poll(now);
     if let Some(sv) = b.survey.as_mut() {
         sv.poll(now);
     }
