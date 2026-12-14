@@ -2,10 +2,10 @@
 //! The OnePlus 6T's modem subsystem task (role 25): the application processor boots the modem (the Hexagon "MSS" with its boot loader image, MBA) because the wifi chip's
 //! firmware service lives on it. This first step does what Linux's `qcom_q6v5_mss.c` (`sdm845_mss`) does before it loads anything: ask the power service for the clocks and rails, then
 //! release the modem from reset (`q6v5_reset_deassert`, the `has_alt_reset` path). With an MBA image in the build (FAJITA_MBA=<file>) it then does `q6v5_mba_load`: the image copied
-//! into the MBA region, the region handed to the modem (the kernel's secure-monitor call, `COPROC_START` 3), its address in the mailbox, the Q6's boot sequence (`q6v5proc_reset`,
+//! into the MBA region, the region handed to the modem (`MEM_ASSIGN`: the kernel checks the range against the capability and makes the secure-monitor call), its address in the mailbox, the Q6's boot sequence (`q6v5proc_reset`,
 //! the SDM845 branch: sleep clock, boot core start, boot command), and the modem's boot ROM's answer: PBL status 1 when the ROM itself ran, MBA status 1 or 2 when it accepted the
 //! MBA's signature and the MBA unlocked its memory protection. Then everything is taken back down: the bus ports halted (`q6v5proc_halt_axi_port`), the reset asserted, the memory
-//! returned (`COPROC_START` 4), the power off.
+//! returned (`MEM_ASSIGN` again), the power off.
 //! Registers (the phone's tree, `qcom,mss@4080000`): Q6 core 0x4080000; the mailbox (RMB) 0x4180000 (+0x04 PBL status, +0x0C MBA status, +0x40 MSS status, +0x44 alt reset); the modem
 //! restart word of the always-on block 0xC2B0000 (bit 0, `AOSS_CC_MSS_RESTART`); the PDC's modem sync reset 0xB2E0100 (bit 0, `PDC_MODEM_SYNC_RESET`).
 use crate::powerd::*;
@@ -17,6 +17,13 @@ const SLOT_Q6: u64 = 1;
 const SLOT_RMB: u64 = 2;
 const SLOT_AOSS: u64 = 3;
 const SLOT_PDC: u64 = 4;
+/// The secure side's environment ids (`QCOM_SCM_VMID_*`) and permissions (`QCOM_SCM_PERM_*`): the apps, and the modem's boot memory.
+const VMID_HLOS: u64 = 0x3;
+const VMID_MSS_MSA: u64 = 0xF;
+const PERM_RW: u64 = 0x6;
+const PERM_RWX: u64 = 0x7;
+const MBA_BYTES: u64 = 0x20_0000;
+const META_BYTES: u64 = 0x4000;
 const SLOT_HALT: u64 = 5;
 const SLOT_MBA: u64 = 6;
 const SLOT_META: u64 = 7;
@@ -166,6 +173,9 @@ pub fn modemd() -> ! {
     println!("[modemd] reset: deassert");
     w.reset_deassert();
     w.mailbox("after the reset release");
+    // the kernel's range check, tried on purpose (nothing is handed over): past the end of the object, unaligned, and an id the board does not know
+    let bad = [mem_assign(SLOT_META, 0, META_BYTES + 0x1000, VMID_HLOS, VMID_MSS_MSA, PERM_RW), mem_assign(SLOT_META, 0x800, 0x1000, VMID_HLOS, VMID_MSS_MSA, PERM_RW), mem_assign(SLOT_META, 0, META_BYTES, VMID_HLOS, 0x2, PERM_RW)];
+    println!("[modemd] MEM_ASSIGN refusals (past the end, unaligned, unknown id; want -5, -5, -1): {bad:?}");
     if MBA.is_empty() {
         println!("[modemd] no MBA image in this build (FAJITA_MBA): nothing to load");
     } else {
@@ -177,7 +187,7 @@ pub fn modemd() -> ! {
     w.reset_assert();
     w.mailbox("after holding it in reset again");
     if !MBA.is_empty() {
-        println!("[modemd] MBA memory back to the apps: {}", svc(COPROC_START, 4, 0, 0, 0, 0)[0] as i64);
+        println!("[modemd] MBA memory back to the apps: {}", mem_assign(SLOT_MBA, 0, MBA_BYTES, VMID_MSS_MSA, VMID_HLOS, PERM_RWX));
     }
     println!("[modemd] power off: {:?}", ask(SLOT_POWERD, OP_MODEM_POWER, 0));
     // (a heartbeat for ten seconds: shows the machine is still running after the test)
@@ -210,7 +220,7 @@ fn wait_us(limit: u64, mut done: impl FnMut() -> bool) -> bool {
 fn mba_test(w: &Windows) {
     println!("[modemd] MBA image: {} bytes; copying to {MBA_PA:#x}", MBA.len());
     w.copy_mba();
-    let r = svc(COPROC_START, 3, 0, 0, 0, 0)[0] as i64;
+    let r = mem_assign(SLOT_MBA, 0, MBA_BYTES, VMID_HLOS, VMID_MSS_MSA, PERM_RW);
     println!("[modemd] MBA memory to the modem: {r}");
     if r != 0 {
         return;
@@ -250,7 +260,7 @@ fn meta_test(w: &Windows) {
         b[..c.len()].copy_from_slice(c);
         wr(w.meta, 4 * i, u32::from_le_bytes(b));
     }
-    let r = svc(COPROC_START, 5, 0, 0, 0, 0)[0] as i64;
+    let r = mem_assign(SLOT_META, 0, META_BYTES, VMID_HLOS, VMID_MSS_MSA, PERM_RW);
     println!("[modemd] metadata memory to the modem: {r}");
     if r != 0 {
         return;
@@ -269,6 +279,6 @@ fn meta_test(w: &Windows) {
         _ => "no verdict in 1 s",
     };
     println!("[modemd] MBA status {st:#x} after the metadata: {verdict}");
-    println!("[modemd] metadata memory back to the apps: {}", svc(COPROC_START, 6, 0, 0, 0, 0)[0] as i64);
+    println!("[modemd] metadata memory back to the apps: {}", mem_assign(SLOT_META, 0, META_BYTES, VMID_MSS_MSA, VMID_HLOS, PERM_RWX));
 }
 

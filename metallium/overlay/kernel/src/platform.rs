@@ -438,13 +438,7 @@ pub fn coproc_start(role: u8, id: u64) -> i64 {
     let load = match (role, id) {
         (20, 1) => audio::coproc_start as fn(u64) -> i64,
         (12, 2) if GPU3D_UP.load(Relaxed) => |_| gpu_sec::coproc_zap(),
-        // the modem task: hand the MBA's memory to the modem (3) and take it back (4); the task copies the image in and starts the core itself
-        (25, 3) => |_| mba_memory(true),
-        (25, 4) => |_| mba_memory(false),
-        // the metadata's page range, the same way (5 to the modem, 6 back)
-        (25, 5) => |_| assign_region(META_REGION, META_REGION_SIZE, true),
-        (25, 6) => |_| assign_region(META_REGION, META_REGION_SIZE, false),
-        (20, _) | (12, _) | (25, _) => return crate::syscall::E_NOSYS,
+        (20, _) | (12, _) => return crate::syscall::E_NOSYS,
         _ => return crate::syscall::E_PERM,
     };
     while PAS_BUSY.swap(true, core::sync::atomic::Ordering::Acquire) {
@@ -455,17 +449,17 @@ pub fn coproc_start(role: u8, id: u64) -> i64 {
     r
 }
 
-fn mba_memory(to_modem: bool) -> i64 {
-    assign_region(MBA_REGION, MBA_REGION_SIZE, to_modem)
-}
-
-/// Hand `[pa, pa + size)` between the apps and the modem (`qcom_scm_assign_mem`): 0 when the secure monitor did it.
-fn assign_region(pa: u64, size: u64, to_modem: bool) -> i64 {
-    let (src, dest, perm) = if to_modem { (scm::VMID_HLOS, scm::VMID_MSS_MSA, scm::PERM_RW) } else { (scm::VMID_MSS_MSA, scm::VMID_HLOS, scm::PERM_RWX) };
-    let (e, r) = scm::assign_mem(pa, size, src, dest, perm);
-    kprintln!("[fajita] memory {pa:#x}+{size:#x} {}: secure monitor error {e}, result {r:#x}", if to_modem { "to the modem" } else { "back to the apps" });
+/// `MEM_ASSIGN`: the secure monitor's memory-assignment call (`qcom_scm_assign_mem`) for a range the syscall has already checked against the caller's capability. Only the two environments
+/// the modem's loader moves memory between are allowed: the apps (VMID 3) and the modem's boot memory (VMID 0xF), with read-write or read-write-execute permission.
+pub fn mem_assign(pa: u64, len: u64, src: u32, dest: u32, perm: u32) -> i64 {
+    let known = |v: u32| v == scm::VMID_HLOS || v == scm::VMID_MSS_MSA;
+    if !known(src) || !known(dest) || src == dest || (perm != scm::PERM_RW && perm != scm::PERM_RWX) || (src != scm::VMID_HLOS && dest != scm::VMID_HLOS) {
+        return crate::syscall::E_PERM;
+    }
+    let (e, r) = scm::assign_mem(pa, len, src, dest, perm);
+    kprintln!("[fajita] memory {pa:#x}+{len:#x} from {src:#x} to {dest:#x}: secure monitor error {e}, result {r:#x}");
     if e != 0 || r != 0 {
-        -2
+        crate::syscall::E_FULL
     } else {
         0
     }
@@ -643,7 +637,8 @@ pub const OBJ_MSS_Q6: u16 = PLATFORM_EXT_FIRST + 28;
 pub const OBJ_MSS_RMB: u16 = PLATFORM_EXT_FIRST + 29;
 pub const OBJ_MSS_AOSS: u16 = PLATFORM_EXT_FIRST + 30;
 pub const OBJ_MSS_PDC: u16 = PLATFORM_EXT_FIRST + 31;
-/// The modem's halt registers (three pages of TCSR: Q6, modem, NoC ports) and the MBA's memory (the phone's `mba_region`, 2 MiB).
+/// The modem's halt registers (three pages of TCSR: Q6, modem, NoC ports) and the MBA's memory (the phone's `mba_region`, 2 MiB). The modem task is handed these as capabilities; what it
+/// does with the memory (`MEM_ASSIGN`) is its own business.
 pub const OBJ_MSS_HALT: u16 = PLATFORM_EXT_FIRST + 32;
 pub const OBJ_MSS_MBA: u16 = PLATFORM_EXT_FIRST + 33;
 /// Where the modem image's metadata (ELF headers and hash segment) is put for the MBA to authenticate: 16 KiB of the unmanaged DRAM (`scm::SCM_BUF` + 64 KiB;
