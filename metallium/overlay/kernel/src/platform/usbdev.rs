@@ -179,7 +179,14 @@ fn ep_cmd(ep: usize, cmd: u32, p0: u32, p1: u32, p2: u32) -> Result<u32, u32> {
     w(par0(ep), p0);
     w(depcmd(ep), cmd | CMD_ACT);
     if cmd & 0xF == CMD_ENDTRANSFER {
-        return Ok(0); // (without the interrupt-on-complete bit it is not waited for: dwc3_send_gadget_ep_cmd)
+        // Not waited for by the status (without the interrupt-on-complete bit there is no completion event), but the controller must have taken the command before another one for the
+        // same endpoint is written: a StartTransfer written while the end is still being processed is the one that never completed (status 0xff) and wedged the endpoint.
+        for _ in 0..200_000 {
+            if r(depcmd(ep)) & CMD_ACT == 0 {
+                break;
+            }
+        }
+        return Ok(0);
     }
     for _ in 0..200_000 {
         let v = r(depcmd(ep));
@@ -221,9 +228,10 @@ impl Gadget {
 
     /// Fill the TRB at `trb` for `len` bytes at `buf` (an offset in the page) and hand it to the controller.
     fn trb(&self, trb: usize, buf: usize, len: u32, ctl: u32) {
-        // (as Linux: a control endpoint's TRB is also the last of its transfer; a bulk transfer's TRB only asks for an event when it is done, and an OUT one continues on a short packet)
+        // (as Linux: the one TRB of a request is also the last of its transfer, so it carries "last" and "interrupt on complete": the controller then ends the transfer itself and reports
+        // XferComplete, and nothing has to be ended by hand before the next one starts. A bulk OUT one also continues on a short packet.)
         let bulk = ctl == TRBCTL_NORMAL;
-        let flags = if !bulk { TRB_HWO | TRB_LST | TRB_IOC | TRB_ISP_IMI } else if trb == TRB_BOUT { TRB_HWO | TRB_IOC | TRB_CSP } else { TRB_HWO | TRB_IOC };
+        let flags = if !bulk { TRB_HWO | TRB_LST | TRB_IOC | TRB_ISP_IMI } else if trb == TRB_BOUT { TRB_HWO | TRB_LST | TRB_IOC | TRB_CSP } else { TRB_HWO | TRB_LST | TRB_IOC };
         let a = (self.pa + buf) as u64;
         let words = [a as u32, (a >> 32) as u32, len & 0xFF_FFFF, ctl | flags];
         for (i, v) in words.iter().enumerate() {
@@ -237,24 +245,33 @@ impl Gadget {
     }
 
     fn start(&mut self, ep: usize, trb: usize) -> bool {
-        // a bulk transfer that reported its TRB done is still open (no "complete" event is asked for): end it before the next one starts (Linux would add the next TRB with an update
-        // instead; one transfer per request is simpler)
+        // (a bulk transfer is over when its XferComplete event has been taken: `active` is cleared there. One that is still active here was never completed, say because the host went
+        // away: it is ended first.)
         if (ep == EP_BULK_IN || ep == EP_BULK_OUT) && self.active[ep] {
             self.end(ep);
-            delay_us(100);
+            delay_us(1000);
         }
         let a = (self.pa + trb) as u64;
-        match ep_cmd(ep, CMD_STARTTRANSFER, (a >> 32) as u32, a as u32, 0) {
-            Ok(v) => {
-                self.rsc[ep] = ((v >> 16) & 0x7F) as u8;
-                self.active[ep] = true;
-                true
-            }
-            Err(s) => {
-                if loud() { crate::kprintln!("[usbdev] start transfer on endpoint {ep} failed (status {s:#x})"); }
-                false
+        // (a start the controller does not take is retried after ending whatever it may still hold for the endpoint: the first IN transfer after the host opened the port used to fail
+        // this way and leave the log silent)
+        for attempt in 0..4 {
+            match ep_cmd(ep, CMD_STARTTRANSFER, (a >> 32) as u32, a as u32, 0) {
+                Ok(v) => {
+                    self.rsc[ep] = ((v >> 16) & 0x7F) as u8;
+                    self.active[ep] = true;
+                    return true;
+                }
+                Err(s) => {
+                    if attempt == 3 && loud() {
+                        crate::kprintln!("[usbdev] start transfer on endpoint {ep} failed (status {s:#x}, {} tries)", attempt + 1);
+                    }
+                    self.active[ep] = true; // (so that `end` really ends it)
+                    self.end(ep);
+                    delay_us(1000);
+                }
             }
         }
+        false
     }
 
     fn end(&mut self, ep: usize) {
@@ -279,11 +296,7 @@ impl Gadget {
             p0 |= ((ep >> 1) as u32) << 17;
         }
         let mut p1 = (ep as u32) << 25 | interval << 16;
-        if kind == 0 {
-            p1 |= 1 << 8;
-        } else {
-            p1 |= 1 << 9;
-        }
+        p1 |= 1 << 8; // XferComplete events (the in-progress ones, bit 9, are for isochronous endpoints)
         if ep <= 1 {
             p1 |= 1 << 10;
         }
@@ -508,10 +521,12 @@ impl Gadget {
                     }
                 }
                 (EP_BULK_IN, 1) | (EP_BULK_IN, 2) => {
+                    self.active[EP_BULK_IN] = false; // (XferComplete: the controller released the transfer with its last TRB)
                     self.tx_cur += self.tx_len;
                     self.tx_busy = false;
                 }
                 (EP_BULK_OUT, 1) | (EP_BULK_OUT, 2) => {
+                    self.active[EP_BULK_OUT] = false;
                     self.invalidate(TRB_BOUT, 16);
                     // SAFETY: the TRB's size word inside the DMA page, after the invalidate; aligned 32-bit volatile read.
                     let left = unsafe { read_volatile((self.va + TRB_BOUT + 8) as *const u32) } & 0xFF_FFFF;
