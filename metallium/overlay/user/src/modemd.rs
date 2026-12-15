@@ -194,6 +194,28 @@ impl Windows {
 
 /// One boot of the modem's boot image and everything taken down again (the steps of `q6v5_mba_load` and `q6v5_mba_reclaim`), logged. `cycle` counts the repeats of a debug build
 /// (FAJITA_MODEM_REPEAT=<n>: the same boot and teardown n times in one boot, to catch a rare hang without rebooting the phone).
+/// The MBA's own text log (`q6v5_dump_mba_logs` of the mainline driver reads the first 0x4000 bytes of the MBA's region): every run of printable characters in it, one line each.
+fn mba_log(w: &Windows) {
+    let mut run = [0u8; 100];
+    let (mut n, mut lines) = (0usize, 0);
+    for i in 0..0x4000usize {
+        let b = rd8(w.mba, i);
+        if (0x20..0x7F).contains(&b) {
+            if n < run.len() {
+                run[n] = b;
+                n += 1;
+            }
+        } else {
+            if n >= 6 && lines < 60 {
+                println!("[modemd] MBA log: {}", core::str::from_utf8(&run[..n]).unwrap_or("?"));
+                lines += 1;
+            }
+            n = 0;
+        }
+    }
+    println!("[modemd] MBA log: {lines} text runs in the first 0x4000 bytes");
+}
+
 fn modem_cycle(w: &Windows) {
     if option_env!("FAJITA_MODEM_QMP").is_some() {
         qmp_load_state(true);
@@ -229,7 +251,11 @@ fn modem_cycle(w: &Windows) {
         println!("[modemd] the modem's memory back to the apps: {}", give(SLOT_REGION, 0, REGION_BYTES, VMID_MSS_MSA, VMID_HLOS, PERM_RWX));
     }
     if !mba().is_empty() {
-        println!("[modemd] MBA memory back to the apps: {}", give(SLOT_MBA, 0, MBA_BYTES, VMID_MSS_MSA, VMID_HLOS, PERM_RWX));
+        let back = give(SLOT_MBA, 0, MBA_BYTES, VMID_MSS_MSA, VMID_HLOS, PERM_RWX);
+        println!("[modemd] MBA memory back to the apps: {back}");
+        if back == 0 && option_env!("FAJITA_MODEM_MBALOG").is_some() {
+            mba_log(w);
+        }
     }
     println!("[modemd] power off: {:?}", ask(SLOT_POWERD, OP_MODEM_POWER, 0));
     if option_env!("FAJITA_MODEM_QMP").is_some() {
@@ -600,6 +626,35 @@ fn crash_reason() {
             continue;
         }
         let involves_modem = hosts & 0xFFFF == 1 || hosts >> 16 == 1;
+        if involves_modem || hosts & 0xFFFF == 0xFFFE {
+            // the cached half: items allocated downwards from `offset_free_cached` to the partition's end (Linux's lookup goes on there when the uncached half has no such item)
+            let (free, cached) = (rd(base, off + 12) as usize, rd(base, off + 16) as usize);
+            println!("[modemd] crash reason: partition {i}: uncached free {free:#x}, cached starts {cached:#x} (of {size:#x})");
+            let mut words = [0u32; 12];
+            for k in 0..12 {
+                if off + cached + 4 * k + 4 <= off + size {
+                    words[k] = rd(base, off + cached + 4 * k);
+                }
+            }
+            println!("[modemd] crash reason: partition {i} cached words {:x?}", words);
+            if hosts & 0xFFFF == 0xFFFE {
+                // the global partition's uncached items
+                let mut p = 32usize;
+                let mut ids = [0u16; 40];
+                let mut ni = 0;
+                while p + 16 <= free && off + p + 16 <= SMEM_BYTES && ni < 40 {
+                    let w0 = rd(base, off + p);
+                    if w0 as u16 != 0xA5A5 {
+                        break;
+                    }
+                    let (sz, pads) = (rd(base, off + p + 4) as usize, rd(base, off + p + 8));
+                    ids[ni] = (w0 >> 16) as u16;
+                    ni += 1;
+                    p += 16 + (pads >> 16) as usize + sz;
+                }
+                println!("[modemd] crash reason: global partition holds items {:?}", &ids[..ni]);
+            }
+        }
         if let Some(at) = smem_find(base, off, 421) {
             let mut text = [0u8; 120];
             let mut n = 0;
