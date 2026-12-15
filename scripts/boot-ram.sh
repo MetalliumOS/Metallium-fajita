@@ -15,5 +15,9 @@ if ! fastboot devices 2>/dev/null | grep -q .; then
     "$HERE/scripts/to-bootloader.sh"
 fi
 fastboot devices | grep -q . || { echo "no phone in fastboot mode" >&2; exit 1; }
-echo "starting $IMG from RAM (no partition is written)"
-fastboot boot "$IMG"
+# `fastboot boot` (RAM-only) is rejected by this device's ABL unless OEM-signed;
+# flash to boot_a instead and reset the slot's retry count so the phone boots normally.
+echo "flashing $IMG to boot_a and rebooting"
+fastboot flash boot_a "$IMG"
+fastboot set_active a
+fastboot reboot

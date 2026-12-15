@@ -19,6 +19,14 @@ fn main() {
         "FAJITA_MODEM_EARLY",
         "FAJITA_MODEM_RMTFS",
         "FAJITA_MODEM_HEAD",
+        "FAJITA_MODEM_SMP2P",
+        "FAJITA_MODEM_GLINKPRE",
+        "FAJITA_MODEM_QMP",
+        "FAJITA_MODEM_PAYLOAD",
+        "FAJITA_MODEM_EXP",
+        "FAJITA_MODEM_REPEAT",
+        "FAJITA_MODEM_MBALOG",
+        "FAJITA_IPA_START",
     ] {
         println!("cargo:rerun-if-env-changed={v}");
         if let Ok(val) = std::env::var(v) {

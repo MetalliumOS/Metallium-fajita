@@ -65,7 +65,7 @@ while sent < len(data):
     if int(sent / 1048576) != int((sent - 65536) / 1048576):
         print(f"\r{sent >> 20} MiB of {len(data) >> 20} sent, {sent / 1048576 / (time.time() - t0):.1f} MiB/s", end="", flush=True)
 print(f"\nsent {sent} bytes in {time.time() - t0:.1f} s")
-seen += drain(8.0)
+seen += drain(float(os.environ.get("LOAD_WAIT", "8")))
 for line in seen.decode(errors="replace").splitlines():
-    if "load" in line or "usbdev" in line:
+    if "load: segment" not in line:
         print("phone:", line)
