@@ -520,15 +520,15 @@ impl Gpu3d {
         self.run(|c, s, q| a6xx::fill(c, s, q, &dst, rect, rgba))
     }
 
-    /// Put the 3D pipeline's six shaders and its border-colour page in the scratch page (after the fence words): the shader image (768 bytes) at +0x100, the page at +0x400
-    /// (0x600 bytes), room for the texture block (80 bytes) at +0xA00. Returns where they are.
+    /// Put the 3D pipeline's seven shaders and its border-colour page in the scratch page (after the fence words): the shader image (896 bytes) at +0x100, the page at +0x500
+    /// (0x600 bytes), the texture block (80 bytes) at +0xB00 and room for 85 vertices at +0xC00. Returns where they are.
     fn stage_3d(&mut self) -> a6xx::Pipeline3d {
         // (staged once: writing and cleaning these 2.3 KB every time made a 3D fill 140 us slower than the 2D one, measured on the phone)
         let off = self.size as usize * 4;
         let p = a6xx::Pipeline3d {
             shaders: self.ring_pa + off as u64 + 0x100,
-            global: self.ring_pa + off as u64 + 0x400,
-            texture: self.ring_pa + off as u64 + 0xA00,
+            global: self.ring_pa + off as u64 + 0x500,
+            texture: self.ring_pa + off as u64 + 0xB00,
             // (every operation re-emits the static state: leaving it out saves 7 us but the textured operations then draw wrong, measured on the phone)
             with_init: true,
         };
@@ -538,14 +538,14 @@ impl Gpu3d {
         self.staged = true;
         let image = a6xx::shader_image();
         for (i, &w) in image.iter().enumerate() {
-            // SAFETY: the scratch page after the ring, inside slot 30's mapping; 0x100 + 768 bytes is inside its 4096.
+            // SAFETY: the scratch page after the ring, inside slot 30's mapping; 0x100 + 896 bytes is inside its 4096.
             unsafe { write_volatile((va(G3D_RING_VA) + off + 0x100 + i * 4) as *mut u32, w) };
         }
         for i in 0..0x600 / 4 {
-            // SAFETY: as above; 0x400 + 0x600 is inside the page.
-            unsafe { write_volatile((va(G3D_RING_VA) + off + 0x400 + i * 4) as *mut u32, 0) };
+            // SAFETY: as above; 0x500 + 0x600 is inside the page.
+            unsafe { write_volatile((va(G3D_RING_VA) + off + 0x500 + i * 4) as *mut u32, 0) };
         }
-        metallium_driver_rt::dma::clean(va(G3D_RING_VA) + off + 0x100, 0x900);
+        metallium_driver_rt::dma::clean(va(G3D_RING_VA) + off + 0x100, 0xA00);
         p
     }
 
@@ -567,12 +567,19 @@ impl Gpu3d {
         self.run_n::<512>(|c, s, q| p.triangle(c, s, q, &dst, &v, blend))
     }
 
+    /// The 3D pipeline's mesh: `count` vertices from `verts` (a GPU address, [`a6xx::VERTEX_BYTES`] each) into `dst`, nothing written outside `clip`.
+    #[allow(clippy::too_many_arguments)]
+    fn mesh_3d(&mut self, dst: a6xx::Target, clip: a6xx::Rect, verts: u64, count: u32, t: a6xx::Transform, blend: a6xx::Blend) -> bool {
+        let p = self.stage_3d();
+        self.run_n::<512>(|c, s, q| p.mesh(c, s, q, &dst, clip, verts, count, t, blend))
+    }
+
     /// The 3D pipeline's textured rectangle: the `rect.w` x `rect.h` pixels at `src_xy` of `src` onto `rect` of `dst`, combined by `blend`.
     fn blit_3d(&mut self, dst: a6xx::Target, rect: a6xx::Rect, src: a6xx::Source, src_xy: (u32, u32), blend: a6xx::Blend) -> bool {
         let p = self.stage_3d();
-        let off = self.size as usize * 4 + 0xA00;
+        let off = self.size as usize * 4 + 0xB00;
         for (i, &w) in a6xx::texture_block(&src).iter().enumerate() {
-            // SAFETY: the scratch page after the ring (slot 30's mapping): +0xA00 + 80 bytes is inside its 4096.
+            // SAFETY: the scratch page after the ring (slot 30's mapping): +0xB00 + 80 bytes is inside its 4096.
             unsafe { write_volatile((va(G3D_RING_VA) + off + i * 4) as *mut u32, w) };
         }
         metallium_driver_rt::dma::clean(va(G3D_RING_VA) + off, 80);
@@ -833,6 +840,42 @@ impl Gpu3d {
         let t2 = counter();
         for r in y0..y1 {
             metallium_driver_rt::dma::flush(base + (r * W + x0) * 4, (x1 - x0) * 4);
+        }
+        self.t_cache += (t1 - t0 + counter() - t2) / 19;
+        self.t_gpu += (t2 - t1) / 19;
+        self.last_use = counter();
+        ok
+    }
+
+    /// A mesh in display buffer `buffer`: `count` vertices (positions in screen pixels, [`a6xx::vertex_words`]) at `verts`, a GPU address the driver has written and cleaned. Two row groups as for a triangle;
+    /// nothing is written outside the screen.
+    fn mesh_rect_3d(&mut self, buffer: usize, verts: u64, count: u32, blend: a6xx::Blend) -> bool {
+        let Some((pa, base)) = self.display(buffer) else { return false };
+        if self.dead {
+            return false;
+        }
+        self.wake();
+        // (the GPU may touch any pixel: the CPU's cached copy of the whole buffer must not hide or overwrite what it writes)
+        let t0 = counter();
+        for r in 0..H {
+            metallium_driver_rt::dma::flush(base + r * W * 4, W * 4);
+        }
+        let t1 = counter();
+        let mut ok = true;
+        match a6xx::row_groups(pa, (W * 4) as u32, 0, H as u32) {
+            Ok(groups) => {
+                for gr in groups.iter().flatten() {
+                    let t = a6xx::Target { addr: gr.surface.addr, pitch: gr.surface.pitch, height: gr.rows };
+                    let step = gr.row_step as f32;
+                    let tr = a6xx::Transform { x_add: gr.x_off as f32, y_mul: 1.0 / step, y_add: 0.5 - (gr.first_row as f32 + 0.5) / step };
+                    ok &= self.mesh_3d(t, a6xx::Rect { x: gr.x_off, y: 0, w: W as u32, h: gr.rows }, verts, count, tr, blend);
+                }
+            }
+            Err(_) => ok = false,
+        }
+        let t2 = counter();
+        for r in 0..H {
+            metallium_driver_rt::dma::flush(base + r * W * 4, W * 4);
         }
         self.t_cache += (t1 - t0 + counter() - t2) / 19;
         self.t_gpu += (t2 - t1) / 19;
@@ -1296,6 +1339,71 @@ pub fn gpu_driver() -> ! {
                 let want_px1 = [0x4c, 0xb3, 0x19, 0xff];
                 let ok = r1 == 0 && r2 == 0 && r3 == 2 && r4 == 2 && r5 == 2 && r6 == 0 && r7 == 2 && a == b && near(px1, want_px1) && inside == 0xFFFF_0000 && outside == 0;
                 println!("[gpu3d] 3D client ops {}", if ok { "ok" } else { "DIFFER from the wanted replies or pixels" });
+            }
+            // 5. a mesh from a vertex buffer: two triangles (a quad, y from 1101 so both parities are covered), then the buffer changed and drawn again, then vertices far outside the clip
+            {
+                let _ = g.fill_rect(0, (590, 1095, 140, 80), 0xFF00_0000);
+                let vb = va(G3D_RING_VA) + g.size as usize * 4 + 0xC00;
+                let vpa = g.ring_pa + g.size as u64 * 4 + 0xC00;
+                let mut put = |verts: &[a6xx::Vertex]| {
+                    for (i, v) in verts.iter().enumerate() {
+                        // (the pipeline writes the first colour byte first: a display pixel reads 0xAARRGGBB, so blue goes first, as for `triangle_rect_3d`)
+                        let v = a6xx::Vertex { rgba: [v.rgba[2], v.rgba[1], v.rgba[0], v.rgba[3]], ..*v };
+                        for (j, w) in a6xx::vertex_words(&v).iter().enumerate() {
+                            // SAFETY: the scratch page after the ring (slot 30): 0xC00 + 85 * 12 bytes is inside its 4096.
+                            unsafe { write_volatile((vb + (i * 3 + j) * 4) as *mut u32, *w) };
+                        }
+                    }
+                    metallium_driver_rt::dma::clean(vb, verts.len() * 12);
+                };
+                let q = |x: f32, y: f32, c: [f32; 4]| a6xx::Vertex { x, y, rgba: c };
+                let (red, green, blue, white) = ([1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0]);
+                // the quad (600, 1101) .. (700, 1151): corners red, green, white, blue
+                put(&[q(600.0, 1101.0, red), q(700.0, 1101.0, green), q(700.0, 1151.0, white), q(600.0, 1101.0, red), q(700.0, 1151.0, white), q(600.0, 1151.0, blue)]);
+                let ok1 = g.mesh_rect_3d(0, vpa, 6, a6xx::Blend::None);
+                g.report("after the mesh");
+                let mut inside = 0u32;
+                let (mut worst, mut outside_bad) = (0.0f32, 0u32);
+                for yy in 1095..1175usize {
+                    for xx in 590..730usize {
+                        // SAFETY: as above.
+                        let got = unsafe { read_volatile(at(xx, yy)) };
+                        let (u, v) = ((xx as f32 + 0.5 - 600.0) / 100.0, (yy as f32 + 0.5 - 1101.0) / 50.0);
+                        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+                            // outside the quad: untouched black
+                            if got != 0xFF00_0000 {
+                                outside_bad += 1;
+                            }
+                            continue;
+                        }
+                        // (on an edge or the diagonal the tie rules decide which triangle draws the pixel: not compared)
+                        if (u - v).abs() < 0.012 || u < 0.012 || v < 0.012 || u > 0.988 || v > 0.988 {
+                            continue;
+                        }
+                        inside += 1;
+                        // upper triangle (u > v): corners red (0,0), green (1,0), white (1,1): u = green + white, v = white -> w_white = v, w_green = u - v, w_red = 1 - u
+                        // lower triangle (u < v): red (0,0), white (1,1), blue (0,1): w_white = u, w_blue = v - u, w_red = 1 - v
+                        let (wr, wg, wb, ww) = if u > v { (1.0 - u, u - v, 0.0, v) } else { (1.0 - v, 0.0, v - u, u) };
+                        let w = [wr + ww, wg + ww, wb + ww, 1.0];
+                        let ch = |sh: u32| ((got >> sh) & 0xff) as f32 / 255.0;
+                        for (c, wanted) in [(ch(16), w[0]), (ch(8), w[1]), (ch(0), w[2]), (ch(24), 1.0)] {
+                            worst = worst.max((c - wanted).abs());
+                        }
+                    }
+                }
+                println!("[gpu3d] mesh: the call {}; {inside} pixels checked, {outside_bad} changed outside the quad, worst channel error {worst:.3}", if ok1 { "ok" } else { "refused" });
+                // the buffer changes under the vertex cache: a smaller quad of one colour drawn on top
+                put(&[q(610.0, 1111.0, blue), q(640.0, 1111.0, blue), q(640.0, 1131.0, blue), q(610.0, 1111.0, blue), q(640.0, 1131.0, blue), q(610.0, 1131.0, blue)]);
+                let ok2 = g.mesh_rect_3d(0, vpa, 6, a6xx::Blend::None);
+                // SAFETY: as above.
+                let (mid, corner_old) = unsafe { (read_volatile(at(625, 1121)), read_volatile(at(690, 1145))) };
+                println!("[gpu3d] mesh again: the call {}; middle of the new quad {mid:#x} (wanted 0xff0000ff), the old quad's far corner {corner_old:#x} (not black)", if ok2 { "ok" } else { "refused" });
+                // vertices far outside the screen: the clip keeps the writes in the screen (the rows below the screen's last are other memory)
+                put(&[q(-4000.0, 2300.0, red), q(9000.0, 2300.0, red), q(500.0, 6000.0, red)]);
+                let ok3 = g.mesh_rect_3d(0, vpa, 3, a6xx::Blend::None);
+                println!("[gpu3d] mesh far outside the screen: the call {}", if ok3 { "ok" } else { "refused" });
+                g.report("after the mesh outside the screen");
+                println!("[gpu3d] 3D mesh {}", if ok1 && ok2 && ok3 && inside > 3000 && outside_bad == 0 && worst < 0.03 && mid == 0xFF00_00FF && corner_old != 0xFF00_0000 { "ok" } else { "DIFFERS from the wanted pixels" });
             }
             // 3. a triangle on rows of both parities, over black
             {
