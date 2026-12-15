@@ -205,6 +205,9 @@ fn modem_cycle(w: &Windows) {
     println!("[modemd] halt words (req/ack/idle): Q6 {}/{}/{}, modem {}/{}/{}, NoC {}/{}/{}", rd(w.halt, HALT_Q6) & 1, rd(w.halt, HALT_Q6 + 4) & 1, rd(w.halt, HALT_Q6 + 8) & 1, rd(w.halt, HALT_MODEM) & 1, rd(w.halt, HALT_MODEM + 4) & 1, rd(w.halt, HALT_MODEM + 8) & 1, rd(w.halt, HALT_NC) & 1, rd(w.halt, HALT_NC + 4) & 1, rd(w.halt, HALT_NC + 8) & 1);
     w.reset_assert();
     w.mailbox("after holding it in reset again");
+    if REGION_AWAY.swap(false, core::sync::atomic::Ordering::Relaxed) {
+        println!("[modemd] the modem's memory back to the apps: {}", give(SLOT_REGION, 0, REGION_BYTES, VMID_MSS_MSA, VMID_HLOS, PERM_RWX));
+    }
     if !mba().is_empty() {
         println!("[modemd] MBA memory back to the apps: {}", give(SLOT_MBA, 0, MBA_BYTES, VMID_MSS_MSA, VMID_HLOS, PERM_RWX));
     }
@@ -227,6 +230,53 @@ const fn crc_table() -> [u32; 256] {
     t
 }
 static CRC: [u32; 256] = crc_table();
+
+/// The image is in the modem's memory (`deliver` copied and checked it); and the memory is with the modem's side (`full_load` handed it over).
+static DELIVERED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static REGION_AWAY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+const REGION_BYTES: u64 = 0x780_0000;
+
+/// `q6v5_mpss_load`'s announcements for the whole image: the region to the modem's side, the start address, "load ready", then the running total of the segments' memory sizes after
+/// each segment, and the MBA's verdict (status 4 = every segment authenticated, the modem started). The memory stays with the modem's side until the reset.
+fn full_load(w: &Windows) {
+    let r = give(SLOT_REGION, 0, REGION_BYTES, VMID_HLOS, VMID_MSS_MSA, PERM_RW);
+    println!("[modemd] full load: the modem's memory to the modem side: {r}");
+    if r != 0 {
+        return;
+    }
+    REGION_AWAY.store(true, core::sync::atomic::Ordering::Relaxed);
+    wr(w.rmb, RMB_CODE_START, REGION_PA);
+    wr(w.rmb, RMB_COMMAND, CMD_LOAD_READY);
+    let (t0, mut total) = (ticks_us(), 0u32);
+    for (i, (pa, filesz, memsz)) in segments().enumerate() {
+        total += memsz;
+        wr(w.rmb, RMB_CODE_LENGTH, total);
+        let t = ticks_us();
+        let mut st = rd(w.rmb, RMB_MBA_STATUS);
+        while ticks_us() - t < 20_000 && (st as i32) >= 0 {
+            st = rd(w.rmb, RMB_MBA_STATUS);
+        }
+        println!("[modemd] full load: segment {i} at {pa:#x} ({filesz:#x} of {memsz:#x} bytes, total {total:#x}): MBA status {st:#x}{}", if (st as i32) < 0 { " REFUSED" } else { "" });
+        if (st as i32) < 0 {
+            return;
+        }
+    }
+    let mut st = 0;
+    let done = wait_us(30_000_000, || {
+        st = rd(w.rmb, RMB_MBA_STATUS);
+        st == 4 || (st as i32) < 0
+    });
+    println!(
+        "[modemd] full load: all announced after {} ms; MBA status {st:#x}: {}",
+        (ticks_us() - t0) / 1000,
+        if st == 4 { "every segment authenticated, the modem is started" } else if !done { "no verdict in 30 s" } else { "REFUSED" }
+    );
+    // (let it run for a few seconds and watch the mailbox)
+    for _ in 0..5 {
+        sleep_us(1_000_000);
+        w.mailbox("a second later");
+    }
+}
 
 fn crc_update(c: u32, b: u8) -> u32 {
     CRC[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8)
@@ -303,6 +353,7 @@ fn deliver() {
         at += filesz as usize;
     }
     println!("[modemd] load: {n} segments copied to the modem's memory, {bad} differ; checked in {} ms", (ticks_us() - t0) / 1000);
+    DELIVERED.store(bad == 0 && n > 0, core::sync::atomic::Ordering::Relaxed);
 }
 
 pub fn modemd() -> ! {
@@ -435,6 +486,8 @@ fn meta_test(w: &Windows) {
     }
     if st == 3 && !head().is_empty() {
         seg_test(w);
+    } else if st == 3 && DELIVERED.load(core::sync::atomic::Ordering::Relaxed) {
+        full_load(w);
     }
 }
 
