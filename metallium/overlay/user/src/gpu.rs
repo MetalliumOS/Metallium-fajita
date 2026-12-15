@@ -321,7 +321,7 @@ struct Gpu3d {
     /// The GPU did not finish a command: nothing is sent to it any more (the callers draw with the CPU), and its state was printed once.
     dead: bool,
     /// The last command list put on the ring (for the failure report).
-    last: [u32; 96],
+    last: [u32; 512],
     last_n: usize,
     last_use: u64,
     switches: u32,
@@ -370,7 +370,7 @@ impl Gpu3d {
             }
         };
         println!("[gpu3d] the Adreno is up after {} ms: ring {mem_pa:#x}, write pointer {}", (counter() - start) / 19_200, g.wptr);
-        Some(Gpu3d { dead: false, last: [0; 96], last_n: 0, fb: [cmd32(G3D_INFO + 16) as u64, cmd32(G3D_INFO + 20) as u64], seq: 0, high: true, last_use: counter(), switches: 0, t_cache: 0, t_gpu: 0, ring_pa: mem_pa, wptr: g.wptr, size: cmd32(G3D_INFO + 12) })
+        Some(Gpu3d { dead: false, last: [0; 512], last_n: 0, fb: [cmd32(G3D_INFO + 16) as u64, cmd32(G3D_INFO + 20) as u64], seq: 0, high: true, last_use: counter(), switches: 0, t_cache: 0, t_gpu: 0, ring_pa: mem_pa, wptr: g.wptr, size: cmd32(G3D_INFO + 12) })
     }
 
     /// Ask the GMU for performance level `index` (`a6xx_gmu_set_freq`, legacy GMU: the DCVS words, then the out-of-band request bit 23, acknowledged in bit 31 of the interrupt
@@ -455,13 +455,19 @@ impl Gpu3d {
     /// Build a command list with `build` (given the scratch page for its fences and a fresh sequence number), put it on the ring and wait until the GPU says it is done: the
     /// completion word `metallium_a6xx` ends every list with.
     fn run(&mut self, build: impl FnOnce(&mut a6xx::CmdBuf<96>, &a6xx::Scratch, u32) -> Result<(), a6xx::Error>) -> bool {
+        self.run_n::<96>(build)
+    }
+
+    /// `run` with room for `N` dwords (the 3D pipeline's list is about 410; `N` is at most the 512 kept for the failure report).
+    fn run_n<const N: usize>(&mut self, build: impl FnOnce(&mut a6xx::CmdBuf<N>, &a6xx::Scratch, u32) -> Result<(), a6xx::Error>) -> bool {
+        const { assert!(N <= 512) };
         if self.dead {
             return false;
         }
         let scratch = a6xx::Scratch { addr: self.ring_pa + self.size as u64 * 4 };
         self.seq = self.seq.wrapping_add(1);
         let seq = self.seq;
-        let mut c = a6xx::CmdBuf::<96>::new();
+        let mut c = a6xx::CmdBuf::<N>::new();
         if build(&mut c, &scratch, seq).is_err() {
             return false;
         }
@@ -510,6 +516,28 @@ impl Gpu3d {
     /// The 2D engine's solid fill of `rect` of `dst`, in `rgba` (bytes in memory order).
     fn fill(&mut self, dst: a6xx::Surface, rect: a6xx::Rect, rgba: [u8; 4]) -> bool {
         self.run(|c, s, q| a6xx::fill(c, s, q, &dst, rect, rgba))
+    }
+
+    /// Put the 3D pipeline's two shaders and its border-colour page in the scratch page (after the fence words): the shader image at +0x100, the page at +0x400. Returns where they are.
+    fn stage_3d(&self) -> a6xx::Pipeline3d {
+        let off = self.size as usize * 4;
+        let image = a6xx::shader_image();
+        for (i, &w) in image.iter().enumerate() {
+            // SAFETY: the scratch page after the ring, inside slot 30's mapping; 0x100 + 256 bytes is inside its 4096.
+            unsafe { write_volatile((va(G3D_RING_VA) + off + 0x100 + i * 4) as *mut u32, w) };
+        }
+        for i in 0..0x600 / 4 {
+            // SAFETY: as above; 0x400 + 0x600 is inside the page.
+            unsafe { write_volatile((va(G3D_RING_VA) + off + 0x400 + i * 4) as *mut u32, 0) };
+        }
+        metallium_driver_rt::dma::clean(va(G3D_RING_VA) + off + 0x100, 0x900);
+        a6xx::Pipeline3d { shaders: self.ring_pa + off as u64 + 0x100, global: self.ring_pa + off as u64 + 0x400 }
+    }
+
+    /// The 3D pipeline's solid rectangle (a two-vertex RECTLIST) of `rect` of `dst`, in `rgba` (floats 0..1).
+    fn fill_3d(&mut self, dst: a6xx::Target, rect: a6xx::Rect, rgba: [f32; 4]) -> bool {
+        let p = self.stage_3d();
+        self.run_n::<512>(|c, s, q| p.fill_rect(c, s, q, &dst, rect, rgba))
     }
 
     /// The 2D engine's copy of the rectangle at `src_xy` of `src` to `rect` of `dst`.
@@ -726,6 +754,45 @@ pub fn gpu_driver() -> ! {
         g.report("after the fill");
         println!("[gpu3d] 2D fill: CCU-flush fence {:#x}, cache-flush fence {:#x}, completion word {:#x}; {count} non-zero words in the surface, first at byte {}", scratch_word(16), scratch_word(24), scratch_word(a6xx::COMPLETION_OFFSET as usize), first as isize);
         println!("[gpu3d] 2D fill {}: pixel inside {inside:#x} (wanted 0xff332211), outside {outside:#x} (wanted 0), ring read {} of {}", if ok && inside == 0xFF33_2211 && outside == 0 { "ok" } else { "FAILED" }, g.reg(CP_RB_RPTR), g.wptr);
+    }
+    // the 3D pipeline: a solid rectangle of the same test surface, drawn as a RECTLIST (a first run of the state Turnip's blitter uses)
+    if option_env!("FAJITA_GPU3D_RECT").is_some() {
+        if let Some(g) = g3d.as_mut() {
+            const SURF_PITCH: u32 = 1024;
+            let surf_off = g.size as usize * 4 + 4096;
+            let surf = g.ring_pa + surf_off as u64;
+            let px = |x: usize, y: usize| (va(G3D_RING_VA) + surf_off + y * SURF_PITCH as usize + x * 4) as *const u32;
+            let (rx, ry, rw, rh) = (64usize, 24usize, 64usize, 32usize);
+            let want = 0xFF99_6633u32; // R 0.2 -> 0x33, G 0.4 -> 0x66, B 0.6 -> 0x99, A 1.0 -> 0xff, red in the low byte as the 2D fill's
+            println!("[gpu3d] 3D rectangle test starting: {rw}x{rh} at ({rx}, {ry}) of the surface at {surf:#x}");
+            g.report("before the 3D rectangle");
+            let ok = g.fill_3d(a6xx::Target { addr: surf, pitch: SURF_PITCH, height: 64 }, a6xx::Rect { x: rx as u32, y: ry as u32, w: rw as u32, h: rh as u32 }, [0.2, 0.4, 0.6, 1.0]);
+            println!("[gpu3d] 3D rectangle: the CP {} the commands", if ok { "read" } else { "did NOT read" });
+            g.report("after the 3D rectangle");
+            metallium_driver_rt::dma::flush(va(G3D_RING_VA) + surf_off, 65536);
+            // the bounding box of what is not zero (outside the 2D test's own rectangle), and how many pixels have the wanted value
+            let (mut x0, mut y0, mut x1, mut y1, mut n, mut hit) = (usize::MAX, usize::MAX, 0usize, 0usize, 0usize, 0usize);
+            for y in 0..64 {
+                for x in 0..256 {
+                    if (8..40).contains(&x) && (4..20).contains(&y) {
+                        continue;
+                    }
+                    // SAFETY: inside the 64 KiB surface (256 x 64 pixels of 4 bytes) mapped with slot 30.
+                    let v = unsafe { read_volatile(px(x, y)) };
+                    if v != 0 {
+                        n += 1;
+                        (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+                        if v == want {
+                            hit += 1;
+                        }
+                    }
+                }
+            }
+            // SAFETY: as above.
+            let (mid, corner0, corner1) = unsafe { (read_volatile(px(rx + rw / 2, ry + rh / 2)), read_volatile(px(rx, ry)), read_volatile(px(rx + rw - 1, ry + rh - 1))) };
+            println!("[gpu3d] 3D rectangle: {n} non-zero pixels ({hit} of the wanted {want:#x}), box ({x0}, {y0}) .. ({x1}, {y1}); middle {mid:#x}, first {corner0:#x}, last {corner1:#x}");
+            println!("[gpu3d] 3D rectangle {}", if ok && hit == rw * rh && n == hit { "ok" } else { "DIFFERS from the wanted rectangle" });
+        }
     }
     // a rectangle of the real display buffer, through `fill_rect` (odd and even rows, an odd first row)
     if let Some(g) = g3d.as_mut() {
