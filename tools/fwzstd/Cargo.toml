@@ -1,0 +1,13 @@
+[package]
+name = "fwzstd"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-only"
+
+[dependencies]
+metallium-zstd = { path = "../../../Metallium-kernel/libs/metallium-zstd", default-features = false }
+
+[workspace]
+
+[profile.release]
+opt-level = 3

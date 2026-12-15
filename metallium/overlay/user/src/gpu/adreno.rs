@@ -28,8 +28,10 @@ const GMU_SIZE: usize = 0x26_000;
 const PDC_SIZE: usize = 0x6000;
 const PDC_SEQ_SIZE: usize = 0x1000;
 /// linux-firmware's GMU image and CP microcode (empty unless the build was made with `FAJITA_GPU3D=1`; see `scripts/build-metallium.sh`).
-static GMU_FW: &[u8] = include_bytes!("a630_gmu.bin");
-static SQE_FW: &[u8] = include_bytes!("a630_sqe.fw");
+/// They come from the firmware store (role 26): the endpoint in slot 21, each image in a slot of its own (22, 23). Empty when the build had none.
+const SLOT_FWD: u64 = 21;
+fn gmu_fw() -> &'static [u8] { crate::fwd::open(SLOT_FWD, crate::fwd::FW_GMU, 22) }
+fn sqe_fw() -> &'static [u8] { crate::fwd::open(SLOT_FWD, crate::fwd::FW_SQE, 23) }
 
 /// Where the windows are mapped (the caller maps the slots first) and the memory the kernel set aside, with its parts (from the kernel's words in the command page).
 pub struct Setup {
@@ -625,10 +627,10 @@ const RING_BYTES: usize = 32768; // (the kernel's `gpu_sec::RING_BYTES`)
 /// access-protection and UBWC tables are left out: not needed to run commands), the ringbuffer, and the CP's first packet (`CP_ME_INIT`).
 /// The GPU is still in secure mode: the zap shader is the next step.
 fn stage4b() -> Result<(), &'static str> {
-    if SQE_FW.len() < 4096 {
+    if sqe_fw().len() < 4096 {
         return Err("no CP microcode in this build");
     }
-    let ucode = &SQE_FW[4..]; // (`adreno_fw_create_bo`: the first dword is not part of the image)
+    let ucode = &sqe_fw()[4..]; // (`adreno_fw_create_bo`: the first dword is not part of the image)
     if ucode.len() > layout().ucode_bytes {
         return Err("the CP microcode does not fit the memory set aside for it");
     }
@@ -761,16 +763,16 @@ pub fn bring_up(setup: Setup) -> Result<Gpu, &'static str> {
     ] {
         println!("[gpu] GMU {name} ({:#x}) = {:#x}", GPU + reg * 4, gmu(reg));
     }
-    if GMU_FW.len() != 0x8000 {
-        println!("[gpu] GMU firmware: {} bytes (the legacy A630 image is 32768): not loaded", GMU_FW.len());
+    if gmu_fw().len() != 0x8000 {
+        println!("[gpu] GMU firmware: {} bytes (the legacy A630 image is 32768): not loaded", gmu_fw().len());
         return Err("no usable GMU firmware in this build");
     }
     rpmh_init();
     // the legacy image is one block for the instruction memory (`a6xx_gmu_fw_load`, gmu->legacy)
-    for (i, c) in GMU_FW.chunks_exact(4).enumerate() {
+    for (i, c) in gmu_fw().chunks_exact(4).enumerate() {
         gmu_w(GMU_CM3_ITCM_START + i, u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
     }
-    let bad = GMU_FW.chunks_exact(4).enumerate().filter(|(i, c)| gmu(GMU_CM3_ITCM_START + i) != u32::from_le_bytes([c[0], c[1], c[2], c[3]])).count();
+    let bad = gmu_fw().chunks_exact(4).enumerate().filter(|(i, c)| gmu(GMU_CM3_ITCM_START + i) != u32::from_le_bytes([c[0], c[1], c[2], c[3]])).count();
     println!("[gpu] GMU firmware: 8192 words written to the M3's instruction memory, {bad} read back differently");
     stage2b()?;
     match WPTR.load(Ordering::Relaxed) {

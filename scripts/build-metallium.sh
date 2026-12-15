@@ -22,6 +22,7 @@ GENERAL="$(cd "${METALLIUM_OS:-$HERE/../Metallium-kernel}" && pwd)"
 STAGE="$HERE/metallium/stage"
 OVERLAY="$HERE/metallium/overlay"
 OUT="$HERE/metallium/out"
+mkdir -p "$OUT"
 
 assemble() { # assemble <kernel|user>
     local part="$1"
@@ -40,7 +41,7 @@ assemble user
 
 # The GPU's GMU firmware (linux-firmware's a630_gmu.bin, proprietary: never committed here). A build with FAJITA_GPU3D=1 needs it
 # (GMU_FW=<file> or the system's /usr/lib/firmware/qcom/a630_gmu.bin[.zst]); any other build gets an empty file, which the probe refuses.
-GMU_BIN="$STAGE/user/src/gpu/a630_gmu.bin"
+GMU_BIN="$OUT/a630_gmu.bin" # (not compiled into any task: it goes into the firmware archive, below)
 : > "$GMU_BIN"
 if [ "${FAJITA_GPU3D:-0}" != 0 ]; then
     if [ -n "${GMU_FW:-}" ]; then cp "$GMU_FW" "$GMU_BIN"
@@ -49,7 +50,7 @@ if [ "${FAJITA_GPU3D:-0}" != 0 ]; then
     else echo "FAJITA_GPU3D=1 needs the GMU firmware: set GMU_FW=<a630_gmu.bin>" >&2; exit 1; fi
 fi
 # ... and the CP's microcode (a630_sqe.fw, same rules: SQE_FW=<file> or the system's copy)
-SQE_BIN="$STAGE/user/src/gpu/a630_sqe.fw"
+SQE_BIN="$OUT/a630_sqe.fw"
 : > "$SQE_BIN"
 if [ "${FAJITA_GPU3D:-0}" != 0 ]; then
     if [ -n "${SQE_FW:-}" ]; then cp "$SQE_FW" "$SQE_BIN"
@@ -57,21 +58,11 @@ if [ "${FAJITA_GPU3D:-0}" != 0 ]; then
     elif [ -f /usr/lib/firmware/qcom/a630_sqe.fw ]; then cp /usr/lib/firmware/qcom/a630_sqe.fw "$SQE_BIN"
     else echo "FAJITA_GPU3D=1 needs the CP microcode: set SQE_FW=<a630_sqe.fw>" >&2; exit 1; fi
 fi
-# The modem's boot image (MBA) for the modem task (FAJITA_MBA=<file>; never committed). Without it the task loads nothing.
-MBA_BIN="$STAGE/user/src/modemd_mba.mbn"
-: > "$MBA_BIN"
-[ -z "${FAJITA_MBA:-}" ] || cp "$FAJITA_MBA" "$MBA_BIN"
-# ... and the modem image's metadata (its .mdt: ELF headers and hash segment, FAJITA_MODEM_META=<file>), which the MBA authenticates.
-META_BIN="$STAGE/user/src/modemd_meta.bin"
-: > "$META_BIN"
-[ -z "${FAJITA_MODEM_META:-}" ] || cp "$FAJITA_MODEM_META" "$META_BIN"
-# ... and the start of the modem image as it lies in memory (FAJITA_MODEM_HEAD=<file>), for the segment test (FAJITA_MODEM_EXP=1..3).
-HEAD_BIN="$STAGE/user/src/modemd_head.bin"
-: > "$HEAD_BIN"
-[ -z "${FAJITA_MODEM_HEAD:-}" ] || cp "$FAJITA_MODEM_HEAD" "$HEAD_BIN"
+# The modem's images (FAJITA_MBA=<mba.mbn>, FAJITA_MODEM_META=<modem.mdt>, FAJITA_MODEM_HEAD=<the start of the modem image as it lies in memory>, for the segment tests
+# FAJITA_MODEM_EXP; never committed) are not compiled into any task: they go into the firmware archive after the RAM disk (below), which only the firmware store (role 26) can read.
 # ... and the zap shader. It is signed for one device: use the phone's own (adb root; adb pull /vendor/firmware/a630_zap.elf) as ZAP_FW=<file>.
 # (linux-firmware's sdm845/a630_zap.mbn is the fallback, and the secure side refuses it on a retail phone.)
-ZAP_BIN="$STAGE/kernel/src/platform/a630_zap.mbn"
+ZAP_BIN="$OUT/a630_zap.mbn"
 : > "$ZAP_BIN"
 if [ "${FAJITA_GPU3D:-0}" != 0 ]; then
     if [ -n "${ZAP_FW:-}" ]; then cp "$ZAP_FW" "$ZAP_BIN"
@@ -83,9 +74,9 @@ fi
 # The audio DSP's firmware (the phone's own: adb root; adb pull /vendor/firmware_mnt/image/adsp.mdt and adsp.b00..b13 into one directory): the split files are
 # joined into one ELF (each segment file at its program header's file offset, as the kernel's loader expects), only with FAJITA_ADSP_START=1.
 # the loudspeaker amplifier's container file (vendor firmware of the phone, FAJITA_TFA_CNT=<file>, never committed), empty without it
-TFA_BIN="$STAGE/user/src/audiod/tfa98xx.cnt"
+TFA_BIN="$OUT/tfa98xx.cnt"
 if [ -n "${FAJITA_TFA_CNT:-}" ]; then cp "$FAJITA_TFA_CNT" "$TFA_BIN"; else : > "$TFA_BIN"; fi
-ADSP_BIN="$STAGE/kernel/src/platform/adsp.elf"
+ADSP_BIN="$OUT/adsp.elf"
 : > "$ADSP_BIN"
 if [ "${FAJITA_ADSP_START:-0}" != 0 ]; then
     [ -f "${FAJITA_ADSP_FW:-}/adsp.mdt" ] || { echo "FAJITA_ADSP_START=1 needs FAJITA_ADSP_FW=<directory with adsp.mdt and adsp.b00..>" >&2; exit 1; }
@@ -117,8 +108,6 @@ patch() { # patch <file> <from> <to> <count>
 }
 patch "$STAGE/kernel/src/boot.S" '#0x4008, lsl #16' '#0xC008, lsl #16' 2
 patch "$STAGE/kernel/linker.ld" '0x40080000' '0xC0080000' 3
-# the kernel maps its image with one 4 KiB table per 2 MiB block (8 hold up to 12 MiB); the audio DSP firmware makes the image 13 MB: 16 tables then
-[ "${FAJITA_ADSP_START:-0}" = 0 ] || patch "$STAGE/kernel/src/mmu.rs" 'pub const KERNEL_L3_N: usize = 8;' 'pub const KERNEL_L3_N: usize = 16;' 1
 # FAJITA_NOKASLR=1 (debug): the kernel stays where the boot loader put it instead of moving to a random place in RAM (to find out whether a placement can reset the phone).
 # FAJITA_KASLR_AT=0x<address> (debug): the kernel always moves to that address (a page-aligned one inside RAM where the image fits).
 [ -z "${FAJITA_KASLR_AT:-}" ] || patch "$STAGE/kernel/src/kaslr.rs" 'let at = LINK_BASE + rng.below(n) as usize \* PAGE;' "let at = ${FAJITA_KASLR_AT}usize;" 1
@@ -179,6 +168,9 @@ for part in kernel user; do
     sed -i "s#path = \"\.\./#path = \"$GENERAL/$part/../#g" "$STAGE/$part/Cargo.toml"
     grep -q '^\[workspace\]' "$STAGE/$part/Cargo.toml" || printf '\n[workspace]\n' >> "$STAGE/$part/Cargo.toml"
 done
+# the kernel and the firmware store unpack the firmware archive's images with the general tree's decoder (no allocation)
+sed -i "/^metallium-zram = /a metallium-zstd = { path = \"$GENERAL/libs/metallium-zstd\", default-features = false }" "$STAGE/kernel/Cargo.toml"
+sed -i "/^metallium-driver-rt = /a metallium-zstd = { path = \"$GENERAL/libs/metallium-zstd\", default-features = false }" "$STAGE/user/Cargo.toml"
 # the Adreno command-stream crate (MIT/Apache, in the graphics repository next to this one): the display driver builds its GPU commands with it
 GFX="${METALLIUM_GRAPHICS:-$HERE/../Metallium-graphics}"
 if [ -d "$GFX/crates/metallium-a6xx" ]; then
@@ -270,13 +262,17 @@ if [ -z "${DISK:-}" ]; then
     ( cd "$GENERAL" && python3 tools/mkdisk.py "$DISK" )
 fi
 [ -f "$DISK" ] || { echo "no disk image at $DISK" >&2; exit 1; }
+# the firmware archive after the disk (scripts/mkfwarchive.py; numbers as in user/src/fwd.rs: 1 the MBA, 2 the modem's metadata, 3 the start of the modem image, 6 and 7 the GPU's GMU firmware and CP microcode, 8 the amplifier's container, 4 the audio DSP's firmware, 5 the GPU's zap shader: the last two are read by the kernel, which hands them to the secure monitor). The disk file itself is not touched.
+RAMDISK="$OUT/ramdisk.img"
+# (the images are packed with the project's own Zstandard encoder, which the kernel's allocation-free decoder reads: tools/fwzstd)
+( cd "$HERE/tools/fwzstd" && cargo build --release --offline -q ) || { echo "cannot build tools/fwzstd" >&2; exit 1; }
+FWZSTD="$HERE/tools/fwzstd/target/release/fwzstd" python3 "$HERE/scripts/mkfwarchive.py" "$DISK" "$RAMDISK" "1=${FAJITA_MBA:-}" "2=${FAJITA_MODEM_META:-}" "3=${FAJITA_MODEM_HEAD:-}" "6=$GMU_BIN" "7=$SQE_BIN" "8=$TFA_BIN" "4=$ADSP_BIN" "5=$ZAP_BIN"
 
 # boot image header version 0 (kernel + appended tree + ramdisk), 4 KiB pages, the offsets LineageOS uses for this phone. The OS version and
 # patch level only matter to the keymaster; they are set to the installed LineageOS's so ABL has nothing to complain about.
-# (the ramdisk sits 16 MiB above the kernel; the audio DSP firmware makes the kernel 13 MB plus its .bss, which then runs into it: 32 MiB then)
+# (the ramdisk sits 16 MiB above the kernel; no firmware is in the kernel image any more, so it stays small)
 RAMDISK_OFFSET=0x01000000
-[ "${FAJITA_ADSP_START:-0}" = 0 ] || RAMDISK_OFFSET=0x02000000
 mkbootimg --header_version 0 --pagesize 4096 --base 0x00000000 --kernel_offset 0x00008000 --ramdisk_offset "$RAMDISK_OFFSET" --tags_offset 0x00000100 \
     --os_version 15.0.0 --os_patch_level 2025-05 --cmdline "metallium" \
-    --kernel "$OUT/Image.gz-dtb" --ramdisk "$DISK" -o "$OUT/boot.img"
+    --kernel "$OUT/Image.gz-dtb" --ramdisk "$RAMDISK" -o "$OUT/boot.img"
 ls -l "$OUT/boot.img"

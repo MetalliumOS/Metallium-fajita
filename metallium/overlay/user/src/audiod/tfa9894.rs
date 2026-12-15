@@ -10,7 +10,9 @@
 use super::amp;
 use crate::*;
 
-static CONTAINER: &[u8] = include_bytes!("tfa98xx.cnt");
+/// The container comes from the firmware store (role 26): the endpoint in slot 7 (audiod's), the image in slot 8. Empty until `prepare` has asked, and when the build had none.
+const SLOT_FWD: u64 = 7;
+fn container() -> &'static [u8] { crate::fwd::image(crate::fwd::FW_TFA) }
 
 // the registers of the N1 silicon
 const CF_CTRL: u8 = 0x90; // RST bit 0, DMEM bits 1-2, AIF bit 3, CFINT bit 4, REQCMD bit 8
@@ -78,11 +80,11 @@ fn mem_read_word(addr: u16, dmem: u16) -> Result<u32, &'static str> {
 // ---- the container
 
 fn u32_at(o: usize) -> u32 {
-    u32::from_le_bytes([CONTAINER[o], CONTAINER[o + 1], CONTAINER[o + 2], CONTAINER[o + 3]])
+    u32::from_le_bytes([container()[o], container()[o + 1], container()[o + 2], container()[o + 3]])
 }
 
 fn u16_at(o: usize) -> u16 {
-    u16::from_le_bytes([CONTAINER[o], CONTAINER[o + 1]])
+    u16::from_le_bytes([container()[o], container()[o + 1]])
 }
 
 /// A descriptor pointer: (offset, type).
@@ -101,16 +103,16 @@ const T_CMD: u8 = 21;
 
 fn cstr(o: usize) -> &'static str {
     let mut e = o;
-    while CONTAINER[e] != 0 {
+    while container()[e] != 0 {
         e += 1;
     }
-    core::str::from_utf8(&CONTAINER[o..e]).unwrap_or("?")
+    core::str::from_utf8(&container()[o..e]).unwrap_or("?")
 }
 
 /// The items of the (only) device list: (count, offset of the item pointers).
 fn device_items() -> (usize, usize) {
     let (o, _) = ptr(0x2e);
-    (CONTAINER[o] as usize, o + 12)
+    (container()[o] as usize, o + 12)
 }
 
 /// The items of profile `n` (counting the profiles in the device list): (count, offset of the item pointers).
@@ -146,7 +148,7 @@ fn write_settings(count: usize, items: usize, stop_at_default: bool) -> Result<(
                 bf_set(f, v)?;
             }
             T_REGISTER => {
-                let (a, v, m) = (CONTAINER[o], u16_at(o + 1), u16_at(o + 3));
+                let (a, v, m) = (container()[o], u16_at(o + 1), u16_at(o + 3));
                 let old = rr(a)?;
                 rw(a, (old & !m) | (v & m))?;
             }
@@ -209,35 +211,35 @@ fn write_file(o: usize) -> Result<(), &'static str> {
         0x474D => {
             // "MG": 36-byte header, then the message
             println!("[tfa] message file {} bytes", size - 36);
-            dsp_msg(&CONTAINER[hdr + 36..hdr + size])
+            dsp_msg(&container()[hdr + 36..hdr + size])
         }
         0x5053 => {
             // "SP": the speaker file: 73-byte header, 3 bytes of firmware version, then the message
             println!("[tfa] speaker file {} (name {}) {} bytes", cstr(hdr + 36), cstr(hdr + 36 + 8), size - 76);
-            dsp_msg(&CONTAINER[hdr + 76..hdr + size])
+            dsp_msg(&container()[hdr + 76..hdr + size])
         }
         0x5056 => {
             // "VP": header, version (3), number of steps (1), then step 0: registers, messages
             let mut p = hdr + 36 + 4;
-            let nregs = CONTAINER[p] as usize;
+            let nregs = container()[p] as usize;
             let regs = p + 1;
             p = regs + 4 * nregs;
-            let nmsg = CONTAINER[p] as usize;
+            let nmsg = container()[p] as usize;
             p += 1;
             for _ in 0..nmsg {
-                let (t, len) = (CONTAINER[p], (CONTAINER[p + 1] as usize) << 16 | (CONTAINER[p + 2] as usize) << 8 | CONTAINER[p + 3] as usize);
+                let (t, len) = (container()[p], (container()[p + 1] as usize) << 16 | (container()[p + 2] as usize) << 8 | container()[p + 3] as usize);
                 let body = p + 4;
                 p = body + if t == 3 { len } else { len * 3 };
                 if t == 3 {
                     continue; // tuning-tool information, not for the DSP
                 }
                 println!("[tfa] volume step 0: message type {t}, {len} words");
-                dsp_msg(&CONTAINER[body..body + len * 3])?;
+                dsp_msg(&container()[body..body + len * 3])?;
             }
             for k in 0..nregs {
                 let at = regs + 4 * k;
-                let field = u16::from_le_bytes([CONTAINER[at + 1], CONTAINER[at]]);
-                let value = CONTAINER[at + 2] as u16;
+                let field = u16::from_le_bytes([container()[at + 1], container()[at]]);
+                let value = container()[at + 2] as u16;
                 println!("[tfa] volume step 0: bit field {field:04x} = {value}");
                 bf_set(field, value)?;
             }
@@ -255,7 +257,7 @@ fn write_files() -> Result<(), &'static str> {
         match t {
             T_CMD => {
                 let n = u16_at(o) as usize;
-                dsp_msg(&CONTAINER[o + 2..o + 2 + n])?;
+                dsp_msg(&container()[o + 2..o + 2 + n])?;
             }
             T_FILE => write_file(o)?,
             _ => {}
@@ -330,7 +332,7 @@ fn load_patch() -> Result<usize, &'static str> {
         if total != size {
             println!("[tfa] patch sizes: file {size}, header {total}");
         }
-        let data = &CONTAINER[hdr + 36..hdr + total];
+        let data = &container()[hdr + 36..hdr + total];
         if data.len() < 6 {
             return Err("patch too short");
         }
@@ -377,11 +379,12 @@ fn load_patch() -> Result<usize, &'static str> {
 /// Bring the amplifier's DSP up, load its protection settings and read its firmware interface version. The output stage stays off (AMPE and DCA are not set).
 /// Returns whether the amplifier is ready for `enable`.
 pub fn prepare() -> bool {
-    if CONTAINER.len() < 0x40 {
+    crate::fwd::open(SLOT_FWD, crate::fwd::FW_TFA, 8);
+    if container().len() < 0x40 {
         println!("[tfa] no container file in this build (FAJITA_TFA_CNT)");
         return false;
     }
-    println!("[tfa] container {} bytes", CONTAINER.len());
+    println!("[tfa] container {} bytes", container().len());
     let r = (|| -> Result<(), &'static str> {
         startup()?;
         println!("[tfa] initCF reached, status {:04x}, control {:04x}", rr(0x10)?, rr(0x00)?);

@@ -19,7 +19,6 @@ const SMMU_STLBIALL: usize = 0x60;
 const SMMU_STLBGSYNC: usize = 0x70;
 const SMMU_STLBGSTATUS: usize = 0x74;
 /// The zap shader: a signed Qualcomm ELF (empty unless built with `FAJITA_GPU3D=1`, see `scripts/build-metallium.sh`).
-static ZAP_FW: &[u8] = include_bytes!("a630_zap.mbn");
 
 /// The memory set aside for the GPU, one block, in pages from its start: the CP's ringbuffer, the scratch page after it, a drawing surface, room for the CP's microcode, the GMU's
 /// message table and log, and the GMU's debug region. The task gets the whole of it as one object and finds the parts from the words in its command page.
@@ -215,8 +214,11 @@ fn le32(b: &[u8], at: usize) -> u32 {
 /// Load the zap shader the way `qcom_mdt_load` and `adreno_zap_shader_load` do: the metadata (ELF header, program headers, hash segment) to the secure
 /// side, memory setup for the region, the code segment into the region, then authenticate and release it. After it the GPU may leave secure mode.
 fn zap_shader() -> Result<(), &'static str> {
+    super::fw_with(super::FW_ZAP, zap_load).unwrap_or(Err("no zap shader in this build"))
+}
+
+fn zap_load(fw: &[u8]) -> Result<(), &'static str> {
     use super::fdt::low_ptr;
-    let fw = ZAP_FW;
     if fw.len() < 52 + 32 || &fw[..4] != b"\x7fELF" {
         return Err("no zap shader in this build");
     }

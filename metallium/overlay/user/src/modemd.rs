@@ -27,24 +27,32 @@ const META_BYTES: u64 = 0x4000;
 const SLOT_REGION: u64 = 8;
 const REGION_VA: usize = 0xA100_0000; // 120 MiB: a big handle
 const REGION_PA: u32 = 0x8E00_0000;
-/// The start of the modem image as it lies in the modem's memory (FAJITA_MODEM_HEAD=<file>: the first segments at their offsets, zeros between them).
-static HEAD: &[u8] = include_bytes!("modemd_head.bin");
 const RMB_CODE_START: usize = 0x14;
 const RMB_CODE_LENGTH: usize = 0x18;
 const CMD_LOAD_READY: u32 = 2;
+/// The images come from the firmware store (role 26), not from this task's own image: the endpoint in slot 9, each image in a slot of its own (12..14; slot 15 is the console) and at a handle of its own, kept
+/// mapped (a modem restart needs them again). Empty when the build had none (FAJITA_MBA, FAJITA_MODEM_META, FAJITA_MODEM_HEAD).
+const SLOT_FWD: u64 = 9;
+fn mba() -> &'static [u8] { fwd::image(fwd::FW_MBA) }
+fn meta() -> &'static [u8] { fwd::image(fwd::FW_MODEM_META) }
+fn head() -> &'static [u8] { fwd::image(fwd::FW_MODEM_HEAD) }
+fn fetch_images() {
+    for (n, id) in [fwd::FW_MBA, fwd::FW_MODEM_META, fwd::FW_MODEM_HEAD].into_iter().enumerate() {
+        fwd::open(SLOT_FWD, id, 12 + n as u64);
+    }
+    println!("[modemd] images from the firmware store: MBA {} bytes, metadata {}, image head {}", mba().len(), meta().len(), head().len());
+}
 const SLOT_HALT: u64 = 5;
 const SLOT_MBA: u64 = 6;
 const SLOT_META: u64 = 7;
 const META_VA: usize = 0x8025_0000; // 16 KiB
 const META_PA: u32 = 0x9801_0000;
-static META: &[u8] = include_bytes!("modemd_meta.bin");
 const RMB_COMMAND: usize = 0x08;
 const RMB_META: usize = 0x10;
 const CMD_META_DATA_READY: u32 = 1;
 const HALT_VA: usize = 0x8024_0000; // 3 pages: a big handle is not needed (64 KiB a handle)
 const MBA_VA: usize = 0xA000_0000; // 2 MiB: a big handle
 const MBA_PA: u32 = 0x9660_0000;
-static MBA: &[u8] = include_bytes!("modemd_mba.mbn");
 /// Q6 core registers (`QDSP6v65`): the sleep clock, boot core start, boot command.
 const QDSP6SS_SLEEP: usize = 0x3C;
 const QDSP6SS_BOOT_CORE_START: usize = 0x400;
@@ -88,9 +96,11 @@ struct Windows {
 impl Windows {
     /// A reset control's "reset": assert (set the bit), a microsecond, deassert.
     fn pulse(base: usize, off: usize) {
+        // as Linux's reset-qcom-aoss.c: the set, then six 32 kHz sleep cycles (usleep_range(200, 300)), the clear, and the same wait again
         wr(base, off, rd(base, off) | 1);
-        sleep_us(2);
+        sleep_us(300);
         wr(base, off, rd(base, off) & !1);
+        sleep_us(300);
     }
 
     /// `q6v5_reset_deassert` for a machine with the alternate reset: the PDC sync reset held, the alternate reset set, the modem restart pulsed, the alternate reset cleared, the PDC released.
@@ -130,7 +140,7 @@ impl Windows {
 
     /// Copy the MBA image into its region (device memory: no cache to clean).
     fn copy_mba(&self) {
-        for (i, c) in MBA.chunks(4).enumerate() {
+        for (i, c) in mba().chunks(4).enumerate() {
             let mut w = [0u8; 4];
             w[..c.len()].copy_from_slice(c);
             wr(self.mba, 4 * i, u32::from_le_bytes(w));
@@ -162,14 +172,9 @@ impl Windows {
     }
 }
 
-pub fn modemd() -> ! {
-    println!("[modemd] starting");
-    let maps = [(SLOT_Q6, Q6_VA), (SLOT_RMB, RMB_VA), (SLOT_AOSS, AOSS_VA), (SLOT_PDC, PDC_VA), (SLOT_HALT, HALT_VA), (SLOT_MBA, MBA_VA), (SLOT_META, META_VA), (SLOT_REGION, REGION_VA)];
-    if maps.iter().any(|&(slot, h)| mem_map(slot, h, true) != 0) {
-        println!("[modemd] mapping failed");
-        exit(1)
-    }
-    let w = Windows { q6: va(Q6_VA), rmb: va(RMB_VA), aoss: va(AOSS_VA), pdc: va(PDC_VA), halt: va(HALT_VA), mba: va(MBA_VA), meta: va(META_VA), region: va(REGION_VA) };
+/// One boot of the modem's boot image and everything taken down again (the steps of `q6v5_mba_load` and `q6v5_mba_reclaim`), logged. `cycle` counts the repeats of a debug build
+/// (FAJITA_MODEM_REPEAT=<n>: the same boot and teardown n times in one boot, to catch a rare hang without rebooting the phone).
+fn modem_cycle(w: &Windows) {
     match ask(SLOT_POWERD, OP_MODEM_POWER, 1) {
         Ok(_) => println!("[modemd] clocks and rails on"),
         Err(e) => {
@@ -185,7 +190,7 @@ pub fn modemd() -> ! {
     // the kernel's range check, tried on purpose (nothing is handed over): past the end of the object, unaligned, and an id the board does not know
     let bad = [give(SLOT_META, 0, META_BYTES + 0x1000, VMID_HLOS, VMID_MSS_MSA, PERM_RW), give(SLOT_META, 0x800, 0x1000, VMID_HLOS, VMID_MSS_MSA, PERM_RW), give(SLOT_META, 0, META_BYTES, VMID_HLOS, 0x2, PERM_RW)];
     println!("[modemd] MEM_ASSIGN refusals (past the end, unaligned, unknown id; want -5, -5, -1): {bad:?}");
-    if MBA.is_empty() {
+    if mba().is_empty() {
         println!("[modemd] no MBA image in this build (FAJITA_MBA): nothing to load");
     } else {
         mba_test(&w);
@@ -193,12 +198,32 @@ pub fn modemd() -> ! {
     // down again: the ports halted before the reset (a core reset mid-transfer can hang the bus), the reset, then the memory back to the apps
     let ports = [w.halt_port(HALT_Q6), w.halt_port(HALT_MODEM), w.halt_port(HALT_NC)];
     println!("[modemd] bus ports halted: Q6 {}, modem {}, NoC {}", ports[0], ports[1], ports[2]);
+    // (the ports' request, acknowledge and idle words after the halt, to see what the modem port is waiting for)
+    println!("[modemd] halt words (req/ack/idle): Q6 {}/{}/{}, modem {}/{}/{}, NoC {}/{}/{}", rd(w.halt, HALT_Q6) & 1, rd(w.halt, HALT_Q6 + 4) & 1, rd(w.halt, HALT_Q6 + 8) & 1, rd(w.halt, HALT_MODEM) & 1, rd(w.halt, HALT_MODEM + 4) & 1, rd(w.halt, HALT_MODEM + 8) & 1, rd(w.halt, HALT_NC) & 1, rd(w.halt, HALT_NC + 4) & 1, rd(w.halt, HALT_NC + 8) & 1);
     w.reset_assert();
     w.mailbox("after holding it in reset again");
-    if !MBA.is_empty() {
+    if !mba().is_empty() {
         println!("[modemd] MBA memory back to the apps: {}", give(SLOT_MBA, 0, MBA_BYTES, VMID_MSS_MSA, VMID_HLOS, PERM_RWX));
     }
     println!("[modemd] power off: {:?}", ask(SLOT_POWERD, OP_MODEM_POWER, 0));
+}
+
+pub fn modemd() -> ! {
+    println!("[modemd] starting");
+    fetch_images();
+    let maps = [(SLOT_Q6, Q6_VA), (SLOT_RMB, RMB_VA), (SLOT_AOSS, AOSS_VA), (SLOT_PDC, PDC_VA), (SLOT_HALT, HALT_VA), (SLOT_MBA, MBA_VA), (SLOT_META, META_VA), (SLOT_REGION, REGION_VA)];
+    if maps.iter().any(|&(slot, h)| mem_map(slot, h, true) != 0) {
+        println!("[modemd] mapping failed");
+        exit(1)
+    }
+    let w = Windows { q6: va(Q6_VA), rmb: va(RMB_VA), aoss: va(AOSS_VA), pdc: va(PDC_VA), halt: va(HALT_VA), mba: va(MBA_VA), meta: va(META_VA), region: va(REGION_VA) };
+    let repeat: u32 = option_env!("FAJITA_MODEM_REPEAT").and_then(|v| v.parse().ok()).unwrap_or(1);
+    for cycle in 1..=repeat {
+        if repeat > 1 {
+            println!("[modemd] ==== cycle {cycle} of {repeat}");
+        }
+        modem_cycle(&w);
+    }
     // (a heartbeat for ten seconds: shows the machine is still running after the test)
     for i in 1..=10 {
         sleep_us(1_000_000);
@@ -227,7 +252,7 @@ fn wait_us(limit: u64, mut done: impl FnMut() -> bool) -> bool {
 
 /// The MBA step of `q6v5_mba_load`, with everything logged.
 fn mba_test(w: &Windows) {
-    println!("[modemd] MBA image: {} bytes; copying to {MBA_PA:#x}", MBA.len());
+    println!("[modemd] MBA image: {} bytes; copying to {MBA_PA:#x}", mba().len());
     w.copy_mba();
     let r = give(SLOT_MBA, 0, MBA_BYTES, VMID_HLOS, VMID_MSS_MSA, PERM_RW);
     println!("[modemd] MBA memory to the modem: {r}");
@@ -252,7 +277,7 @@ fn mba_test(w: &Windows) {
                 _ => "an unexpected value",
             };
             println!("[modemd] MBA status {mba:#x}: {verdict}");
-            if (mba == 1 || mba == 2) && !META.is_empty() {
+            if (mba == 1 || mba == 2) && !meta().is_empty() {
                 meta_test(w);
             }
         }
@@ -263,8 +288,8 @@ fn mba_test(w: &Windows) {
 /// `q6v5_mpss_init_image`: the modem image's metadata copied into the unmanaged DRAM, handed to the modem, its address in the mailbox, the "metadata ready" command, and the MBA's
 /// answer: status 3 when the metadata's signature chain and its hash segment check out, a negative status when not. Then the memory is taken back.
 fn meta_test(w: &Windows) {
-    println!("[modemd] modem metadata: {} bytes", META.len());
-    for (i, c) in META.chunks(4).enumerate() {
+    println!("[modemd] modem metadata: {} bytes", meta().len());
+    for (i, c) in meta().chunks(4).enumerate() {
         let mut b = [0u8; 4];
         b[..c.len()].copy_from_slice(c);
         wr(w.meta, 4 * i, u32::from_le_bytes(b));
@@ -308,7 +333,7 @@ fn meta_test(w: &Windows) {
     if shared {
         println!("[modemd] metadata after it came back: byte 0x40 reads {:#x}", rd8(w.meta, 0x40));
     }
-    if st == 3 && !HEAD.is_empty() {
+    if st == 3 && !head().is_empty() {
         seg_test(w);
     }
 }
@@ -325,9 +350,9 @@ fn give(slot: u64, offset: u64, len: u64, from: u64, to: u64, perm: u64) -> i64 
 
 /// The loadable segments the metadata lists (physical address, file size, memory size), in order: `PT_LOAD` entries that are not the hash segment or the header placeholder.
 fn segments() -> impl Iterator<Item = (u32, u32, u32)> {
-    let u32at = |o: usize| u32::from_le_bytes([META[o], META[o + 1], META[o + 2], META[o + 3]]);
+    let u32at = |o: usize| u32::from_le_bytes([meta()[o], meta()[o + 1], meta()[o + 2], meta()[o + 3]]);
     let phoff = u32at(0x1C) as usize;
-    let phnum = u16::from_le_bytes([META[0x2C], META[0x2D]]) as usize;
+    let phnum = u16::from_le_bytes([meta()[0x2C], meta()[0x2D]]) as usize;
     (0..phnum).filter_map(move |i| {
         let p = phoff + 32 * i;
         let (ty, pa, filesz, memsz, flags) = (u32at(p), u32at(p + 12), u32at(p + 16), u32at(p + 20), u32at(p + 24));
@@ -354,10 +379,10 @@ fn flip(base: usize, off: usize) {
 /// The image is not complete here, so the MBA's final verdict (status 4) is never reached; everything is taken back afterwards.
 fn seg_test(w: &Windows) {
     let exp = experiment();
-    let span = (HEAD.len() as u64 + 0xFFF) & !0xFFF;
-    let n = segments().take_while(|&(pa, filesz, _)| (pa - REGION_PA) as usize + filesz as usize <= HEAD.len()).count();
-    println!("[modemd] segment test {exp}: {} bytes of the image, {n} segments", HEAD.len());
-    for (i, c) in HEAD.chunks(4).enumerate() {
+    let span = (head().len() as u64 + 0xFFF) & !0xFFF;
+    let n = segments().take_while(|&(pa, filesz, _)| (pa - REGION_PA) as usize + filesz as usize <= head().len()).count();
+    println!("[modemd] segment test {exp}: {} bytes of the image, {n} segments", head().len());
+    for (i, c) in head().chunks(4).enumerate() {
         let mut b = [0u8; 4];
         b[..c.len()].copy_from_slice(c);
         wr(w.region, 4 * i, u32::from_le_bytes(b));
@@ -377,7 +402,34 @@ fn seg_test(w: &Windows) {
         }
         println!("[modemd] first segment: {} unhashed tail bytes set to 0xAA", memsz - filesz);
     }
-    let shared = (3..=6).contains(&exp);
+    // (9: the start address given to the MBA is SHIFT above the image's real one. A copy of the first two segments lies at the shifted place, and the real place of those segments, where
+    //  the modem's entry point is, holds 0xAA bytes. The first three segments are announced at once, so the end of the announced range lies above the shifted start.
+    //  10: the same with one byte of the shifted copy wrong, to show which bytes the MBA hashes.)
+    const SHIFT: usize = 0x5000;
+    let shifted = exp == 9 || exp == 10;
+    if shifted {
+        let mut it = segments();
+        let (s0, s1) = (it.next().unwrap_or((REGION_PA, 0, 0)), it.next().unwrap_or((REGION_PA, 0, 0)));
+        // where the MBA's running position will be for each: the shifted start, then that plus the first segment's memory size
+        let place = [(s0, SHIFT), (s1, SHIFT + s0.2 as usize)];
+        for ((pa, filesz, _), at) in place {
+            let from = (pa - REGION_PA) as usize;
+            for i in (0..filesz as usize).step_by(4) {
+                let mut b = [0u8; 4];
+                let end = (from + i + 4).min(from + filesz as usize);
+                b[..end - (from + i)].copy_from_slice(&head()[from + i..end]);
+                wr(w.region, at + i, u32::from_le_bytes(b));
+            }
+        }
+        for o in (0..SHIFT).step_by(4) {
+            wr(w.region, o, 0xAAAA_AAAA);
+        }
+        if exp == 10 {
+            flip(w.region, SHIFT + 0x100);
+        }
+        println!("[modemd] shifted start: copies of the first two segments at +{SHIFT:#x}, 0xAA over the real ones (the entry point){}", if exp == 10 { ", one byte of the copy wrong" } else { "" });
+    }
+    let shared = (3..=6).contains(&exp) || (11..=16).contains(&exp);
     let r = if shared { mem_assign(SLOT_REGION, 0, span, &[VMID_HLOS], &[(VMID_HLOS, PERM_RW), (VMID_MSS_MSA, PERM_RW)]) } else { give(SLOT_REGION, 0, span, VMID_HLOS, VMID_MSS_MSA, PERM_RW) };
     println!("[modemd] image memory {}: {r}", if shared { "shared with the modem" } else { "to the modem" });
     if r != 0 {
@@ -398,10 +450,71 @@ fn seg_test(w: &Windows) {
         probe("the last segment, nothing announced yet", later, false);
         probe("the last segment, nothing announced yet", later, true);
     }
-    wr(w.rmb, RMB_CODE_START, REGION_PA);
+    wr(w.rmb, RMB_CODE_START, REGION_PA + if shifted { SHIFT as u32 } else { 0 });
     wr(w.rmb, RMB_COMMAND, CMD_LOAD_READY);
     if exp == 4 {
         probe("the last segment, after 'load ready'", later, true);
+    }
+    // (11: an announcement that ends in the middle of a page: 0x800 bytes of the first segment. Which bytes of that page does the lock cover: the part not announced (0xC00),
+    //  the part announced and hashed (0x400)? Each read is logged first.)
+    if exp == 11 {
+        wr(w.rmb, RMB_CODE_LENGTH, 0x800);
+        sleep_us(20_000);
+        println!("[modemd] partial page: 0x800 bytes announced, MBA status {:#x}", rd(w.rmb, RMB_MBA_STATUS));
+        probe("the same page, NOT announced part", 0xC00, false);
+        probe("the same page, announced and hashed part", 0x400, false);
+        probe("the same page, announced and hashed part", 0x400, true);
+        println!("[modemd] partial page: all three went through; MBA status {:#x}", rd(w.rmb, RMB_MBA_STATUS));
+    }
+    // (12: after the same half-page announcement, a byte in the announced half (0x400) is changed and LEFT changed, then the rest is announced. If the MBA still accepts the
+    //  segment, it hashed that byte before the change and never looked again: the memory then differs from the signed image.
+    //  13: the control: the changed byte is in the half not announced yet (0xC00), which the MBA must still notice.)
+    if exp == 12 || exp == 13 {
+        let at = if exp == 12 { 0x400 } else { 0xC00 };
+        wr(w.rmb, RMB_CODE_LENGTH, 0x800);
+        sleep_us(20_000);
+        let before = rd8(w.region, at);
+        flip(w.region, at);
+        println!("[modemd] partial page: 0x800 bytes announced (status {:#x}), then byte {at:#x} changed {before:#x} -> {:#x} and left so", rd(w.rmb, RMB_MBA_STATUS), rd8(w.region, at));
+    }
+    // (14: the mirror of 12. The byte at 0x400 is WRONG while the first 0x800 bytes are announced, and is put right again afterwards, so the memory equals the signed image
+    //  when the segment is completed. If the MBA hashes each byte once, when it is announced, it must REFUSE the segment; if it looked again at the end it would accept.)
+    if exp == 14 {
+        let good = rd8(w.region, 0x400);
+        flip(w.region, 0x400);
+        let wrong = rd8(w.region, 0x400);
+        wr(w.rmb, RMB_CODE_LENGTH, 0x800);
+        sleep_us(20_000);
+        flip(w.region, 0x400);
+        println!("[modemd] mirror: byte 0x400 was {wrong:#x} (wrong) while 0x800 bytes were announced (status {:#x}), now {:#x} again (genuine is {good:#x})", rd(w.rmb, RMB_MBA_STATUS), rd8(w.region, 0x400));
+    }
+    // (15: how much of a page is open. 0xFFF bytes announced (all of the first page but its last byte): the entry point's first byte (0x0) and byte 0xFFE are changed and left so.
+    //  Then 0x1800 bytes announced (the first page complete, half of the second): byte 0x1400 changed and left so. Then the rest.)
+    if exp == 15 {
+        wr(w.rmb, RMB_CODE_LENGTH, 0xFFF);
+        sleep_us(20_000);
+        let st = rd(w.rmb, RMB_MBA_STATUS);
+        let before = [rd8(w.region, 0), rd8(w.region, 0xFFE)];
+        flip(w.region, 0);
+        flip(w.region, 0xFFE);
+        println!("[modemd] 0xFFF bytes announced (status {st:#x}), then byte 0x0 changed {:#x} -> {:#x} and byte 0xffe changed {:#x} -> {:#x}, left so", before[0], rd8(w.region, 0), before[1], rd8(w.region, 0xFFE));
+        wr(w.rmb, RMB_CODE_LENGTH, 0x1800);
+        sleep_us(20_000);
+        let st = rd(w.rmb, RMB_MBA_STATUS);
+        let before = rd8(w.region, 0x1400);
+        flip(w.region, 0x1400);
+        println!("[modemd] 0x1800 bytes announced (status {st:#x}), then byte 0x1400 changed {before:#x} -> {:#x}, left so", rd8(w.region, 0x1400));
+    }
+    // (16: where the lock ends. 0x1800 bytes announced: reads of the second page (its announced half 0x1400, its first word 0x1000), then of the first page's last word (0xFFC).
+    //  The MBA's code rounds the end of the locked range down to 4 KiB, so the first two should go through and the third should stop the phone. Each read is logged first.)
+    if exp == 16 {
+        wr(w.rmb, RMB_CODE_LENGTH, 0x1800);
+        sleep_us(20_000);
+        println!("[modemd] 0x1800 bytes announced, MBA status {:#x}", rd(w.rmb, RMB_MBA_STATUS));
+        probe("the second page, announced and hashed part", 0x1400, false);
+        probe("the second page, its first word", 0x1000, false);
+        probe("the FIRST page, its last word (announced in full)", 0xFFC, false);
+        println!("[modemd] all three went through; MBA status {:#x}", rd(w.rmb, RMB_MBA_STATUS));
     }
     let mut total = 0u32;
     for (i, (pa, filesz, memsz)) in segments().take(n).enumerate() {
@@ -417,6 +530,9 @@ fn seg_test(w: &Windows) {
             println!("[modemd] segment {i}: its last byte changed before it is announced");
         }
         total += memsz;
+        if shifted && i < 2 {
+            continue; // (the first three go in one announcement)
+        }
         wr(w.rmb, RMB_CODE_LENGTH, total);
         let t = ticks_us();
         if exp == 6 && i == 3 {

@@ -655,6 +655,76 @@ pub const META_REGION: u64 = 0x9801_0000;
 pub const META_REGION_SIZE: u64 = 0x4000;
 /// The modem's own memory (the phone's `modem_region@0x8e000000`, 120 MiB): where the modem image's segments are loaded.
 pub const OBJ_MSS_REGION: u16 = PLATFORM_EXT_FIRST + 35;
+/// The firmware archive the boot image carries after the RAM disk (see `ram_disk`): signed images of this phone's own (modem boot image, ...), never part of the kernel. Only the firmware
+/// store (role 26) holds a capability on it, read-only; every other task asks the store (`user/src/fwd.rs`).
+pub const OBJ_FW_ARCHIVE: u16 = PLATFORM_EXT_FIRST + 36;
+/// Set when the boot image carried an archive: the store runs and its clients get a send right.
+static FW_UP: AtomicBool = AtomicBool::new(false);
+/// Where the archive lies in the kernel's memory (physical address, bytes), for the two images the kernel itself hands to the secure monitor (`fw_image`).
+static FW_AT: (AtomicUsize, AtomicUsize) = (AtomicUsize::new(0), AtomicUsize::new(0));
+/// The archive's image numbers the kernel loads: the audio DSP's firmware (`audio.rs`) and the GPU's zap shader (`gpu_sec.rs`). The other images are the firmware store's to give out.
+pub const FW_ADSP: u32 = 4;
+pub const FW_ZAP: u32 = 5;
+
+/// What the packer's blocks need as scratch in the decoder (`scripts/mkfwarchive.py`, `BLOCK`), in pages.
+const FW_SCRATCH_PAGES: usize = 8;
+
+/// Call `f` with image `id` of the firmware archive. The archive's table (see `user/src/fwd.rs`) is checked against the archive's size, so a bad table gives `None`. An image stored packed
+/// (a Zstandard frame) is unpacked first into frames taken for the purpose and given back after `f`; `None` too when there is no memory for them or the frame is bad. The kernel only passes
+/// these bytes to the secure monitor, which decides whether they are genuine; no task can write the archive (the store maps it read-only).
+pub fn fw_with<R>(id: u32, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    let (pa, len) = (FW_AT.0.load(Relaxed), FW_AT.1.load(Relaxed));
+    if pa == 0 || len < 8 {
+        return None;
+    }
+    // SAFETY: `ram_disk` allocated `len` bytes at `pa` for the archive, filled them, and keeps them for the kernel's life; nothing but the store maps it, read-only.
+    let a = unsafe { core::slice::from_raw_parts(crate::frame::phys::va(pa) as *const u8, len) };
+    let le = |at: usize| a.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    if &a[..4] != b"MFW2" {
+        return None;
+    }
+    for i in 0..le(4)?.min(64) {
+        let e = 8 + 16 * i;
+        if le(e)? != id as usize {
+            continue;
+        }
+        let (off, stored, raw) = (le(e + 4)?, le(e + 8)?, le(e + 12)?);
+        let packed = a.get(off..off.checked_add(stored)?)?;
+        if stored == raw {
+            return Some(f(packed));
+        }
+        if stored > raw || raw > 64 << 20 {
+            return None;
+        }
+        let pages = raw.div_ceil(mem::PAGE);
+        let Some(at) = mem::alloc_contig(pages + FW_SCRATCH_PAGES, mem::OWNER_KERNEL) else {
+            kprintln!("[fw] no contiguous memory to unpack image {id} ({raw} bytes)");
+            return None;
+        };
+        // SAFETY: the run just allocated is `pages` pages for the image and `FW_SCRATCH_PAGES` for the decoder, both ours alone until freed below.
+        let (out, scratch) = unsafe {
+            (
+                core::slice::from_raw_parts_mut(crate::frame::phys::va(at) as *mut u8, raw),
+                core::slice::from_raw_parts_mut(crate::frame::phys::va(at + pages * mem::PAGE) as *mut u8, FW_SCRATCH_PAGES * mem::PAGE),
+            )
+        };
+        let r = match metallium_zstd::lite::decompress_with(packed, out, scratch) {
+            Ok(n) if n == raw => Some(f(out)),
+            _ => {
+                kprintln!("[fw] image {id}: the stored frame does not unpack to {raw} bytes");
+                None
+            }
+        };
+        for p in 0..pages + FW_SCRATCH_PAGES {
+            mem::free(at + p * mem::PAGE);
+        }
+        return r;
+    }
+    None
+}
+/// The last 16 bytes of the initrd when it carries an archive: this magic, then the archive's length in bytes. The archive (a multiple of 8 bytes) lies right before them, after the disk image
+/// (padded to whole pages by `scripts/build-metallium.sh`).
+const FW_TRAILER_MAGIC: u64 = 0x5452_4157_4657_4D46;
 /// Where the modem's boot image (MBA) is loaded: the phone's `mba_region@0x96600000`.
 pub const MBA_REGION: u64 = 0x9660_0000;
 pub const MBA_REGION_SIZE: u64 = 0x20_0000;
@@ -713,6 +783,9 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
         grant(25, Kind::Memory, OBJ_GPU_PDCSEQ, R_MAP | R_WRITE | R_INFO);
         grant(20, Kind::Endpoint, crate::ipc::EP_POWERD, R_SEND); // the power service: the GPU's CX side, the voltage levels
     }
+    if role == 12 && FW_UP.load(Relaxed) {
+        grant(21, Kind::Endpoint, crate::ipc::EP_FWD, R_SEND); // the firmware store: the GPU's GMU firmware and CP microcode
+    }
     if role == 12 {
         grant(18, Kind::Memory, OBJ_DSI, R_MAP | R_WRITE | R_INFO);
         grant(19, Kind::Memory, OBJ_DSI_PKT, R_MAP | R_WRITE | R_INFO);
@@ -747,7 +820,14 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
         grant(19, Kind::Memory, OBJ_PWR_GCC_G34, R_MAP | R_WRITE | R_INFO);
         grant(20, Kind::Memory, OBJ_PWR_GCC_G38, R_MAP | R_WRITE | R_INFO);
     }
+    if role == 26 && FW_UP.load(Relaxed) {
+        grant(0, Kind::Endpoint, crate::ipc::EP_FWD, R_RECV);
+        grant(1, Kind::Memory, OBJ_FW_ARCHIVE, R_MAP | R_INFO); // read-only: the store never writes it
+    }
     if role == 25 {
+        if FW_UP.load(Relaxed) {
+            grant(9, Kind::Endpoint, crate::ipc::EP_FWD, R_SEND); // the firmware store: the modem boot image and its metadata
+        }
         grant(0, Kind::Endpoint, crate::ipc::EP_POWERD, R_SEND); // the power service: the clocks and rails
         grant(1, Kind::Memory, OBJ_MSS_Q6, R_MAP | R_WRITE | R_INFO);
         grant(2, Kind::Memory, OBJ_MSS_RMB, R_MAP | R_WRITE | R_INFO);
@@ -759,6 +839,9 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
         grant(8, Kind::Memory, OBJ_MSS_REGION, R_MAP | R_WRITE | R_INFO);
     }
     if role == 20 {
+        if FW_UP.load(Relaxed) {
+            grant(7, Kind::Endpoint, crate::ipc::EP_FWD, R_SEND); // the firmware store: the amplifier's container
+        }
         grant(6, Kind::Endpoint, crate::ipc::EP_POWERD, R_SEND); // the power service
         grant(0, Kind::Endpoint, crate::ipc::EP_AUDIO, R_RECV);
         grant(1, Kind::Memory, OBJ_AUDIO_SE, R_MAP | R_WRITE | R_INFO);
@@ -781,6 +864,9 @@ pub fn spawn_extra_tasks() {
     // the modem's task (FAJITA_MODEM=1 at build time): until it has a purpose in every image it starts only where asked
     if option_env!("FAJITA_MODEM").is_some() {
         crate::task::spawn(25, "modemd", metallium_sched::Class::Interactive, true);
+    }
+    if FW_UP.load(Relaxed) {
+        crate::task::spawn(26, "fwd", metallium_sched::Class::Interactive, true);
     }
     if AUDIO_UP.load(Relaxed) {
         crate::task::spawn(20, "audiod", metallium_sched::Class::Interactive, true);
@@ -923,8 +1009,32 @@ fn ram_disk() {
         kprintln!("[dev] no initrd from the boot loader: no disk");
         return;
     };
-    let len = (end - start) as usize;
+    let total = (end - start) as usize;
+    // an archive of firmware images after the disk: split it off, so that the block driver never sees it
+    let mut trailer = [0u64; 2];
+    if total >= 32 && end % 8 == 0 {
+        fdt::copy_low(end - 16, trailer.as_mut_ptr() as usize, 16);
+    }
+    let fw_len = trailer[1] as usize;
+    let (len, fw_len) = if trailer[0] == FW_TRAILER_MAGIC && fw_len % 8 == 0 && fw_len > 0 && fw_len < total - 16 && (total - 16 - fw_len) % mem::PAGE == 0 {
+        (total - 16 - fw_len, fw_len)
+    } else {
+        (total, 0)
+    };
     let pages = len.div_ceil(mem::PAGE);
+    if fw_len > 0 {
+        match mem::alloc_contig(fw_len.div_ceil(mem::PAGE), mem::OWNER_KERNEL) {
+            Some(fw_pa) => {
+                fdt::copy_low(start + len as u64, crate::frame::phys::va(fw_pa), fw_len);
+                set(OBJ_FW_ARCHIVE, ObjKind::Dma, fw_pa, fw_len.div_ceil(mem::PAGE), 0);
+                FW_AT.0.store(fw_pa, Relaxed);
+                FW_AT.1.store(fw_len, Relaxed);
+                FW_UP.store(true, Relaxed);
+                kprintln!("[dev] firmware archive: {} KiB after the RAM disk, at {fw_pa:#x}", fw_len / 1024);
+            }
+            None => kprintln!("[dev] no contiguous memory for the {} KiB firmware archive", fw_len / 1024),
+        }
+    }
     let Some(pa) = mem::alloc_contig(pages, mem::OWNER_KERNEL) else {
         kprintln!("[dev] no contiguous memory for the {} KiB RAM disk", len / 1024);
         return;

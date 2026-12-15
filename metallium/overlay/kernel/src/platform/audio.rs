@@ -8,8 +8,8 @@
 //!    (`adsp_start`) and `drivers/soc/qcom/mdt_loader.c` (`qcom_mdt_pas_init`, `qcom_mdt_load_no_init`) do, with the same secure-monitor calls the zap shader uses
 //!    (`scm.rs`): PAS_INIT_IMAGE (the ELF header, program headers and hash segment) for PAS id 1, PAS_MEM_SETUP for the 26 MiB carve-out the phone's tree gives it
 //!    (`adsp@8c500000`), the loadable segments copied in, PAS_AUTH_AND_RESET. The firmware is the phone's own (`/vendor/firmware_mnt/image/adsp.mdt` and `adsp.bNN`,
-//!    joined into one ELF by `scripts/build-metallium.sh` from `FAJITA_ADSP_FW=<directory>`); it is never committed. (Interim: it sits in the kernel image; a
-//!    firmware store replaces that.)
+//!    joined into one ELF by `scripts/build-metallium.sh` from `FAJITA_ADSP_FW=<directory>`); it is never committed. It lies in the firmware archive the boot
+//!    image carries (`platform.rs`, `fw_with`), not in the kernel image.)
 use super::scm::{scm, SCM_BUF, SVC_PIL};
 use super::fdt::low_ptr;
 
@@ -22,8 +22,6 @@ pub const SMEM_PART_PAGES: usize = 0x30;
 /// The mailbox the audio DSP's interrupt is raised with (one page of the APCS block) and the hardware mutex page of the shared memory.
 pub const MAILBOX_PAGE: usize = 0x1799_0000;
 pub const MUTEX_PAGE: usize = 0x01F4_3000;
-
-static ADSP_FW: &[u8] = include_bytes!("adsp.elf");
 
 const PAS_ID_ADSP: u64 = 1;
 const ADSP_REGION: u64 = 0x8C50_0000;
@@ -84,7 +82,10 @@ fn stage() -> u32 {
 }
 
 fn adsp_start() -> Result<(), &'static str> {
-    let fw = ADSP_FW;
+    super::fw_with(super::FW_ADSP, adsp_load).unwrap_or(Err("no audio DSP firmware in this build (FAJITA_ADSP_FW)"))
+}
+
+fn adsp_load(fw: &[u8]) -> Result<(), &'static str> {
     if fw.len() < 52 + 32 || &fw[..4] != b"\x7fELF" {
         return Err("no audio DSP firmware in this build (FAJITA_ADSP_FW)");
     }
