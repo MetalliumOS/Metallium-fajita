@@ -518,7 +518,8 @@ impl Gpu3d {
         self.run(|c, s, q| a6xx::fill(c, s, q, &dst, rect, rgba))
     }
 
-    /// Put the 3D pipeline's two shaders and its border-colour page in the scratch page (after the fence words): the shader image at +0x100, the page at +0x400. Returns where they are.
+    /// Put the 3D pipeline's four shaders and its border-colour page in the scratch page (after the fence words): the shader image (512 bytes) at +0x100, the page at +0x400
+    /// (0x600 bytes), room for the texture block (80 bytes) at +0xA00. Returns where they are.
     fn stage_3d(&self) -> a6xx::Pipeline3d {
         let off = self.size as usize * 4;
         let image = a6xx::shader_image();
@@ -531,7 +532,7 @@ impl Gpu3d {
             unsafe { write_volatile((va(G3D_RING_VA) + off + 0x400 + i * 4) as *mut u32, 0) };
         }
         metallium_driver_rt::dma::clean(va(G3D_RING_VA) + off + 0x100, 0x900);
-        a6xx::Pipeline3d { shaders: self.ring_pa + off as u64 + 0x100, global: self.ring_pa + off as u64 + 0x400 }
+        a6xx::Pipeline3d { shaders: self.ring_pa + off as u64 + 0x100, global: self.ring_pa + off as u64 + 0x400, texture: self.ring_pa + off as u64 + 0xA00 }
     }
 
     /// The 3D pipeline's solid rectangle (a two-vertex RECTLIST) of `rect` of `dst`, in `rgba` (floats 0..1).
@@ -544,6 +545,18 @@ impl Gpu3d {
     fn fill_3d_blend(&mut self, dst: a6xx::Target, rect: a6xx::Rect, rgba: [f32; 4], blend: a6xx::Blend) -> bool {
         let p = self.stage_3d();
         self.run_n::<512>(|c, s, q| p.fill_rect_blend(c, s, q, &dst, rect, rgba, blend))
+    }
+
+    /// The 3D pipeline's textured rectangle: the `rect.w` x `rect.h` pixels at `src_xy` of `src` onto `rect` of `dst`, combined by `blend`.
+    fn blit_3d(&mut self, dst: a6xx::Target, rect: a6xx::Rect, src: a6xx::Source, src_xy: (u32, u32), blend: a6xx::Blend) -> bool {
+        let p = self.stage_3d();
+        let off = self.size as usize * 4 + 0xA00;
+        for (i, &w) in a6xx::texture_block(&src).iter().enumerate() {
+            // SAFETY: the scratch page after the ring (slot 30's mapping): +0xA00 + 80 bytes is inside its 4096.
+            unsafe { write_volatile((va(G3D_RING_VA) + off + i * 4) as *mut u32, w) };
+        }
+        metallium_driver_rt::dma::clean(va(G3D_RING_VA) + off, 80);
+        self.run_n::<512>(|c, s, q| p.blit_rect(c, s, q, &dst, rect, &src, src_xy, blend))
     }
 
     /// The 2D engine's copy of the rectangle at `src_xy` of `src` to `rect` of `dst`.
@@ -798,6 +811,74 @@ pub fn gpu_driver() -> ! {
             let (mid, corner0, corner1) = unsafe { (read_volatile(px(rx + rw / 2, ry + rh / 2)), read_volatile(px(rx, ry)), read_volatile(px(rx + rw - 1, ry + rh - 1))) };
             println!("[gpu3d] 3D rectangle: {n} non-zero pixels ({hit} of the wanted {want:#x}), box ({x0}, {y0}) .. ({x1}, {y1}); middle {mid:#x}, first {corner0:#x}, last {corner1:#x}");
             println!("[gpu3d] 3D rectangle {}", if ok && hit == rw * rh && n == hit { "ok" } else { "DIFFERS from the wanted rectangle" });
+            // a textured rectangle: a gradient the CPU drew (x 192..256, y 0..24 of the surface) copied to x 8..64, y 24..48, then a half-transparent constant source blended over the copy
+            if ok && option_env!("FAJITA_GPU3D_BLIT").is_some() {
+                let target = a6xx::Target { addr: surf, pitch: SURF_PITCH, height: 64 };
+                let pat = |x: u32, y: u32| 0xFF00_0000 | (y * 8) << 16 | (x * 4) << 8 | (x + y);
+                for y in 0..24usize {
+                    for x in 0..64usize {
+                        // SAFETY: inside the 256 x 64 surface mapped with slot 30.
+                        unsafe {
+                            write_volatile(px(192 + x, y) as *mut u32, pat(x as u32, y as u32));
+                            write_volatile(px(192 + x, 24 + y) as *mut u32, 0x80C0_8040);
+                        }
+                    }
+                }
+                metallium_driver_rt::dma::clean(va(G3D_RING_VA) + surf_off, 65536);
+                let src = a6xx::Source { addr: surf + 192 * 4, pitch: SURF_PITCH, width: 64, height: 24 };
+                let ok3 = g.blit_3d(target, a6xx::Rect { x: 8, y: 24, w: 56, h: 24 }, src, (4, 0), a6xx::Blend::None);
+                g.report("after the textured rectangle");
+                metallium_driver_rt::dma::flush(va(G3D_RING_VA) + surf_off, 65536);
+                let (mut bad, mut first_bad) = (0, (0usize, 0usize, 0u32, 0u32));
+                for y in 0..24usize {
+                    for x in 0..56usize {
+                        // SAFETY: as above.
+                        let v = unsafe { read_volatile(px(8 + x, 24 + y)) };
+                        let want = pat(4 + x as u32, y as u32);
+                        if v != want {
+                            if bad == 0 {
+                                first_bad = (x, y, v, want);
+                            }
+                            bad += 1;
+                        }
+                    }
+                }
+                // nothing around the copy changed: the rows above and below and the column to the left are still zero
+                let mut stray = 0;
+                for x in 8..64usize {
+                    // SAFETY: as above.
+                    stray += unsafe { (read_volatile(px(x, 23)) != 0) as u32 + (read_volatile(px(x, 48)) != 0) as u32 };
+                }
+                for y in 24..48usize {
+                    // SAFETY: as above.
+                    stray += unsafe { (read_volatile(px(7, y)) != 0) as u32 };
+                }
+                println!("[gpu3d] textured copy: the CP {}; {bad} of {} pixels differ (first at {:?}), {stray} stray pixels around it", if ok3 { "read it" } else { "did NOT read it" }, 56 * 24, first_bad);
+                println!("[gpu3d] 3D textured copy {}", if ok3 && bad == 0 && stray == 0 { "ok" } else { "DIFFERS from the wanted pixels" });
+                // blended: B = (R 0x40, G 0x80, B 0xC0, A 0x80) at alpha 0.502 over the copy (opaque): colour .502 B + .498 A, alpha .502 + .498 = 1
+                if ok3 {
+                    let srcb = a6xx::Source { addr: surf + 24 * SURF_PITCH as u64 + 192 * 4, pitch: SURF_PITCH, width: 64, height: 24 };
+                    let ok4 = g.blit_3d(target, a6xx::Rect { x: 8, y: 24, w: 56, h: 24 }, srcb, (0, 0), a6xx::Blend::Over);
+                    g.report("after the blended textured rectangle");
+                    metallium_driver_rt::dma::flush(va(G3D_RING_VA) + surf_off, 65536);
+                    let (mut worst, mut seen) = (0u32, 0u32);
+                    for y in 0..24usize {
+                        for x in 0..56usize {
+                            // SAFETY: as above.
+                            let v = unsafe { read_volatile(px(8 + x, 24 + y)) };
+                            let a = pat(4 + x as u32, y as u32);
+                            let mix = |sh: u32, b: u32| (((b as f32) * (128.0 / 255.0) + (((a >> sh) & 0xff) as f32) * (127.0 / 255.0)) + 0.5) as u32;
+                            let want = [mix(0, 0x40), mix(8, 0x80), mix(16, 0xC0), 255];
+                            for i in 0..4 {
+                                worst = worst.max(((v >> (8 * i)) & 0xff).abs_diff(want[i]));
+                            }
+                            seen = v;
+                        }
+                    }
+                    println!("[gpu3d] textured blend: worst channel error {worst} (last pixel {seen:#x}), the CP {}", if ok4 { "read it" } else { "did NOT read it" });
+                    println!("[gpu3d] 3D textured blend {}", if ok4 && worst <= 2 { "ok" } else { "DIFFERS from the wanted pixels" });
+                }
+            }
             // alpha blending: a half-transparent red rectangle (x 96..160, y 40..64) over the one above (x 64..128, y 24..56) and over empty (zero) memory
             if ok && option_env!("FAJITA_GPU3D_BLEND").is_some() {
                 let target = a6xx::Target { addr: surf, pitch: SURF_PITCH, height: 64 };
@@ -805,7 +886,7 @@ pub fn gpu_driver() -> ! {
                 g.report("after the blended rectangle");
                 metallium_driver_rt::dma::flush(va(G3D_RING_VA) + surf_off, 65536);
                 // SAFETY: pixels inside the 256 x 64 surface mapped with slot 30.
-                let (over_old, over_empty, old_only, outside) = unsafe { (read_volatile(px(110, 50)), read_volatile(px(150, 60)), read_volatile(px(70, 30)), read_volatile(px(200, 30)) | read_volatile(px(140, 35)) | read_volatile(px(50, 50))) };
+                let (over_old, over_empty, old_only, outside) = unsafe { (read_volatile(px(110, 50)), read_volatile(px(150, 60)), read_volatile(px(70, 30)), read_volatile(px(200, 60)) | read_volatile(px(140, 35)) | read_volatile(px(50, 50))) };
                 // red 1.0 over (0x33, 0x66, 0x99, 0xff) at alpha 0.5: R .5 + .1 = .6 (153), G .2 (51), B .3 (76.5), A .5 + .5 = 1 (255); over zero: R .5 (127.5), G 0, B 0, A .5 (127.5)
                 let near = |v: u32, want: [u32; 4]| (0..4).all(|i| ((v >> (8 * i)) & 0xff).abs_diff(want[i]) <= 2);
                 println!("[gpu3d] blend: over the old rectangle {over_old:#x} (wanted ~0xff4c3399), over nothing {over_empty:#x} (wanted ~0x80000080), old only {old_only:#x} (wanted 0xff996633), outside {outside:#x} (wanted 0)");
