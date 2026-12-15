@@ -850,6 +850,59 @@ impl Gpu3d {
     }
 }
 
+/// `GPU_BLEND_FILL`, `GPU_BLIT` and `GPU_TRIANGLE` (`proto::gpu`) as the driver's loop gets them: `w` are the message's words, `buffer` the one the sender draws in (its binding's, or the one it named),
+/// `bound` whether the sender is bound to a tty's buffer. Returns the reply code: 0 done, 1 the GPU cannot, 2 not acceptable.
+fn draw_3d(g: Option<&mut Gpu3d>, op: u64, buffer: usize, bound: bool, w: [u64; 3]) -> u64 {
+    let unpack = |v: u64| (v as usize & 0xffff, (v >> 16) as usize & 0xffff, (v >> 32) as usize & 0xffff, (v >> 48) as usize);
+    let valid = |&(x, y, w, h): &(usize, usize, usize, usize)| w != 0 && h != 0 && x + w <= W && y + h <= H;
+    let mode = |shift: u32| match (w[0] >> shift) & 0xFF {
+        BLEND_REPLACE => Some(a6xx::Blend::None),
+        BLEND_OVER => Some(a6xx::Blend::Over),
+        BLEND_PREMULTIPLIED => Some(a6xx::Blend::Premultiplied),
+        _ => None,
+    };
+    let argb = |c: u64| [(c >> 16) as u8, (c >> 8) as u8, c as u8, (c >> 24) as u8].map(|v| v as f32 / 255.0);
+    let done = match op {
+        GPU_BLEND_FILL => {
+            let r = unpack(w[1]);
+            match mode(16) {
+                Some(bl) if valid(&r) => g.map(|g| g.fill_rect_3d(buffer, r, argb(w[2]), bl)),
+                _ => return 2,
+            }
+        }
+        GPU_BLIT => {
+            let r = unpack(w[1]);
+            // (a task bound to a tty reads only its own buffer)
+            let sbuf = if bound { buffer } else { (w[0] >> 16) as usize & 0xFF };
+            let (sx, sy) = (w[2] as usize & 0xffff, (w[2] >> 16) as usize & 0xffff);
+            match mode(24) {
+                Some(bl) if valid(&r) && valid(&(sx, sy, r.2, r.3)) && !(sbuf == buffer && sx < r.0 + r.2 && r.0 < sx + r.2 && sy < r.1 + r.3 && r.1 < sy + r.3) => {
+                    g.map(|g| g.blit_rect_3d(sbuf, buffer, (sx, sy), (r.0, r.1), (r.2, r.3), bl))
+                }
+                _ => return 2,
+            }
+        }
+        _ => {
+            let corner = |c: u64| (c as u32 & 0xffff, (c >> 16) as u32 & 0xffff);
+            let cs = [corner(w[1]), corner(w[1] >> 32), corner(w[2])];
+            let colour = argb(w[2] >> 32);
+            let ok_corner = |&(x, y): &(u32, u32)| x <= W as u32 * 16 && (8..=H as u32 * 16).contains(&y);
+            match mode(16) {
+                Some(bl) if cs.iter().all(ok_corner) => {
+                    let v = cs.map(|(x, y)| a6xx::Vertex { x: x as f32 / 16.0, y: y as f32 / 16.0, rgba: colour });
+                    g.map(|g| g.triangle_rect_3d(buffer, v, bl))
+                }
+                _ => return 2,
+            }
+        }
+    };
+    if done == Some(true) {
+        0
+    } else {
+        1
+    }
+}
+
 pub fn gpu_driver() -> ! {
     println!("[gpu] driver starting (OnePlus 6T panel)");
     let mut p = match init() {
@@ -1217,6 +1270,33 @@ pub fn gpu_driver() -> ! {
                 }
                 println!("[gpu3d] 100 fills of 64x64 by the {name} path: {} us each ({})", (counter() - t0) / 19 / 100, if ok { "ok" } else { "FAILED" });
             }
+            // 4. the same three operations as a client asks for them (`draw_3d` with the message's words)
+            {
+                let rect = |x: u64, y: u64, w: u64, h: u64| x | y << 16 | w << 32 | h << 48;
+                let (fill, blit, tri) = (GPU_BLEND_FILL, GPU_BLIT, GPU_TRIANGLE);
+                // a half-transparent green over rows 646 and 647 of test 1's 0xFF336699 area (the red covers rows 601..645)
+                let r1 = draw_3d(Some(g), fill, 0, false, [fill | BLEND_OVER << 16, rect(210, 646, 40, 2), 0x8000_FF00]);
+                // SAFETY: as above.
+                let px1 = unsafe { read_volatile(at(220, 646)) };
+                // a copy with replace mode of the 0xFF336699 sample pattern of the blit test (source 21,301) to (800, 900), and a refused overlap and a refused mode
+                let r2 = draw_3d(Some(g), blit, 0, false, [blit | 0 << 16 | BLEND_REPLACE << 24, rect(800, 900, 50, 20), 21 | 301 << 16]);
+                // SAFETY: as above.
+                let (a, b) = unsafe { (read_volatile(at(800, 900)), read_volatile(at(21, 301))) };
+                let r3 = draw_3d(Some(g), blit, 0, false, [blit | BLEND_REPLACE << 24, rect(30, 310, 50, 20), 21 | 301 << 16]);
+                let r4 = draw_3d(Some(g), fill, 0, false, [fill | 9 << 16, rect(210, 610, 40, 20), 0]);
+                let r5 = draw_3d(Some(g), fill, 0, false, [fill, rect(1070, 0, 40, 20), 0]);
+                // a triangle: red, replace mode, at the same spot as test 3 shifted down (corners in sixteenths)
+                let c = |x: u64, y: u64| x * 16 | y * 16 << 16;
+                let r6 = draw_3d(Some(g), tri, 0, false, [tri, c(500, 1001) | c(560, 1001) << 32, c(500, 1031) | 0xFFFF_0000u64 << 32]);
+                // SAFETY: as above.
+                let (inside, outside) = unsafe { (read_volatile(at(510, 1005)), read_volatile(at(555, 1025))) };
+                let r7 = draw_3d(Some(g), tri, 0, false, [tri, c(500, 0) | c(560, 1001) << 32, c(500, 1031)]);
+                println!("[gpu3d] client ops: replies fill {r1} blit {r2} overlap {r3} bad mode {r4} off screen {r5} triangle {r6} bad corner {r7}; green over blue {px1:#x}; copy {a:#x} vs source {b:#x}; triangle inside {inside:#x}, outside {outside:#x}");
+                // green .502 over 0x336699 (R 0x33, G 0x66, B 0x99): R 25, G 0x80 + 51 = 179, B 76 -> 0xFF19B34C
+                let want_px1 = [0x4c, 0xb3, 0x19, 0xff];
+                let ok = r1 == 0 && r2 == 0 && r3 == 2 && r4 == 2 && r5 == 2 && r6 == 0 && r7 == 2 && a == b && near(px1, want_px1) && inside == 0xFFFF_0000 && outside == 0;
+                println!("[gpu3d] 3D client ops {}", if ok { "ok" } else { "DIFFER from the wanted replies or pixels" });
+            }
             // 3. a triangle on rows of both parities, over black
             {
                 let _ = g.fill_rect(0, (290, 795, 130, 70), 0xFF00_0000);
@@ -1483,6 +1563,10 @@ pub fn gpu_driver() -> ! {
                     println!("[gpu] fill of buffer {buffer}, {}x{} at {},{}: refused", r.2, r.3, r.0, r.1);
                 }
                 reply([if done { 0 } else { 1 }, 0, 0]);
+            }
+            GPU_BLEND_FILL | GPU_BLIT | GPU_TRIANGLE => {
+                let r = draw_3d(g3d.as_mut(), op, buffer, bound.iter().any(|b| b.0 as u64 == m.sender), m.w);
+                reply([r, 0, 0]);
             }
             GPU_BACKLIGHT => {
                 // only the desktop's screen task (role 13) sets the brightness
