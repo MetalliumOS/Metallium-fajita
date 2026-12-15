@@ -384,7 +384,58 @@ fn qmp_load_state(on: bool) {
 
 /// The apps' half of the SMP2P handshake, as `smp2p.c` and the audio code do it: our outgoing item (428), 16 entries, none valid, version 1 with the SSR-ack feature, in the
 /// partition shared with the modem (allocated under the shared memory's hardware lock), then a kick of the modem's interrupt.
-fn smp2p_handshake() -> bool {
+/// Linux's GLINK driver at probe (long before the modem boots): the descriptor (item 478, 32 bytes) and our transmit FIFO (item 479, 0x4000 bytes) in the partition shared with the modem,
+/// allocated under the shared memory's hardware lock and zeroed. The modem then finds them and allocates only its own FIFO (item 480).
+fn glink_prealloc() {
+    let Some(base) = smem_base() else { return };
+    if !aux_map() {
+        return;
+    }
+    let (mutex, toc) = (va(MUTEX_VA), SMEM_BYTES - 0x1000);
+    let part = 0xB9000usize;
+    if rd(base, toc + 8) < 11 {
+        return;
+    }
+    let mut locked = false;
+    for _ in 0..1_000_000 {
+        wr(mutex, 0, 1);
+        if rd(mutex, 0) == 1 {
+            locked = true;
+            break;
+        }
+    }
+    if !locked {
+        println!("[modemd] glink: could not take the shared memory's lock");
+        return;
+    }
+    for (id, size) in [(478u32, 32usize), (479, 0x4000)] {
+        if smem_find(base, part, id as usize).is_some() {
+            println!("[modemd] glink: item {id} exists already");
+            continue;
+        }
+        let (free, cached) = (rd(base, part + 12) as usize, rd(base, part + 16) as usize);
+        if free + 16 + size > cached {
+            println!("[modemd] glink: the partition is full");
+            break;
+        }
+        wr(base, part + free, 0xA5A5 | id << 16);
+        wr(base, part + free + 4, size as u32);
+        wr(base, part + free + 8, 0);
+        wr(base, part + free + 12, 0);
+        for i in 0..size / 4 {
+            wr(base, part + free + 16 + 4 * i, 0);
+        }
+        wr(base, part + 12, (free + 16 + size) as u32);
+        println!("[modemd] glink: item {id} ({size:#x} bytes) allocated at {:#x} before the modem starts", part + free + 16);
+    }
+    wr(mutex, 0, 0);
+}
+
+static SMP2P_EARLY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// `early`: as Linux's smp2p driver does at probe, long before the modem boots: the item is allocated and the header written with the two outgoing entries the device tree gives it,
+/// `master-kernel` (the stop bit) and `ipa`, both 0 and valid, and the modem is not kicked. After that a later call only kicks the modem and leaves the item as it is.
+fn smp2p_handshake(early: bool) -> bool {
     let Some(base) = smem_base() else { return false };
     if !aux_map() {
         println!("[modemd] smp2p: the mailbox or lock page is not mapped");
@@ -435,12 +486,38 @@ fn smp2p_handshake() -> bool {
         }
     };
     wr(mutex, 0, 0);
-    // the header: magic, version (1) with the features, pids (ours 0, the modem's 1), 16 entries total and none valid; the version last
+    if !early && SMP2P_EARLY.load(core::sync::atomic::Ordering::Relaxed) {
+        wr(mbox, 0xC, 1 << 14);
+        println!("[modemd] smp2p: our item 428 was published before the modem started; the modem's interrupt kicked (bit 14)");
+        return true;
+    }
+    // the header: magic, version (1) with the features, pids (ours 0, the modem's 1), 16 entries total and none valid (or the two entries); the version last
     for i in 0..(340 / 4) {
         wr(base, out + 4 * i, 0);
     }
     wr(base, out, 0x504D_5324);
     wr(base, out + 8, 1 << 16);
+    if early && option_env!("FAJITA_MODEM_SSR").is_none() {
+        for (i, name) in [&b"master-kernel"[..], &b"ipa"[..]].into_iter().enumerate() {
+            let mut n = [0u8; 16];
+            n[..name.len()].copy_from_slice(name);
+            for k in 0..4 {
+                wr(base, out + 20 + 20 * i + 4 * k, u32::from_le_bytes([n[4 * k], n[4 * k + 1], n[4 * k + 2], n[4 * k + 3]]));
+            }
+        }
+        wr(base, out + 12, 16 | 2 << 16);
+        wr(base, out + 4, 1 | 1 << 8);
+        SMP2P_EARLY.store(true, core::sync::atomic::Ordering::Relaxed);
+        println!("[modemd] smp2p: our item 428 published at {out:#x} before the modem starts, with the entries master-kernel and ipa");
+        return true;
+    }
+    if early {
+        wr(base, out + 12, 16);
+        wr(base, out + 4, 1 | 1 << 8);
+        SMP2P_EARLY.store(true, core::sync::atomic::Ordering::Relaxed);
+        println!("[modemd] smp2p: our item 428 published at {out:#x} before the modem starts, no entries yet (as Linux's driver at probe)");
+        return true;
+    }
     wr(base, out + 12, 16);
     wr(base, out + 4, 1 | 1 << 8);
     wr(mbox, 0xC, 1 << 14);
@@ -655,6 +732,60 @@ fn glink_probe(w: &Windows) {
 
 /// Look for the modem's own signs of life: its SMP2P item (the modem's outgoing table, item 435 on this phone: `qcom,smem = <435>, <428>` of `smp2p-mpss`) appearing in the
 /// shared memory, and what it says (entries `slave-kernel`: bit 0 fatal, bit 1 ready, bit 2 handover, bit 3 stop-ack, bit 7 shutdown-ack: `mss_pil` of sdm845.dtsi). Reads only; nothing is written to the modem's side.
+/// What Linux's SMP2P driver does when the modem's interrupt arrives (msm_smp2p.c): once the modem's item has a version, the negotiation is complete and the outgoing entries are
+/// created in the order `ipa`, `master-kernel`, `rdbg`, `smp2p`, each followed by an interrupt; and the restart handshake: whenever the modem's `restart_done` flag (header flags bit 0)
+/// differs from our `restart_ack` (bit 1), toggle ours and interrupt. `made` counts the entries created.
+fn smp2p_service(base: usize, modem_item: usize, made: &mut usize) {
+    let Some(out) = smem_find(base, 0xB9000, 428) else { return };
+    let mbox = va(MBOX_VA);
+    if *made < 4 && rd(base, modem_item + 4) & 0xFF != 0 {
+        let name: &[u8] = [&b"ipa"[..], b"master-kernel", b"rdbg", b"smp2p"][*made];
+        let mut n = [0u8; 16];
+        n[..name.len()].copy_from_slice(name);
+        let e = out + 20 + 20 * *made;
+        for k in 0..4 {
+            wr(base, e + 4 * k, u32::from_le_bytes([n[4 * k], n[4 * k + 1], n[4 * k + 2], n[4 * k + 3]]));
+        }
+        wr(base, e + 16, 0);
+        *made += 1;
+        wr(base, out + 12, 16 | (*made as u32) << 16);
+        wr(mbox, 0xC, 1 << 14);
+        println!("[modemd] smp2p: entry {} \"{}\" created after {} us", *made - 1, core::str::from_utf8(name).unwrap_or("?"), ticks_us() % 1_000_000_000);
+    }
+    let (fin, fout) = (rd(base, modem_item + 16), rd(base, out + 16));
+    if fin & 1 != (fout >> 1) & 1 {
+        wr(base, out + 16, fout ^ 2);
+        wr(mbox, 0xC, 1 << 14);
+        println!("[modemd] smp2p: the modem's restart flag is {} and ours was {}: acknowledged (flags now {:#x})", fin & 1, (fout >> 1) & 1, fout ^ 2);
+    }
+}
+
+/// The partition shared with the modem: every item in it (id, size) and the GLINK descriptor's words.
+fn partition_dump(base: usize) {
+    let part = 0xB9000usize;
+    let (free, cached) = (rd(base, part + 12) as usize, rd(base, part + 16) as usize);
+    println!("[modemd] partition {part:#x}: free offset {free:#x}, cached {cached:#x}");
+    let mut at = 32usize;
+    let mut n = 0;
+    while at + 16 <= free && n < 24 {
+        let h = rd(base, part + at);
+        let (sz, pad) = (rd(base, part + at + 4) as usize, rd(base, part + at + 8) as usize);
+        println!("[modemd]   item {} at {:#x}: size {:#x}, padding {:#x}", h >> 16, at + 16, sz, pad & 0xFFFF);
+        if h & 0xFFFF != 0xA5A5 {
+            println!("[modemd]   (bad item header {h:#x})");
+            break;
+        }
+        at += 16 + sz + (pad & 0xFFFF);
+        n += 1;
+    }
+    if let Some(d) = smem_find(base, part, 478) {
+        println!("[modemd] descriptor 478: {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x}", rd(base, d), rd(base, d + 4), rd(base, d + 8), rd(base, d + 12), rd(base, d + 16), rd(base, d + 20), rd(base, d + 24), rd(base, d + 28));
+    }
+    if let Some(f) = smem_find(base, part, 480) {
+        println!("[modemd] the modem's FIFO 480 starts {:#x} {:#x} {:#x} {:#x}", rd(base, f), rd(base, f + 4), rd(base, f + 8), rd(base, f + 12));
+    }
+}
+
 fn smem_watch(w: &Windows, seconds: u64) -> bool {
     let Some(base) = smem_base() else { return false };
     let toc = SMEM_BYTES - 0x1000;
@@ -675,6 +806,9 @@ fn smem_watch(w: &Windows, seconds: u64) -> bool {
     let mut last = [0u32; 17];
     let mut announced = false;
     let mut ready = false;
+    let ssr = option_env!("FAJITA_MODEM_SSR").is_some();
+    let (mut made, mut extra, mut lastflags) = (0usize, 0u32, 0xFFFF_FFFFu32);
+    let mut kicks = 0u32;
     while ticks_us() - t0 < seconds * 1_000_000 {
         for &(off, _, hosts) in &parts[..np] {
             // the modem's table is in the partition shared by the apps (host 0) and the modem (host 1)
@@ -685,6 +819,22 @@ fn smem_watch(w: &Windows, seconds: u64) -> bool {
             if !announced {
                 announced = true;
                 println!("[modemd] smem: the modem published item 435 at {item:#x} after {} ms; magic {:#x}, version/features {:#x}, pids {:#x}, entries {:#x}", (ticks_us() - t0) / 1000, rd(base, item), rd(base, item + 4), rd(base, item + 8), rd(base, item + 12));
+            }
+            if ssr {
+                if option_env!("FAJITA_MODEM_GLINKPRE").is_some() && made >= 4 && kicks < 40 {
+                    // the apps' GLINK edge is up (items 478/479 exist): signal it to the modem, as Linux's driver does when it registers the edge
+                    wr(va(MBOX_VA), 0xC, 1 << 12);
+                    kicks += 1;
+                    if kicks == 1 {
+                        println!("[modemd] glink: the modem's GLINK interrupt kicked (bit 12) at {} ms", (ticks_us() - t0) / 1000);
+                    }
+                }
+                smp2p_service(base, item, &mut made);
+                let f = rd(base, item + 16);
+                if f != lastflags {
+                    lastflags = f;
+                    println!("[modemd] smem: the modem's header flags are {f:#x} (at {} ms)", (ticks_us() - t0) / 1000);
+                }
             }
             let valid = (rd(base, item + 12) >> 16) as usize;
             for i in 0..valid.min(16) {
@@ -706,11 +856,20 @@ fn smem_watch(w: &Windows, seconds: u64) -> bool {
             last[16] = 1;
         }
         if ready {
-            break;
+            if !ssr {
+                break;
+            }
+            extra += 1;
+            if extra > 300 {
+                break;
+            }
         }
-        sleep_us(100_000);
+        sleep_us(if ssr { 1_000 } else { 100_000 });
     }
     w.mailbox("after watching the shared memory");
+    if option_env!("FAJITA_MODEM_GLINKPRE").is_some() {
+        partition_dump(base);
+    }
     println!("[modemd] smem: {} ({} s watched)", if ready { "the modem reports READY" } else if announced { "the modem published its table but is not ready" } else { "the modem published nothing" }, (ticks_us() - t0) / 1_000_000);
     ready
 }
@@ -755,7 +914,7 @@ fn full_load(w: &Windows) {
         if st == 4 { "every segment authenticated, the modem is started" } else if !done { "no verdict in 30 s" } else { "REFUSED" }
     );
     if st == 4 {
-        let shaken = option_env!("FAJITA_MODEM_SMP2P").is_some() && smp2p_handshake();
+        let shaken = option_env!("FAJITA_MODEM_SMP2P").is_some() && smp2p_handshake(false);
         let ready = smem_watch(w, 30);
         if shaken && ready {
             glink_probe(w);
@@ -852,6 +1011,12 @@ pub fn modemd() -> ! {
     let w = Windows { q6: va(Q6_VA), rmb: va(RMB_VA), aoss: va(AOSS_VA), pdc: va(PDC_VA), halt: va(HALT_VA), mba: va(MBA_VA), meta: va(META_VA), region: va(REGION_VA) };
     if option_env!("FAJITA_MODEM_LOAD").is_some() {
         deliver();
+    }
+    if option_env!("FAJITA_MODEM_EARLY").is_some() {
+        smp2p_handshake(true);
+    }
+    if option_env!("FAJITA_MODEM_GLINKPRE").is_some() {
+        glink_prealloc();
     }
     if option_env!("FAJITA_MODEM_RMTFS").is_some() {
         let r = mem_assign(SLOT_RMTFS, 0, RMTFS_BYTES, &[VMID_HLOS], &[(VMID_HLOS, PERM_RW), (VMID_MSS_MSA, PERM_RW)]);
