@@ -37,6 +37,12 @@ const SMEM_BYTES: usize = 0x20_0000;
 /// The apps' mailbox page (the modem's interrupt is bit 14 of the word at +0xC: `mboxes = <&apss_shared 14>` of `smp2p-mpss`) and the shared memory's hardware lock page.
 const SLOT_MBOX: u64 = 16;
 const SLOT_MUTEX: u64 = 17;
+/// The modem's remote-filesystem memory (FAJITA_MODEM_RMTFS), as Linux's rmtfs driver gives it to the modem's side: shared, the apps and the modem both read-write.
+const SLOT_RMTFS: u64 = 18;
+/// The always-on processor's message RAM (QMP) at VA `QMP_VA`; its doorbell is bit 0 of the mailbox word (`aoss_qmp`: `mboxes = <&apss_shared 0>`).
+const SLOT_QMP: u64 = 19;
+const QMP_VA: usize = 0x8028_0000;
+const RMTFS_BYTES: u64 = 0x20_2000;
 const MBOX_VA: usize = 0x8026_0000;
 const MUTEX_VA: usize = 0x8027_0000;
 const RMB_CODE_START: usize = 0x14;
@@ -187,6 +193,9 @@ impl Windows {
 /// One boot of the modem's boot image and everything taken down again (the steps of `q6v5_mba_load` and `q6v5_mba_reclaim`), logged. `cycle` counts the repeats of a debug build
 /// (FAJITA_MODEM_REPEAT=<n>: the same boot and teardown n times in one boot, to catch a rare hang without rebooting the phone).
 fn modem_cycle(w: &Windows) {
+    if option_env!("FAJITA_MODEM_QMP").is_some() {
+        qmp_load_state(true);
+    }
     match ask(SLOT_POWERD, OP_MODEM_POWER, 1) {
         Ok(_) => println!("[modemd] clocks and rails on"),
         Err(e) => {
@@ -221,6 +230,9 @@ fn modem_cycle(w: &Windows) {
         println!("[modemd] MBA memory back to the apps: {}", give(SLOT_MBA, 0, MBA_BYTES, VMID_MSS_MSA, VMID_HLOS, PERM_RWX));
     }
     println!("[modemd] power off: {:?}", ask(SLOT_POWERD, OP_MODEM_POWER, 0));
+    if option_env!("FAJITA_MODEM_QMP").is_some() {
+        qmp_load_state(false);
+    }
 }
 
 const fn crc_table() -> [u32; 256] {
@@ -293,13 +305,89 @@ fn smem_item_present() -> Option<(usize, u32)> {
     None
 }
 
+/// The mailbox, lock and QMP pages, mapped once.
+fn aux_map() -> bool {
+    static DONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if !DONE.load(core::sync::atomic::Ordering::Relaxed) {
+        let (m1, m2, m3) = (mem_map(SLOT_MBOX, MBOX_VA, true), mem_map(SLOT_MUTEX, MUTEX_VA, true), mem_map(SLOT_QMP, QMP_VA, true));
+        if m1 != 0 || m2 != 0 || m3 != 0 {
+            println!("[modemd] mailbox, lock or QMP page not mapped ({m1}, {m2}, {m3})");
+            return false;
+        }
+        DONE.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
+    true
+}
+
+fn qmp_kick() {
+    wr(va(MBOX_VA), 0xC, 1 << 0);
+}
+
+/// `qmp_open` of Linux's `qcom_aoss.c` (polling instead of the interrupt): the link up, our channel up, the always-on processor's channel acknowledged.
+fn qmp_open() -> bool {
+    const UP: u32 = 0xFFFF;
+    let q = va(QMP_VA);
+    if rd(q, 0) != 0x4d41_494c || rd(q, 4) != 1 || rd(q, 0x34) == 0 {
+        println!("[modemd] qmp: magic {:#x}, version {}, mailbox size {:#x}: not a QMP link", rd(q, 0), rd(q, 4), rd(q, 0x34));
+        return false;
+    }
+    wr(q, 0x10, rd(q, 0xC));
+    wr(q, 0x24, UP);
+    qmp_kick();
+    if !wait_us(1_000_000, || rd(q, 0x28) == UP) {
+        println!("[modemd] qmp: the always-on processor did not acknowledge the link");
+        return false;
+    }
+    wr(q, 0x2C, UP);
+    qmp_kick();
+    if !wait_us(1_000_000, || rd(q, 0x14) == UP) {
+        println!("[modemd] qmp: the always-on processor did not open its channel");
+        return false;
+    }
+    wr(q, 0x18, UP);
+    qmp_kick();
+    if !wait_us(1_000_000, || rd(q, 0x30) == UP) {
+        println!("[modemd] qmp: the always-on processor did not acknowledge our channel");
+        return false;
+    }
+    true
+}
+
+/// `qmp_send`: the message in a zero-padded 64-byte buffer after a length word of 64, then wait until the always-on processor has cleared the length.
+fn qmp_send(msg: &[u8]) -> bool {
+    let q = va(QMP_VA);
+    let offset = rd(q, 0x38) as usize;
+    let mut buf = [0u8; 64];
+    buf[..msg.len()].copy_from_slice(msg);
+    for (i, c) in buf.chunks(4).enumerate() {
+        wr(q, offset + 4 + 4 * i, u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+    }
+    wr(q, offset, 64);
+    let _ = rd(q, offset);
+    qmp_kick();
+    if wait_us(1_000_000, || rd(q, offset) == 0) {
+        true
+    } else {
+        wr(q, offset, 0);
+        false
+    }
+}
+
+/// `qcom_q6v5_prepare`'s first message to the always-on processor (and `unprepare`'s opposite one).
+fn qmp_load_state(on: bool) {
+    if !aux_map() || !qmp_open() {
+        return;
+    }
+    let ok = qmp_send(if on { b"{class: image, res: load_state, name: modem, val: on}" } else { b"{class: image, res: load_state, name: modem, val: off}" });
+    println!("[modemd] qmp: load state of the modem image {}: {}", if on { "on" } else { "off" }, if ok { "acknowledged" } else { "NOT acknowledged" });
+}
+
 /// The apps' half of the SMP2P handshake, as `smp2p.c` and the audio code do it: our outgoing item (428), 16 entries, none valid, version 1 with the SSR-ack feature, in the
 /// partition shared with the modem (allocated under the shared memory's hardware lock), then a kick of the modem's interrupt.
 fn smp2p_handshake() -> bool {
     let Some(base) = smem_base() else { return false };
-    let (m1, m2) = (mem_map(SLOT_MBOX, MBOX_VA, true), mem_map(SLOT_MUTEX, MUTEX_VA, true));
-    if m1 != 0 || m2 != 0 {
-        println!("[modemd] smp2p: the mailbox or lock page is not mapped ({m1}, {m2})");
+    if !aux_map() {
+        println!("[modemd] smp2p: the mailbox or lock page is not mapped");
         return false;
     }
     let (mbox, mutex) = (va(MBOX_VA), va(MUTEX_VA));
@@ -484,8 +572,17 @@ fn crash_reason() {
     println!("[modemd] crash reason (item 421, {size} bytes): \"{}\"", core::str::from_utf8(&text[..n]).unwrap_or("?"));
 }
 
+/// Every word of the modem mailbox page (the registers the boot ROM and the MBA use to talk to the apps). The Q6's own registers are not read here: after the modem's fatal error a read of them stops the machine.
+fn rmb_dump(w: &Windows) {
+    println!("[modemd] mailbox page: PBL {:#x}, MBA image {:#x}, MBA status {:#x}, MSS status {:#x}", rd(w.rmb, RMB_PBL_STATUS), rd(w.rmb, RMB_MBA_IMAGE), rd(w.rmb, RMB_MBA_STATUS), rd(w.rmb, RMB_MSS_STATUS));
+    for row in 0..8 {
+        let o = row * 16;
+        println!("[modemd] mailbox +{o:#04x}: {:#010x} {:#010x} {:#010x} {:#010x}", rd(w.rmb, o), rd(w.rmb, o + 4), rd(w.rmb, o + 8), rd(w.rmb, o + 12));
+    }
+}
+
 /// GLINK with the modem: wait for its descriptor and FIFO, send VERSION, answer what it sends and list the channels it opens.
-fn glink_probe() {
+fn glink_probe(w: &Windows) {
     metallium_qcom::install(&QCOM_ENV, &metallium_qcom::SDM845_MODEM);
     println!("[modemd] glink: waiting for the modem's link (up to 15 s), then listening for 10 s");
     // what the modem has put in the partition shared with it: every item's number and size, and the GLINK descriptor's words
@@ -530,6 +627,7 @@ fn glink_probe() {
                             println!("[modemd] glink: at {} ms the modem's SMP2P entry {i} is {v:#x}", (ticks_us() - t0) / 1000);
                             if i == 1 && v & 1 != 0 {
                                 crash_reason();
+                                rmb_dump(w);
                             }
                         }
                     }
@@ -660,7 +758,7 @@ fn full_load(w: &Windows) {
         let shaken = option_env!("FAJITA_MODEM_SMP2P").is_some() && smp2p_handshake();
         let ready = smem_watch(w, 30);
         if shaken && ready {
-            glink_probe();
+            glink_probe(w);
         }
     }
 }
@@ -754,6 +852,10 @@ pub fn modemd() -> ! {
     let w = Windows { q6: va(Q6_VA), rmb: va(RMB_VA), aoss: va(AOSS_VA), pdc: va(PDC_VA), halt: va(HALT_VA), mba: va(MBA_VA), meta: va(META_VA), region: va(REGION_VA) };
     if option_env!("FAJITA_MODEM_LOAD").is_some() {
         deliver();
+    }
+    if option_env!("FAJITA_MODEM_RMTFS").is_some() {
+        let r = mem_assign(SLOT_RMTFS, 0, RMTFS_BYTES, &[VMID_HLOS], &[(VMID_HLOS, PERM_RW), (VMID_MSS_MSA, PERM_RW)]);
+        println!("[modemd] the modem's remote-filesystem memory shared with the modem: {r}");
     }
     let repeat: u32 = option_env!("FAJITA_MODEM_REPEAT").and_then(|v| v.parse().ok()).unwrap_or(1);
     for cycle in 1..=repeat {

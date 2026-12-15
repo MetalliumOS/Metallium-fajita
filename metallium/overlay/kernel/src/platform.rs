@@ -142,7 +142,10 @@ pub fn ram_hole(i: usize) -> Option<(usize, usize)> {
     let gaps = (0..fdt::MAX_BANKS).map_while(|b| Some((usable_bank(b)?.1, usable_bank(b + 1)?.0))).filter_map(inside);
     let reserved = (0..fdt::MAX_RESERVED).map_while(fdt::reserved).filter_map(inside);
     let loaded = [fdt::blob().map(|(d, n)| (d, d + n)), fdt::initrd()].into_iter().flatten().filter_map(inside);
-    gaps.chain(reserved).chain(loaded).nth(i)
+    // (FAJITA_MODEM_RMTFS: the modem's remote-filesystem memory, which the 6T's board file for Linux hard-codes because "this address is where the modem firmware expects it to be"
+    //  (sdm845-oneplus-common.dtsi: rmtfs-region@f5b00000, 0x202000 bytes, owned by the modem's side). The boot loader's tree has no fixed entry for it.)
+    let rmtfs = option_env!("FAJITA_MODEM_RMTFS").into_iter().filter_map(|_| inside((RMTFS_PA as u64, RMTFS_PA as u64 + RMTFS_BYTES as u64)));
+    gaps.chain(reserved).chain(loaded).chain(rmtfs).nth(i)
 }
 
 /// (The general platform's hook: the tree is read here, with the MMU off, each time the kernel is entered.)
@@ -668,6 +671,12 @@ pub const OBJ_SMEM_ALL: u16 = PLATFORM_EXT_FIRST + 38;
 /// The apps' mailbox page and the shared memory's hardware lock page, for the modem task's SMP2P handshake (the audio ones exist only in audio builds).
 pub const OBJ_MSS_MBOX: u16 = PLATFORM_EXT_FIRST + 39;
 pub const OBJ_MSS_MUTEX: u16 = PLATFORM_EXT_FIRST + 40;
+/// The modem's remote-filesystem memory (see `ram_hole`): where it expects it, kept out of the allocator, the modem task may hand it to the modem's side.
+pub const OBJ_MSS_RMTFS: u16 = PLATFORM_EXT_FIRST + 41;
+/// The always-on processor's message RAM (`aoss_qmp`, one page at 0x0C30_0000): where the modem task tells it the modem image is loaded (QMP, as `qcom_q6v5_prepare` does).
+pub const OBJ_MSS_QMP: u16 = PLATFORM_EXT_FIRST + 42;
+pub const RMTFS_PA: usize = 0xF5B0_0000;
+pub const RMTFS_BYTES: usize = 0x20_2000;
 /// Set when the boot image carried an archive: the store runs and its clients get a send right.
 static FW_UP: AtomicBool = AtomicBool::new(false);
 /// Where the archive lies in the kernel's memory (physical address, bytes), for the two images the kernel itself hands to the secure monitor (`fw_image`).
@@ -852,6 +861,8 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
             grant(11, Kind::Memory, OBJ_SMEM_ALL, R_MAP | R_WRITE | R_INFO); // the shared memory, to see whether the modem's firmware runs
             grant(16, Kind::Memory, OBJ_MSS_MBOX, R_MAP | R_WRITE | R_INFO); // the apps' mailbox to the other processors' interrupts (the SMP2P handshake's kick)
             grant(17, Kind::Memory, OBJ_MSS_MUTEX, R_MAP | R_WRITE | R_INFO); // the shared memory's hardware lock
+            grant(18, Kind::Memory, OBJ_MSS_RMTFS, R_MAP | R_WRITE | R_INFO); // the modem's remote-filesystem memory
+            grant(19, Kind::Memory, OBJ_MSS_QMP, R_MAP | R_WRITE | R_INFO); // the always-on processor's message RAM
         }
     }
     if role == 20 {
@@ -950,6 +961,8 @@ pub fn probe_devices() {
         set(OBJ_SMEM_ALL, ObjKind::Mmio, 0x8600_0000, 0x20_0000 / 4096, 0);
         set(OBJ_MSS_MBOX, ObjKind::Mmio, audio::MAILBOX_PAGE, 1, 0);
         set(OBJ_MSS_MUTEX, ObjKind::Mmio, audio::MUTEX_PAGE, 1, 0);
+        set(OBJ_MSS_RMTFS, ObjKind::Mmio, RMTFS_PA, RMTFS_BYTES / 4096, 0);
+        set(OBJ_MSS_QMP, ObjKind::Mmio, 0x0C30_0000, 1, 0);
         match mem::alloc_contig(STAGE_PAGES, mem::OWNER_KERNEL) {
             Some(pa) => {
                 set(OBJ_MSS_STAGE, ObjKind::Dma, pa, STAGE_PAGES, 0);
