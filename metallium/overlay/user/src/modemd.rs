@@ -34,6 +34,11 @@ const STAGE_VA: usize = 0xA900_0000;
 const SLOT_SMEM: u64 = 11;
 const SMEM_VA: usize = 0xAD00_0000;
 const SMEM_BYTES: usize = 0x20_0000;
+/// The apps' mailbox page (the modem's interrupt is bit 14 of the word at +0xC: `mboxes = <&apss_shared 14>` of `smp2p-mpss`) and the shared memory's hardware lock page.
+const SLOT_MBOX: u64 = 16;
+const SLOT_MUTEX: u64 = 17;
+const MBOX_VA: usize = 0x8026_0000;
+const MUTEX_VA: usize = 0x8027_0000;
 const RMB_CODE_START: usize = 0x14;
 const RMB_CODE_LENGTH: usize = 0x18;
 const CMD_LOAD_READY: u32 = 2;
@@ -262,7 +267,7 @@ fn smem_find(base: usize, part: usize, item: usize) -> Option<usize> {
 fn smem_base() -> Option<usize> {
     static MAPPED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     if !MAPPED.load(core::sync::atomic::Ordering::Relaxed) {
-        let m = mem_map(SLOT_SMEM, SMEM_VA, false);
+        let m = mem_map(SLOT_SMEM, SMEM_VA, true);
         if m != 0 {
             println!("[modemd] smem: not mapped (status {m})");
             return None;
@@ -288,8 +293,75 @@ fn smem_item_present() -> Option<(usize, u32)> {
     None
 }
 
+/// The apps' half of the SMP2P handshake, as `smp2p.c` and the audio code do it: our outgoing item (428), 16 entries, none valid, version 1 with the SSR-ack feature, in the
+/// partition shared with the modem (allocated under the shared memory's hardware lock), then a kick of the modem's interrupt.
+fn smp2p_handshake() -> bool {
+    let Some(base) = smem_base() else { return false };
+    let (m1, m2) = (mem_map(SLOT_MBOX, MBOX_VA, true), mem_map(SLOT_MUTEX, MUTEX_VA, true));
+    if m1 != 0 || m2 != 0 {
+        println!("[modemd] smp2p: the mailbox or lock page is not mapped ({m1}, {m2})");
+        return false;
+    }
+    let (mbox, mutex) = (va(MBOX_VA), va(MUTEX_VA));
+    let toc = SMEM_BYTES - 0x1000;
+    let mut part = None;
+    for i in 0..(rd(base, toc + 8) as usize).min(12) {
+        let e = toc + 32 + 48 * i;
+        let (off, size, hosts) = (rd(base, e) as usize, rd(base, e + 4) as usize, rd(base, e + 12));
+        if off != 0 && off + size <= SMEM_BYTES && hosts & 0xFFFF == 0 && hosts >> 16 == 1 {
+            part = Some(off);
+        }
+    }
+    let Some(part) = part else {
+        println!("[modemd] smp2p: no partition shared with the modem");
+        return false;
+    };
+    let mut locked = false;
+    for _ in 0..1_000_000 {
+        wr(mutex, 0, 1);
+        if rd(mutex, 0) == 1 {
+            locked = true;
+            break;
+        }
+    }
+    if !locked {
+        println!("[modemd] smp2p: could not take the shared memory's lock");
+        return false;
+    }
+    let out = match smem_find(base, part, 428) {
+        Some(o) => o,
+        None => {
+            let (free, cached) = (rd(base, part + 12) as usize, rd(base, part + 16) as usize);
+            let size = 20 + 16 * 20;
+            if free + 16 + size > cached {
+                wr(mutex, 0, 0);
+                println!("[modemd] smp2p: the partition is full");
+                return false;
+            }
+            wr(base, part + free, 0xA5A5 | 428 << 16);
+            wr(base, part + free + 4, size as u32);
+            wr(base, part + free + 8, 0);
+            wr(base, part + free + 12, 0);
+            wr(base, part + 12, (free + 16 + size) as u32); // after the header: the modem may read the list without the lock
+            part + free + 16
+        }
+    };
+    wr(mutex, 0, 0);
+    // the header: magic, version (1) with the features, pids (ours 0, the modem's 1), 16 entries total and none valid; the version last
+    for i in 0..(340 / 4) {
+        wr(base, out + 4 * i, 0);
+    }
+    wr(base, out, 0x504D_5324);
+    wr(base, out + 8, 1 << 16);
+    wr(base, out + 12, 16);
+    wr(base, out + 4, 1 | 1 << 8);
+    wr(mbox, 0xC, 1 << 14);
+    println!("[modemd] smp2p: our item 428 published at {out:#x}, the modem's interrupt kicked (bit 14)");
+    true
+}
+
 /// Look for the modem's own signs of life: its SMP2P item (the modem's outgoing table, item 435 on this phone: `qcom,smem = <435>, <428>` of `smp2p-mpss`) appearing in the
-/// shared memory, and what it says (entries `slave-kernel`: bit 0 error, bit 1 READY, bit 2 handover, bit 3 stop-ack). Reads only; nothing is written to the modem's side.
+/// shared memory, and what it says (entries `slave-kernel`: bit 0 fatal, bit 1 ready, bit 2 handover, bit 3 stop-ack, bit 7 shutdown-ack: `mss_pil` of sdm845.dtsi). Reads only; nothing is written to the modem's side.
 fn smem_watch(w: &Windows, seconds: u64) -> bool {
     let Some(base) = smem_base() else { return false };
     let toc = SMEM_BYTES - 0x1000;
@@ -390,6 +462,9 @@ fn full_load(w: &Windows) {
         if st == 4 { "every segment authenticated, the modem is started" } else if !done { "no verdict in 30 s" } else { "REFUSED" }
     );
     if st == 4 {
+        if option_env!("FAJITA_MODEM_SMP2P").is_some() {
+            smp2p_handshake();
+        }
         smem_watch(w, 30);
     }
 }

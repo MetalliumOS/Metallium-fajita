@@ -665,6 +665,9 @@ pub const STAGE_PAGES: usize = 15360 + 1;
 pub static STAGE_AT: AtomicUsize = AtomicUsize::new(0);
 /// The whole shared-memory region (2 MiB at 0x8600_0000), read-only for the modem task in FAJITA_MODEM_LOAD builds: where the modem publishes its SMP2P entry once it runs.
 pub const OBJ_SMEM_ALL: u16 = PLATFORM_EXT_FIRST + 38;
+/// The apps' mailbox page and the shared memory's hardware lock page, for the modem task's SMP2P handshake (the audio ones exist only in audio builds).
+pub const OBJ_MSS_MBOX: u16 = PLATFORM_EXT_FIRST + 39;
+pub const OBJ_MSS_MUTEX: u16 = PLATFORM_EXT_FIRST + 40;
 /// Set when the boot image carried an archive: the store runs and its clients get a send right.
 static FW_UP: AtomicBool = AtomicBool::new(false);
 /// Where the archive lies in the kernel's memory (physical address, bytes), for the two images the kernel itself hands to the secure monitor (`fw_image`).
@@ -847,6 +850,8 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
         if STAGE_AT.load(Relaxed) != 0 {
             grant(10, Kind::Memory, OBJ_MSS_STAGE, R_MAP | R_INFO); // what the host sent over the USB port
             grant(11, Kind::Memory, OBJ_SMEM_ALL, R_MAP | R_WRITE | R_INFO); // the shared memory, to see whether the modem's firmware runs
+            grant(16, Kind::Memory, OBJ_MSS_MBOX, R_MAP | R_WRITE | R_INFO); // the apps' mailbox to the other processors' interrupts (the SMP2P handshake's kick)
+            grant(17, Kind::Memory, OBJ_MSS_MUTEX, R_MAP | R_WRITE | R_INFO); // the shared memory's hardware lock
         }
     }
     if role == 20 {
@@ -943,6 +948,8 @@ pub fn probe_devices() {
     ram_disk();
     if option_env!("FAJITA_MODEM_LOAD").is_some() {
         set(OBJ_SMEM_ALL, ObjKind::Mmio, 0x8600_0000, 0x20_0000 / 4096, 0);
+        set(OBJ_MSS_MBOX, ObjKind::Mmio, audio::MAILBOX_PAGE, 1, 0);
+        set(OBJ_MSS_MUTEX, ObjKind::Mmio, audio::MUTEX_PAGE, 1, 0);
         match mem::alloc_contig(STAGE_PAGES, mem::OWNER_KERNEL) {
             Some(pa) => {
                 set(OBJ_MSS_STAGE, ObjKind::Dma, pa, STAGE_PAGES, 0);
