@@ -43,6 +43,8 @@ const SLOT_RMTFS: u64 = 18;
 const SLOT_QMP: u64 = 19;
 const QMP_VA: usize = 0x8028_0000;
 const RMTFS_BYTES: u64 = 0x20_2000;
+/// Where the shared remote-filesystem memory is mapped for the payload test (`FAJITA_MODEM_PAYLOAD`: the marker the modem writes).
+const RMTFS_VA: usize = 0xAD00_0000;
 const MBOX_VA: usize = 0x8026_0000;
 const MUTEX_VA: usize = 0x8027_0000;
 const RMB_CODE_START: usize = 0x14;
@@ -938,16 +940,37 @@ fn full_load(w: &Windows) {
         Some((at, magic)) => println!("[modemd] smem before the load: the modem's item 435 is ALREADY there at {at:#x} (magic {magic:#x}): a leftover of an earlier boot"),
         None => println!("[modemd] smem before the load: the modem's item 435 is not there yet"),
     }
-    let r = give(SLOT_REGION, 0, REGION_BYTES, VMID_HLOS, VMID_MSS_MSA, PERM_RW);
+    // (the payload test shares the memory with the modem's side, as Linux does while it loads: the apps must be able to write the page the MBA left unlocked)
+    let r = if option_env!("FAJITA_MODEM_PAYLOAD").is_some() {
+        mem_assign(SLOT_REGION, 0, REGION_BYTES, &[VMID_HLOS], &[(VMID_HLOS, PERM_RW), (VMID_MSS_MSA, PERM_RW)])
+    } else {
+        give(SLOT_REGION, 0, REGION_BYTES, VMID_HLOS, VMID_MSS_MSA, PERM_RW)
+    };
     println!("[modemd] full load: the modem's memory to the modem side: {r}");
     if r != 0 {
         return;
     }
     REGION_AWAY.store(true, core::sync::atomic::Ordering::Relaxed);
+    // FAJITA_MODEM_PAYLOAD=<hex bytes>: the modem's entry point is replaced after the MBA has hashed it (docs: finding.md, experiment 15): the first 0x800 bytes of segment 0 are announced
+    // alone, the page they are in stays unlocked, the payload goes over its first bytes, and the rest is announced. The payload writes 0xCAFE0001 to the boot mailbox's status word
+    // (MSS_RMB + 0xC, physical 0x0418000C), which this reads: the MBA leaves 4 there.
+    let payload = option_env!("FAJITA_MODEM_PAYLOAD").map(hex_bytes);
     wr(w.rmb, RMB_CODE_START, REGION_PA);
     wr(w.rmb, RMB_COMMAND, CMD_LOAD_READY);
     let (t0, mut total) = (ticks_us(), 0u32);
     for (i, (pa, filesz, memsz)) in segments().enumerate() {
+        if let (0, Some(p)) = (i, payload.as_ref()) {
+            // the first half page is hashed as soon as it is announced
+            wr(w.rmb, RMB_CODE_LENGTH, 0x800);
+            sleep_us(20_000);
+            for (k, ch) in p.chunks(4).enumerate() {
+                let mut word = [0u8; 4];
+                word[..ch.len()].copy_from_slice(ch);
+                wr(w.region, 4 * k, u32::from_le_bytes(word));
+            }
+            println!("[modemd] payload test: {} bytes written over the entry point after the hash; first word now {:#010x}", p.len(), rd(w.region, 0));
+            sleep_us(20_000);
+        }
         total += memsz;
         wr(w.rmb, RMB_CODE_LENGTH, total);
         let t = ticks_us();
@@ -970,6 +993,11 @@ fn full_load(w: &Windows) {
         (ticks_us() - t0) / 1000,
         if st == 4 { "every segment authenticated, the modem is started" } else if !done { "no verdict in 30 s" } else { "REFUSED" }
     );
+    if let (4, true) = (st, payload.is_some()) {
+        let seen = wait_us(5_000_000, || rd(w.rmb, RMB_MBA_STATUS) != 4);
+        let now = rd(w.rmb, RMB_MBA_STATUS);
+        println!("[modemd] payload test: the status word is {now:#010x} {} ms after the start: {}", (ticks_us() - t0) / 1000, if now == 0xCAFE_0001 { "THE PAYLOAD RAN IN THE MODEM" } else if seen { "something else wrote it" } else { "nothing wrote it" });
+    }
     if st == 4 {
         let shaken = option_env!("FAJITA_MODEM_SMP2P").is_some() && smp2p_handshake(false);
         let ready = smem_watch(w, 30);
@@ -977,6 +1005,12 @@ fn full_load(w: &Windows) {
             glink_probe(w);
         }
     }
+}
+
+/// The bytes of a string of hex digits (an odd digit count drops the last).
+fn hex_bytes(s: &str) -> alloc::vec::Vec<u8> {
+    let d = |c: u8| (c as char).to_digit(16).unwrap_or(0) as u8;
+    s.as_bytes().chunks_exact(2).map(|p| d(p[0]) << 4 | d(p[1])).collect()
 }
 
 fn crc_update(c: u32, b: u8) -> u32 {
