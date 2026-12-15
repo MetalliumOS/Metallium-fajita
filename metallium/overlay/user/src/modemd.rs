@@ -30,6 +30,10 @@ const REGION_PA: u32 = 0x8E00_0000;
 /// The staging buffer the kernel's USB `load` command fills (FAJITA_MODEM_LOAD builds): a header page, then the segments' file bytes back to back, in the metadata's order.
 const SLOT_STAGE: u64 = 10;
 const STAGE_VA: usize = 0xA900_0000;
+/// The shared memory (read-only): the partition table at its end, and in the partitions the items the modem publishes.
+const SLOT_SMEM: u64 = 11;
+const SMEM_VA: usize = 0xAD00_0000;
+const SMEM_BYTES: usize = 0x20_0000;
 const RMB_CODE_START: usize = 0x14;
 const RMB_CODE_LENGTH: usize = 0x18;
 const CMD_LOAD_READY: u32 = 2;
@@ -236,9 +240,123 @@ static DELIVERED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBoo
 static REGION_AWAY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 const REGION_BYTES: u64 = 0x780_0000;
 
+/// The data offset of `item` in the shared-memory partition at `part` (`smem.c`'s uncached list: 16-byte headers from +32 with 0xA5A5 and the item number, up to the free offset at +12).
+fn smem_find(base: usize, part: usize, item: usize) -> Option<usize> {
+    let free = rd(base, part + 12) as usize;
+    let mut p = 32usize;
+    while p + 16 <= free && part + p + 16 <= SMEM_BYTES {
+        let w0 = rd(base, part + p);
+        if w0 as u16 != 0xA5A5 {
+            return None;
+        }
+        let (size, pads) = (rd(base, part + p + 4) as usize, rd(base, part + p + 8));
+        if (w0 >> 16) as usize == item {
+            return Some(part + p + 16 + (pads >> 16) as usize);
+        }
+        p += 16 + (pads >> 16) as usize + size;
+    }
+    None
+}
+
+/// The shared memory's window, mapped on first use.
+fn smem_base() -> Option<usize> {
+    static MAPPED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if !MAPPED.load(core::sync::atomic::Ordering::Relaxed) {
+        let m = mem_map(SLOT_SMEM, SMEM_VA, false);
+        if m != 0 {
+            println!("[modemd] smem: not mapped (status {m})");
+            return None;
+        }
+        MAPPED.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
+    Some(va(SMEM_VA))
+}
+
+/// Is the modem's SMP2P item (435) in any partition shared with the modem already? (A leftover of an earlier boot would make `smem_watch` believe the modem is alive.)
+fn smem_item_present() -> Option<(usize, u32)> {
+    let base = smem_base()?;
+    let toc = SMEM_BYTES - 0x1000;
+    for i in 0..(rd(base, toc + 8) as usize).min(12) {
+        let e = toc + 32 + 48 * i;
+        let (off, size, hosts) = (rd(base, e) as usize, rd(base, e + 4) as usize, rd(base, e + 12));
+        if off != 0 && off + size <= SMEM_BYTES && (hosts & 0xFFFF == 0 && hosts >> 16 == 1) {
+            if let Some(item) = smem_find(base, off, 435) {
+                return Some((item, rd(base, item)));
+            }
+        }
+    }
+    None
+}
+
+/// Look for the modem's own signs of life: its SMP2P item (the modem's outgoing table, item 435 on this phone: `qcom,smem = <435>, <428>` of `smp2p-mpss`) appearing in the
+/// shared memory, and what it says (entries `slave-kernel`: bit 0 error, bit 1 READY, bit 2 handover, bit 3 stop-ack). Reads only; nothing is written to the modem's side.
+fn smem_watch(w: &Windows, seconds: u64) -> bool {
+    let Some(base) = smem_base() else { return false };
+    let toc = SMEM_BYTES - 0x1000;
+    let (magic, n) = (rd(base, toc), rd(base, toc + 8) as usize);
+    println!("[modemd] smem: partition table magic {magic:#x} ({}), {n} entries", if magic == 0x434F_5424 { "$TOC" } else { "NOT $TOC" });
+    let mut parts = [(0usize, 0usize, 0u32); 12];
+    let mut np = 0;
+    for i in 0..n.min(12) {
+        let e = toc + 32 + 48 * i;
+        let (off, size, hosts) = (rd(base, e) as usize, rd(base, e + 4) as usize, rd(base, e + 12));
+        println!("[modemd] smem: partition {i}: offset {off:#x}, size {size:#x}, hosts {} and {}", hosts & 0xFFFF, hosts >> 16);
+        if off != 0 && off + size <= SMEM_BYTES {
+            parts[np] = (off, size, hosts);
+            np += 1;
+        }
+    }
+    let t0 = ticks_us();
+    let mut last = [0u32; 17];
+    let mut announced = false;
+    let mut ready = false;
+    while ticks_us() - t0 < seconds * 1_000_000 {
+        for &(off, _, hosts) in &parts[..np] {
+            // the modem's table is in the partition shared by the apps (host 0) and the modem (host 1)
+            if !(hosts & 0xFFFF == 0 && hosts >> 16 == 1 || hosts & 0xFFFF == 1 && hosts >> 16 == 0) {
+                continue;
+            }
+            let Some(item) = smem_find(base, off, 435) else { continue };
+            if !announced {
+                announced = true;
+                println!("[modemd] smem: the modem published item 435 at {item:#x} after {} ms; magic {:#x}, version/features {:#x}, pids {:#x}, entries {:#x}", (ticks_us() - t0) / 1000, rd(base, item), rd(base, item + 4), rd(base, item + 8), rd(base, item + 12));
+            }
+            let valid = (rd(base, item + 12) >> 16) as usize;
+            for i in 0..valid.min(16) {
+                let e = item + 20 + 20 * i;
+                let v = rd(base, e + 16);
+                if last[i] != v || last[16] == 0 {
+                    let mut name = [b'.'; 16];
+                    for k in 0..4 {
+                        name[4 * k..4 * k + 4].copy_from_slice(&rd(base, e + 4 * k).to_le_bytes());
+                    }
+                    let len = name.iter().position(|&b| b == 0).unwrap_or(16);
+                    println!("[modemd] smem: modem entry {i} \"{}\" = {v:#x} (at {} ms)", core::str::from_utf8(&name[..len]).unwrap_or("?"), (ticks_us() - t0) / 1000);
+                    last[i] = v;
+                    if len == 12 && &name[..12] == b"slave-kernel" && v & 2 != 0 {
+                        ready = true;
+                    }
+                }
+            }
+            last[16] = 1;
+        }
+        if ready {
+            break;
+        }
+        sleep_us(100_000);
+    }
+    w.mailbox("after watching the shared memory");
+    println!("[modemd] smem: {} ({} s watched)", if ready { "the modem reports READY" } else if announced { "the modem published its table but is not ready" } else { "the modem published nothing" }, (ticks_us() - t0) / 1_000_000);
+    ready
+}
+
 /// `q6v5_mpss_load`'s announcements for the whole image: the region to the modem's side, the start address, "load ready", then the running total of the segments' memory sizes after
 /// each segment, and the MBA's verdict (status 4 = every segment authenticated, the modem started). The memory stays with the modem's side until the reset.
 fn full_load(w: &Windows) {
+    match smem_item_present() {
+        Some((at, magic)) => println!("[modemd] smem before the load: the modem's item 435 is ALREADY there at {at:#x} (magic {magic:#x}): a leftover of an earlier boot"),
+        None => println!("[modemd] smem before the load: the modem's item 435 is not there yet"),
+    }
     let r = give(SLOT_REGION, 0, REGION_BYTES, VMID_HLOS, VMID_MSS_MSA, PERM_RW);
     println!("[modemd] full load: the modem's memory to the modem side: {r}");
     if r != 0 {
@@ -271,10 +389,8 @@ fn full_load(w: &Windows) {
         (ticks_us() - t0) / 1000,
         if st == 4 { "every segment authenticated, the modem is started" } else if !done { "no verdict in 30 s" } else { "REFUSED" }
     );
-    // (let it run for a few seconds and watch the mailbox)
-    for _ in 0..5 {
-        sleep_us(1_000_000);
-        w.mailbox("a second later");
+    if st == 4 {
+        smem_watch(w, 30);
     }
 }
 
