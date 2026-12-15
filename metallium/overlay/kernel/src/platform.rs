@@ -658,6 +658,11 @@ pub const OBJ_MSS_REGION: u16 = PLATFORM_EXT_FIRST + 35;
 /// The firmware archive the boot image carries after the RAM disk (see `ram_disk`): signed images of this phone's own (modem boot image, ...), never part of the kernel. Only the firmware
 /// store (role 26) holds a capability on it, read-only; every other task asks the store (`user/src/fwd.rs`).
 pub const OBJ_FW_ARCHIVE: u16 = PLATFORM_EXT_FIRST + 36;
+/// Where the USB serial port's `load` command puts what the host sends (FAJITA_MODEM_LOAD builds): a page of header (see `usbdev.rs`), then the data. Read by the modem task.
+pub const OBJ_MSS_STAGE: u16 = PLATFORM_EXT_FIRST + 37;
+/// The staging buffer's size: the modem image's 57.5 MiB of segments, rounded up, and the header page.
+pub const STAGE_PAGES: usize = 15360 + 1;
+pub static STAGE_AT: AtomicUsize = AtomicUsize::new(0);
 /// Set when the boot image carried an archive: the store runs and its clients get a send right.
 static FW_UP: AtomicBool = AtomicBool::new(false);
 /// Where the archive lies in the kernel's memory (physical address, bytes), for the two images the kernel itself hands to the secure monitor (`fw_image`).
@@ -837,6 +842,9 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
         grant(6, Kind::Memory, OBJ_MSS_MBA, R_MAP | R_WRITE | R_INFO);
         grant(7, Kind::Memory, OBJ_MSS_META, R_MAP | R_WRITE | R_INFO);
         grant(8, Kind::Memory, OBJ_MSS_REGION, R_MAP | R_WRITE | R_INFO);
+        if STAGE_AT.load(Relaxed) != 0 {
+            grant(10, Kind::Memory, OBJ_MSS_STAGE, R_MAP | R_INFO); // what the host sent over the USB port
+        }
     }
     if role == 20 {
         if FW_UP.load(Relaxed) {
@@ -930,6 +938,16 @@ fn gpu3d() {
 
 pub fn probe_devices() {
     ram_disk();
+    if option_env!("FAJITA_MODEM_LOAD").is_some() {
+        match mem::alloc_contig(STAGE_PAGES, mem::OWNER_KERNEL) {
+            Some(pa) => {
+                set(OBJ_MSS_STAGE, ObjKind::Dma, pa, STAGE_PAGES, 0);
+                STAGE_AT.store(pa, Relaxed);
+                kprintln!("[dev] staging buffer for the USB `load` command: {} MiB at {pa:#x}", STAGE_PAGES * mem::PAGE >> 20);
+            }
+            None => kprintln!("[dev] no contiguous memory for the {} MiB staging buffer", STAGE_PAGES * mem::PAGE >> 20),
+        }
+    }
     display();
     gpu3d();
     // The input task: the general registry starts it for a keyboard device, so the keyboard's objects exist (as empty pages: the virtio

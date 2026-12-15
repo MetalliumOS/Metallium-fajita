@@ -27,6 +27,9 @@ const META_BYTES: u64 = 0x4000;
 const SLOT_REGION: u64 = 8;
 const REGION_VA: usize = 0xA100_0000; // 120 MiB: a big handle
 const REGION_PA: u32 = 0x8E00_0000;
+/// The staging buffer the kernel's USB `load` command fills (FAJITA_MODEM_LOAD builds): a header page, then the segments' file bytes back to back, in the metadata's order.
+const SLOT_STAGE: u64 = 10;
+const STAGE_VA: usize = 0xA900_0000;
 const RMB_CODE_START: usize = 0x14;
 const RMB_CODE_LENGTH: usize = 0x18;
 const CMD_LOAD_READY: u32 = 2;
@@ -208,6 +211,100 @@ fn modem_cycle(w: &Windows) {
     println!("[modemd] power off: {:?}", ask(SLOT_POWERD, OP_MODEM_POWER, 0));
 }
 
+const fn crc_table() -> [u32; 256] {
+    let mut t = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            k += 1;
+        }
+        t[i] = c;
+        i += 1;
+    }
+    t
+}
+static CRC: [u32; 256] = crc_table();
+
+fn crc_update(c: u32, b: u8) -> u32 {
+    CRC[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8)
+}
+
+/// The modem image over USB: wait for the kernel's `load` to finish (the host sent the segments' bytes), check the staged copy against the kernel's CRC-32, copy each segment to its
+/// address in the modem's memory, read it back, and compare the CRC-32 of the two copies segment by segment.
+fn deliver() {
+    if mem_map(SLOT_STAGE, STAGE_VA, false) != 0 {
+        println!("[modemd] load: no staging buffer in this machine");
+        return;
+    }
+    let hdr = va(STAGE_VA) as *const u32;
+    // SAFETY: the first page of the mapped staging buffer; aligned 32-bit volatile reads.
+    let word = |i: usize| unsafe { read_volatile(hdr.add(i)) };
+    println!("[modemd] load: waiting for the host (scripts/usb-load.py)");
+    let mut waited = 0u64;
+    while !(word(0) == 0x4441_4F4C && word(1) == 1) {
+        sleep_us(500_000);
+        waited += 1;
+        if waited % 40 == 0 {
+            println!("[modemd] load: still waiting ({} s)", waited / 2);
+        }
+    }
+    let (len, want) = (word(2) as u64 | (word(3) as u64) << 32, word(4));
+    // SAFETY: the data after the header page, `len` bytes (the kernel checked the length against the buffer); read-only mapping.
+    let data = unsafe { core::slice::from_raw_parts((va(STAGE_VA) + 4096) as *const u8, len as usize) };
+    let t0 = ticks_us();
+    let mut c = !0u32;
+    for &b in data {
+        c = crc_update(c, b);
+    }
+    println!("[modemd] load: {len} bytes staged, CRC-32 of the staged copy {:08x}, the kernel's {want:08x}: {}", !c, if !c == want { "same" } else { "DIFFERENT" });
+    let total: u64 = segments().map(|(_, f, _)| f as u64).sum();
+    if total != len {
+        println!("[modemd] load: the metadata's segments hold {total} bytes, the host sent {len}: not copying");
+        return;
+    }
+    let (mut at, mut bad, mut n) = (0usize, 0, 0);
+    for (pa, filesz, _) in segments() {
+        if filesz == 0 {
+            continue;
+        }
+        let (src, dst) = (&data[at..at + filesz as usize], va(REGION_VA) + (pa - REGION_PA) as usize);
+        let mut staged = !0u32;
+        for (i, ch) in src.chunks(4).enumerate() {
+            let mut w = [0u8; 4];
+            w[..ch.len()].copy_from_slice(ch);
+            for &b in ch {
+                staged = crc_update(staged, b);
+            }
+            if ch.len() == 4 {
+                wr(dst, 4 * i, u32::from_le_bytes(w));
+            } else {
+                for (k, &b) in ch.iter().enumerate() {
+                    // SAFETY: a byte inside the segment's range of the modem region (device memory), as the 32-bit stores above.
+                    unsafe { write_volatile((dst + 4 * i + k) as *mut u8, b) };
+                }
+            }
+        }
+        let mut back = !0u32;
+        for i in (0..filesz as usize).step_by(4) {
+            let w = rd(dst, i).to_le_bytes();
+            for &b in &w[..(filesz as usize - i).min(4)] {
+                back = crc_update(back, b);
+            }
+        }
+        let same = staged == back;
+        if !same {
+            bad += 1;
+        }
+        n += 1;
+        println!("[modemd] load: segment at {pa:#x}, {filesz} bytes, CRC-32 {:08x} in the memory, {:08x} staged: {}", !back, !staged, if same { "same" } else { "DIFFERENT" });
+        at += filesz as usize;
+    }
+    println!("[modemd] load: {n} segments copied to the modem's memory, {bad} differ; checked in {} ms", (ticks_us() - t0) / 1000);
+}
+
 pub fn modemd() -> ! {
     println!("[modemd] starting");
     fetch_images();
@@ -217,6 +314,9 @@ pub fn modemd() -> ! {
         exit(1)
     }
     let w = Windows { q6: va(Q6_VA), rmb: va(RMB_VA), aoss: va(AOSS_VA), pdc: va(PDC_VA), halt: va(HALT_VA), mba: va(MBA_VA), meta: va(META_VA), region: va(REGION_VA) };
+    if option_env!("FAJITA_MODEM_LOAD").is_some() {
+        deliver();
+    }
     let repeat: u32 = option_env!("FAJITA_MODEM_REPEAT").and_then(|v| v.parse().ok()).unwrap_or(1);
     for cycle in 1..=repeat {
         if repeat > 1 {

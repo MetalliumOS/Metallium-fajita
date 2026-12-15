@@ -97,6 +97,28 @@ const EP0_BUF: usize = 0x300;
 const TX_BUF: usize = 0x400;
 const RX_BUF: usize = 0x600;
 const BULK_MPS: u32 = 512;
+/// One bulk-OUT transfer takes up to this many bytes (four packets; a short packet ends it earlier).
+const RX_LEN: u32 = 4 * BULK_MPS;
+
+/// The header page of the staging buffer (`load`): words [magic, state (0 receiving, 1 done), length low, length high, CRC-32].
+const LOAD_MAGIC: u32 = 0x4441_4F4C; // "LOAD"
+
+const fn crc_table() -> [u32; 256] {
+    let mut t = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            k += 1;
+        }
+        t[i] = c;
+        i += 1;
+    }
+    t
+}
+static CRC: [u32; 256] = crc_table();
 
 /// The log is cut into transfers of this many bytes.
 const TX_CHUNK: u64 = 512;
@@ -137,6 +159,10 @@ struct Gadget {
     /// The line being typed by the host (a command: `reboot`, `bootloader`).
     rx_line: [u8; 24],
     rx_len: usize,
+    /// `load <bytes>`: how many raw bytes are still to come, the total, and the running CRC-32 (the data goes to the staging buffer for the modem task).
+    load_left: u64,
+    load_len: u64,
+    load_crc: u32,
     /// The host has reset the bus at least once (a cable to a host is plugged in).
     reset_seen: bool,
 }
@@ -330,7 +356,7 @@ impl Gadget {
         if self.rx_busy || !self.configured {
             return;
         }
-        self.trb(TRB_BOUT, RX_BUF, BULK_MPS, TRBCTL_NORMAL);
+        self.trb(TRB_BOUT, RX_BUF, RX_LEN, TRBCTL_NORMAL);
         self.rx_busy = self.start(EP_BULK_OUT, TRB_BOUT);
     }
 
@@ -530,16 +556,27 @@ impl Gadget {
                     self.invalidate(TRB_BOUT, 16);
                     // SAFETY: the TRB's size word inside the DMA page, after the invalidate; aligned 32-bit volatile read.
                     let left = unsafe { read_volatile((self.va + TRB_BOUT + 8) as *const u32) } & 0xFF_FFFF;
-                    let got = BULK_MPS.saturating_sub(left) as u64;
+                    let got = RX_LEN.saturating_sub(left).min(RX_LEN) as u64;
                     self.rx_bytes += got;
-                    self.invalidate(RX_BUF, BULK_MPS as usize);
-                    for i in 0..got.min(BULK_MPS as u64) as usize {
-                        // SAFETY: inside the RX buffer of the DMA page (512 bytes), after the invalidate; byte volatile read.
-                        let b = unsafe { read_volatile(self.p(RX_BUF + i)) };
-                        self.command_byte(b);
+                    self.invalidate(RX_BUF, RX_LEN as usize);
+                    let mut i = 0usize;
+                    while (i as u64) < got {
+                        if self.load_left > 0 {
+                            // (raw data of a `load`: the rest of this transfer, or what is still expected of it)
+                            let n = (got - i as u64).min(self.load_left) as usize;
+                            // SAFETY: `n` bytes inside the RX buffer of the DMA page (2048 bytes), after the invalidate.
+                            let data = unsafe { core::slice::from_raw_parts(self.p(RX_BUF + i) as *const u8, n) };
+                            self.sink(data);
+                            i += n;
+                        } else {
+                            // SAFETY: inside the RX buffer of the DMA page (2048 bytes), after the invalidate; byte volatile read.
+                            let b = unsafe { read_volatile(self.p(RX_BUF + i)) };
+                            self.command_byte(b);
+                            i += 1;
+                        }
                     }
                     self.rx_busy = false;
-                    if self.logged < 40 {
+                    if self.logged < 40 && self.load_len == 0 {
                         self.logged += 1;
                         crate::kprintln!("[usbdev] {got} bytes from the host ({} so far)", self.rx_bytes);
                     }
@@ -593,8 +630,10 @@ impl Gadget {
             } else if line.ends_with(b"reboot") {
                 crate::kprintln!("[usbdev] command: reboot");
                 super::warm_reset();
+            } else if let Some(n) = parse_load(line) {
+                self.begin_load(n);
             } else if !line.is_empty() {
-                crate::kprintln!("[usbdev] unknown command ({} bytes); known: reboot, bootloader", line.len());
+                crate::kprintln!("[usbdev] unknown command ({} bytes); known: reboot, bootloader, load <bytes>", line.len());
             }
             self.rx_len = 0;
         } else {
@@ -608,7 +647,63 @@ impl Gadget {
         }
     }
 
+    /// `load <bytes>`: the next `n` bytes go to the staging buffer (a page of header, then the data), with a CRC-32 over them.
+    fn begin_load(&mut self, n: u64) {
+        let pa = super::STAGE_AT.load(core::sync::atomic::Ordering::Relaxed);
+        if pa == 0 {
+            crate::kprintln!("[usbdev] load: this build has no staging buffer (FAJITA_MODEM_LOAD)");
+        } else if n == 0 || n > ((super::STAGE_PAGES - 1) * 4096) as u64 {
+            crate::kprintln!("[usbdev] load: {n} bytes do not fit the staging buffer ({} bytes)", (super::STAGE_PAGES - 1) * 4096);
+        } else {
+            self.load_left = n;
+            self.load_len = n;
+            self.load_crc = !0;
+            Self::stage_header(pa, 0, n, 0);
+            crate::kprintln!("[usbdev] load: expecting {n} bytes");
+        }
+    }
+
+    /// Write the header words of the staging buffer (the state word last) and write them back to memory.
+    fn stage_header(pa: usize, state: u32, len: u64, crc: u32) {
+        let h = crate::frame::phys::va(pa) as *mut u32;
+        // SAFETY: the first page of the staging buffer (kernel owned, 4096 bytes, aligned); volatile 32-bit writes.
+        unsafe {
+            write_volatile(h.add(0), LOAD_MAGIC);
+            write_volatile(h.add(2), len as u32);
+            write_volatile(h.add(3), (len >> 32) as u32);
+            write_volatile(h.add(4), crc);
+            write_volatile(h.add(1), state);
+        }
+        crate::cache::clean(pa, 64);
+    }
+
+    /// Raw bytes of a `load`: copied after the header page, and into the CRC.
+    fn sink(&mut self, data: &[u8]) {
+        let pa = super::STAGE_AT.load(core::sync::atomic::Ordering::Relaxed);
+        let done = self.load_len - self.load_left;
+        // SAFETY: `done + data.len()` stays below the length checked against the buffer in `begin_load`; the buffer is kernel owned memory in the direct map.
+        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), (crate::frame::phys::va(pa + 4096) + done as usize) as *mut u8, data.len()) };
+        let mut c = self.load_crc;
+        for &b in data {
+            c = CRC[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8);
+        }
+        self.load_crc = c;
+        self.load_left -= data.len() as u64;
+        if self.load_left == 0 {
+            let crc = !c;
+            crate::cache::clean(pa + 4096, self.load_len as usize); // (the modem task maps the buffer: what it reads must be in memory)
+            Self::stage_header(pa, 1, self.load_len, crc);
+            crate::kprintln!("[usbdev] load: {} bytes received, CRC-32 {crc:08x}", self.load_len);
+            self.load_len = 0;
+        }
+    }
+
     fn reset_state(&mut self) {
+        if self.load_left > 0 {
+            crate::kprintln!("[usbdev] load: the bus was reset with {} bytes still to come", self.load_left);
+            self.load_left = 0;
+            self.load_len = 0;
+        }
         for ep in [EP_BULK_IN, EP_BULK_OUT] {
             self.end(ep);
         }
@@ -619,6 +714,16 @@ impl Gadget {
         self.rx_busy = false;
         self.config_value = 0;
     }
+}
+
+/// `load <bytes>` at the end of a typed line (leftovers in front are ignored): the byte count.
+fn parse_load(line: &[u8]) -> Option<u64> {
+    let at = line.windows(5).rposition(|w| w == b"load ")?;
+    let digits = &line[at + 5..];
+    if digits.is_empty() || digits.len() > 12 || !digits.iter().all(|d| d.is_ascii_digit()) {
+        return None;
+    }
+    Some(digits.iter().fold(0u64, |a, d| a * 10 + (d - b'0') as u64))
 }
 
 fn copy(dst: &mut [u8], src: &[u8]) -> usize {
@@ -869,6 +974,9 @@ pub fn start() -> Result<(), &'static str> {
             replay: false,
             rx_line: [0; 24],
             rx_len: 0,
+            load_left: 0,
+            load_len: 0,
+            load_crc: 0,
             reset_seen: false,
         })
     };
