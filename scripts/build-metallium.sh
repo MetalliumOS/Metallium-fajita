@@ -99,6 +99,30 @@ open(out, "wb").write(img)
 PY
 fi
 
+# the packet-processing block's firmware (the phone's own /vendor/firmware/ipa_fws.*, never committed): FAJITA_IPA_START=1 FAJITA_IPA_FW=<directory with ipa_fws.mdt and ipa_fws.b00..>
+IPA_BIN="$OUT/ipa_fws.elf"
+: > "$IPA_BIN"
+if [ "${FAJITA_IPA_START:-0}" != 0 ]; then
+    [ -f "${FAJITA_IPA_FW:-}/ipa_fws.mdt" ] || { echo "FAJITA_IPA_START=1 needs FAJITA_IPA_FW=<directory with ipa_fws.mdt and ipa_fws.b00..>" >&2; exit 1; }
+    python3 - "$FAJITA_IPA_FW" "$IPA_BIN" <<'PY'
+import struct, sys
+d, out = sys.argv[1], sys.argv[2]
+mdt = open(d + "/ipa_fws.mdt", "rb").read()
+phoff, = struct.unpack_from("<I", mdt, 28)
+phentsize, phnum = struct.unpack_from("<HH", mdt, 42)
+img = bytearray()
+for i in range(phnum):
+    t, off, va, pa, fs, ms, fl, al = struct.unpack_from("<8I", mdt, phoff + i * phentsize)
+    if fs == 0:
+        continue
+    seg = open(d + "/ipa_fws.b%02d" % i, "rb").read()
+    assert len(seg) == fs, (i, len(seg), fs)
+    img.extend(b"\0" * (off + fs - len(img)))
+    img[off:off + fs] = seg
+open(out, "wb").write(img)
+PY
+fi
+
 # the link address: exactly the expected occurrences, or the general tree changed and this script must be looked at
 patch() { # patch <file> <from> <to> <count>
     local n
@@ -266,7 +290,7 @@ fi
 RAMDISK="$OUT/ramdisk.img"
 # (the images are packed with the project's own Zstandard encoder, which the kernel's allocation-free decoder reads: tools/fwzstd)
 ( cd "$HERE/tools/fwzstd" && cargo build --release --offline -q ) || { echo "cannot build tools/fwzstd" >&2; exit 1; }
-FWZSTD="$HERE/tools/fwzstd/target/release/fwzstd" python3 "$HERE/scripts/mkfwarchive.py" "$DISK" "$RAMDISK" "1=${FAJITA_MBA:-}" "2=${FAJITA_MODEM_META:-}" "3=${FAJITA_MODEM_HEAD:-}" "6=$GMU_BIN" "7=$SQE_BIN" "8=$TFA_BIN" "4=$ADSP_BIN" "5=$ZAP_BIN"
+FWZSTD="$HERE/tools/fwzstd/target/release/fwzstd" python3 "$HERE/scripts/mkfwarchive.py" "$DISK" "$RAMDISK" "1=${FAJITA_MBA:-}" "2=${FAJITA_MODEM_META:-}" "3=${FAJITA_MODEM_HEAD:-}" "6=$GMU_BIN" "7=$SQE_BIN" "8=$TFA_BIN" "4=$ADSP_BIN" "5=$ZAP_BIN" "9=$IPA_BIN"
 
 # boot image header version 0 (kernel + appended tree + ramdisk), 4 KiB pages, the offsets LineageOS uses for this phone. The OS version and
 # patch level only matter to the keymaster; they are set to the installed LineageOS's so ABL has nothing to complain about.

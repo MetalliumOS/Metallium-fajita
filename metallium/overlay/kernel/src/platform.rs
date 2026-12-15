@@ -440,8 +440,9 @@ static PAS_BUSY: AtomicBool = AtomicBool::new(false);
 pub fn coproc_start(role: u8, id: u64) -> i64 {
     let load = match (role, id) {
         (20, 1) => audio::coproc_start as fn(u64) -> i64,
+        (25, 3) => audio::ipa_coproc_start,
         (12, 2) if GPU3D_UP.load(Relaxed) => |_| gpu_sec::coproc_zap(),
-        (20, _) | (12, _) => return crate::syscall::E_NOSYS,
+        (20, _) | (12, _) | (25, _) => return crate::syscall::E_NOSYS,
         _ => return crate::syscall::E_PERM,
     };
     while PAS_BUSY.swap(true, core::sync::atomic::Ordering::Acquire) {
@@ -684,6 +685,7 @@ static FW_AT: (AtomicUsize, AtomicUsize) = (AtomicUsize::new(0), AtomicUsize::ne
 /// The archive's image numbers the kernel loads: the audio DSP's firmware (`audio.rs`) and the GPU's zap shader (`gpu_sec.rs`). The other images are the firmware store's to give out.
 pub const FW_ADSP: u32 = 4;
 pub const FW_ZAP: u32 = 5;
+pub const FW_IPA: u32 = 9;
 
 /// What the packer's blocks need as scratch in the decoder (`scripts/mkfwarchive.py`, `BLOCK`), in pages.
 const FW_SCRATCH_PAGES: usize = 8;

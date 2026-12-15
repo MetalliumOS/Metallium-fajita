@@ -1018,6 +1018,11 @@ pub fn modemd() -> ! {
     if option_env!("FAJITA_MODEM_GLINKPRE").is_some() {
         glink_prealloc();
     }
+    if option_env!("FAJITA_IPA_START").is_some() {
+        // Lineage has the IPA's own firmware loaded and running before it boots the modem (the notifier tells the IPA driver "before power up" first)
+        println!("[modemd] IPA clock: {:?}", ask(SLOT_POWERD, OP_IPA_CLOCK, 1));
+        println!("[modemd] IPA firmware start: {}", coproc_start(3));
+    }
     if option_env!("FAJITA_MODEM_RMTFS").is_some() {
         let r = mem_assign(SLOT_RMTFS, 0, RMTFS_BYTES, &[VMID_HLOS], &[(VMID_HLOS, PERM_RW), (VMID_MSS_MSA, PERM_RW)]);
         println!("[modemd] the modem's remote-filesystem memory shared with the modem: {r}");

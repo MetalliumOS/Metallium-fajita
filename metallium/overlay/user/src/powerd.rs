@@ -42,6 +42,9 @@ pub const PPID_HAPTICS: u32 = 0x3C0;
 /// Power the modem subsystem's clocks and rails (arg 1 on, 0 off): the crystal, the CX, MX and MSS rails at their highest levels, the MSS bus branches, the PRNG and boot ROM
 /// branches and the 19.2 MHz-derived GPLL0 branch the modem's boot wants (`qcom_q6v5_mss.c`, `sdm845_mss`). Only the modem task (role 25) may.
 pub const OP_MODEM_POWER: u64 = 7;
+/// The IPA's core clock (arg 1 on, 0 off): the "IP0" bus-clock-manager resource of the command database, voted as `clk-rpmh.c` does for an enabled BCM clock (valid, vote 1, committed).
+/// Linux's IPA driver has it on long before the IPA's firmware is released or the modem boots; the secure monitor touches the IPA's registers when it releases that firmware. Modem task only.
+pub const OP_IPA_CLOCK: u64 = 8;
 pub const ENGINE_AMP: u64 = 4;
 pub const ENGINE_GAUGE: u64 = 10;
 pub const ENGINE_TOUCH: u64 = 12;
@@ -523,6 +526,7 @@ fn allowed(role: u64, op: u64, arg: u64) -> bool {
         (ROLE_INPUT, OP_SUPPLY) => arg == SUPPLY_TOUCH,
         (ROLE_GPU, OP_GPU_POWER) => arg == GPU_CX,
         (ROLE_MODEM, OP_MODEM_POWER) => arg <= 1,
+        (ROLE_MODEM, OP_IPA_CLOCK) => arg <= 1,
         (ROLE_INPUT, OP_PMIC_WRITE) => arg >> 8 == PPID_HAPTICS as u64,
         (ROLE_GPU, OP_LEVELS) => matches!(arg & 0xFF, LIST_GFX | LIST_CX | LIST_MX | LIST_GMXC),
         (ROLE_INPUT, OP_PIN_GROUP) => matches!(arg, GROUP_GAUGE_I2C | GROUP_TOUCH_I2C | GROUP_TOUCH_IRQ),
@@ -547,6 +551,18 @@ impl Windows {
         let mut all = [0u16; 16];
         let n = self.aux_u16(list, &mut all).min(16);
         all[..n].iter().copied().max().map(|l| l as u32)
+    }
+
+    fn ipa_clock(&self, on: bool) -> Result<(), u64> {
+        let Some(addr) = self.address(b"IP0") else {
+            println!("[powerd] ipa: no \"IP0\" resource in the command database");
+            return Err(2);
+        };
+        // BCM_TCS_CMD(commit 1, valid on, vote_x 0, vote_y 1); off: committed, not valid
+        let data: u32 = 1 << 30 | if on { 1 << 29 | 1 } else { 0 };
+        let r = self.rpmh_write(&[(addr, data)]);
+        println!("[powerd] ipa: clock {} (IP0 at {addr:#x}, data {data:#x}): {:?}", if on { "on" } else { "off" }, r);
+        r
     }
 
     fn modem_power(&self, on: bool) -> Result<(), u64> {
@@ -617,7 +633,7 @@ pub fn powerd() -> ! {
             continue;
         }
         let role = sysinfo_at(3, m.sender)[5];
-        let r = if !matches!(m.w[0], OP_ENGINE_CLOCK | OP_PIN_GROUP | OP_SUPPLY | OP_GPU_POWER | OP_LEVELS | OP_PMIC_WRITE | OP_MODEM_POWER) {
+        let r = if !matches!(m.w[0], OP_ENGINE_CLOCK | OP_PIN_GROUP | OP_SUPPLY | OP_GPU_POWER | OP_LEVELS | OP_PMIC_WRITE | OP_MODEM_POWER | OP_IPA_CLOCK) {
             Err(3)
         } else if !allowed(role, m.w[0], m.w[1]) {
             Err(1)
@@ -637,6 +653,8 @@ pub fn powerd() -> ! {
             }
         } else if m.w[0] == OP_MODEM_POWER {
             w.modem_power(m.w[1] == 1).map(|()| 0)
+        } else if m.w[0] == OP_IPA_CLOCK {
+            w.ipa_clock(m.w[1] == 1).map(|()| 0)
         } else if m.w[0] == OP_GPU_POWER {
             w.gpu_cx().map(|()| 0)
         } else {

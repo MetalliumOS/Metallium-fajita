@@ -82,12 +82,22 @@ fn stage() -> u32 {
 }
 
 fn adsp_start() -> Result<(), &'static str> {
-    super::fw_with(super::FW_ADSP, adsp_load).unwrap_or(Err("no audio DSP firmware in this build (FAJITA_ADSP_FW)"))
+    super::fw_with(super::FW_ADSP, |fw| pas_load(fw, "adsp", PAS_ID_ADSP, ADSP_REGION, ADSP_REGION_SIZE)).unwrap_or(Err("no audio DSP firmware in this build (FAJITA_ADSP_FW)"))
 }
 
-fn adsp_load(fw: &[u8]) -> Result<(), &'static str> {
+/// The packet-processing block's own firmware (the "ipa_fws" subsystem of Linux's downstream tree: PAS id 15, the 64 KiB reserved at 0x8C40_0000), the one Lineage
+/// has loaded and running before the modem boots. Started on the modem service's request (`FAJITA_IPA_START`, coprocessor 3), the same secure-monitor sequence as the audio DSP's.
+const PAS_ID_IPA: u64 = 15;
+const IPA_REGION: u64 = 0x8C40_0000;
+const IPA_REGION_SIZE: u64 = 0x1_0000;
+
+fn ipa_start() -> Result<(), &'static str> {
+    super::fw_with(super::FW_IPA, |fw| pas_load(fw, "ipa", PAS_ID_IPA, IPA_REGION, IPA_REGION_SIZE)).unwrap_or(Err("no IPA firmware in this build (FAJITA_IPA_FW)"))
+}
+
+fn pas_load(fw: &[u8], who: &str, pas_id: u64, region: u64, region_size: u64) -> Result<(), &'static str> {
     if fw.len() < 52 + 32 || &fw[..4] != b"\x7fELF" {
-        return Err("no audio DSP firmware in this build (FAJITA_ADSP_FW)");
+        return Err("no firmware image in this build");
     }
     let (phoff, phentsize, phnum) = (le32(fw, 0x1C) as usize, u16::from_le_bytes([fw[0x2A], fw[0x2B]]) as usize, u16::from_le_bytes([fw[0x2C], fw[0x2D]]) as usize);
     let ph = |i: usize| -> [u32; 8] {
@@ -110,36 +120,47 @@ fn adsp_load(fw: &[u8]) -> Result<(), &'static str> {
     if hash[1] as usize + hash[4] as usize > fw.len() || meta_len > 0x10_0000 {
         return Err("a malformed audio DSP image");
     }
-    crate::kprintln!("[adsp] firmware {} bytes, {phnum} segments, metadata {meta_len:#x} bytes", fw.len());
+    crate::kprintln!("[{who}] firmware {} bytes, {phnum} segments, metadata {meta_len:#x} bytes", fw.len());
     if stage() < 1 {
         return Err("stopped before the metadata (FAJITA_ADSP_STAGE)");
     }
     // the metadata into the unmanaged DRAM the secure side protects while it checks it
     write_bytes(SCM_BUF, &fw[..head]);
     write_bytes(SCM_BUF + head as u64, &fw[hash[1] as usize..hash[1] as usize + hash[4] as usize]);
-    let (e, res) = scm(SVC_PIL, 0x01, 0x82, [PAS_ID_ADSP, SCM_BUF, 0, 0]); // PAS_INIT_IMAGE
-    crate::kprintln!("[adsp] SCM PAS_INIT_IMAGE: error {e:#x}, result {:x?}", res);
+    let (e, res) = scm(SVC_PIL, 0x01, 0x82, [pas_id, SCM_BUF, 0, 0]); // PAS_INIT_IMAGE
+    crate::kprintln!("[{who}] SCM PAS_INIT_IMAGE: error {e:#x}, result {:x?}", res);
     if e != 0 || res[0] != 0 {
         return Err("the secure monitor refused the audio DSP's metadata");
     }
     if stage() < 2 {
         return Err("stopped after the metadata (FAJITA_ADSP_STAGE)");
     }
-    let (e, res) = scm(SVC_PIL, 0x02, 0x3, [PAS_ID_ADSP, ADSP_REGION, ADSP_REGION_SIZE, 0]); // PAS_MEM_SETUP
-    crate::kprintln!("[adsp] SCM PAS_MEM_SETUP: error {e}, result {:x?}", res);
+    let (e, res) = scm(SVC_PIL, 0x02, 0x3, [pas_id, region, region_size, 0]); // PAS_MEM_SETUP
+    crate::kprintln!("[{who}] SCM PAS_MEM_SETUP: error {e}, result {:x?}", res);
     if e != 0 || res[0] != 0 {
         return Err("the secure monitor refused the audio DSP's memory");
     }
     if stage() < 3 {
         return Err("stopped after the memory setup (FAJITA_ADSP_STAGE)");
     }
+    // a relocatable image (flag bit 27, as `qcom_mdt_load` reads it) has its segments' addresses as offsets: load at the region's start plus the offset from the lowest one
+    let mut lowest = u64::MAX;
+    let mut relocatable = false;
+    for i in 0..phnum {
+        let p = ph(i);
+        if p[0] == 1 && p[5] != 0 {
+            lowest = lowest.min(p[3] as u64);
+            relocatable |= p[6] & 0x0800_0000 != 0;
+        }
+    }
+    let delta = if relocatable && lowest != u64::MAX { region.wrapping_sub(lowest) } else { 0 };
     for i in 0..phnum {
         let p = ph(i);
         if p[0] != 1 || p[5] == 0 {
             continue; // not loadable
         }
-        let (pa, off, filesz, memsz) = (p[3] as u64, p[1] as usize, p[4] as usize, p[5] as u64);
-        if pa < ADSP_REGION || pa + memsz > ADSP_REGION + ADSP_REGION_SIZE || (filesz > 0 && off + filesz > fw.len()) || filesz as u64 > memsz {
+        let (pa, off, filesz, memsz) = (p[3] as u64 + delta, p[1] as usize, p[4] as usize, p[5] as u64);
+        if pa < region || pa + memsz > region + region_size || (filesz > 0 && off + filesz > fw.len()) || filesz as u64 > memsz {
             return Err("an audio DSP segment lies outside its memory");
         }
         if filesz > 0 {
@@ -147,17 +168,31 @@ fn adsp_load(fw: &[u8]) -> Result<(), &'static str> {
         }
         zero(pa + filesz as u64, memsz - filesz as u64);
     }
-    crate::kprintln!("[adsp] segments loaded");
+    crate::kprintln!("[{who}] segments loaded");
     if stage() < 4 {
         return Err("stopped before the release (FAJITA_ADSP_STAGE)");
     }
-    let (e, res) = scm(SVC_PIL, 0x05, 0x1, [PAS_ID_ADSP, 0, 0, 0]); // PAS_AUTH_AND_RESET
-    crate::kprintln!("[adsp] SCM PAS_AUTH_AND_RESET: error {e}, result {:x?}", res);
+    let (e, res) = scm(SVC_PIL, 0x05, 0x1, [pas_id, 0, 0, 0]); // PAS_AUTH_AND_RESET
+    crate::kprintln!("[{who}] SCM PAS_AUTH_AND_RESET: error {e}, result {:x?}", res);
     if e != 0 || res[0] != 0 {
         return Err("the secure monitor did not release the audio DSP");
     }
-    crate::kprintln!("[adsp] released");
+    crate::kprintln!("[{who}] released");
     Ok(())
+}
+
+/// `COPROC_START` for the modem service: coprocessor 3 is the IPA's firmware.
+pub fn ipa_coproc_start(id: u64) -> i64 {
+    if id != 3 || option_env!("FAJITA_IPA_START").is_none() {
+        return crate::syscall::E_NOSYS;
+    }
+    match ipa_start() {
+        Ok(()) => 0,
+        Err(e) => {
+            crate::kprintln!("[ipa] not started: {e}");
+            crate::syscall::E_NOSYS
+        }
+    }
 }
 
 /// `COPROC_START`: coprocessor 1 is the audio DSP; a build without its firmware or without `FAJITA_ADSP_START` has none.
