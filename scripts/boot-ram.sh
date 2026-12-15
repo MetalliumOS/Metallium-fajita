@@ -10,11 +10,10 @@ set -e
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 IMG="${1:-$HERE/metallium/out/boot.img}"
 [ -f "$IMG" ] || { echo "no $IMG: run scripts/build-metallium.sh first" >&2; exit 1; }
-if [ "$(adb get-state 2>/dev/null)" = device ]; then
-    echo "restarting the phone into its boot loader (fastboot mode) ..."
-    adb reboot bootloader
+if ! fastboot devices 2>/dev/null | grep -q .; then
+    echo "getting the phone to fastboot (scripts/to-bootloader.sh) ..."
+    "$HERE/scripts/to-bootloader.sh"
 fi
-fastboot wait-for-device 2>/dev/null || sleep 5
 fastboot devices | grep -q . || { echo "no phone in fastboot mode" >&2; exit 1; }
 echo "starting $IMG from RAM (no partition is written)"
 fastboot boot "$IMG"

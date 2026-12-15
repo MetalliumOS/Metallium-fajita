@@ -1,0 +1,28 @@
+fn main() {
+    let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    println!("cargo:rustc-link-arg=-T{dir}/link.ld");
+    for a in ["-pie", "--no-dynamic-linker", "-znorelro"] {
+        println!("cargo:rustc-link-arg={a}");
+    }
+    println!("cargo:rerun-if-changed=link.ld");
+    for v in [
+        "METALLIUM_SCREEN",
+        "FAJITA_GPU3D",
+        "FAJITA_GPU3D_RECT",
+        "FAJITA_GPU3D_BLEND",
+        "FAJITA_GPU3D_TRI",
+        "FAJITA_GPU3D_BLIT",
+        "FAJITA_GPU3D_DISPLAY",
+        "FAJITA_MODEM",
+        "FAJITA_MODEM_LOAD",
+        "FAJITA_MODEM_SSR",
+        "FAJITA_MODEM_EARLY",
+        "FAJITA_MODEM_RMTFS",
+        "FAJITA_MODEM_HEAD",
+    ] {
+        println!("cargo:rerun-if-env-changed={v}");
+        if let Ok(val) = std::env::var(v) {
+            println!("cargo:rustc-env={v}={val}");
+        }
+    }
+}
