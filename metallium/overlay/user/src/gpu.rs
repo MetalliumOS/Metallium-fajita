@@ -331,6 +331,8 @@ struct Gpu3d {
     ring_pa: u64,
     size: u32,
     wptr: u32,
+    /// The shaders and the border-colour page are in the scratch page.
+    staged: bool,
 }
 
 impl Gpu3d {
@@ -370,7 +372,7 @@ impl Gpu3d {
             }
         };
         println!("[gpu3d] the Adreno is up after {} ms: ring {mem_pa:#x}, write pointer {}", (counter() - start) / 19_200, g.wptr);
-        Some(Gpu3d { dead: false, last: [0; 512], last_n: 0, fb: [cmd32(G3D_INFO + 16) as u64, cmd32(G3D_INFO + 20) as u64], seq: 0, high: true, last_use: counter(), switches: 0, t_cache: 0, t_gpu: 0, ring_pa: mem_pa, wptr: g.wptr, size: cmd32(G3D_INFO + 12) })
+        Some(Gpu3d { dead: false, last: [0; 512], last_n: 0, fb: [cmd32(G3D_INFO + 16) as u64, cmd32(G3D_INFO + 20) as u64], seq: 0, high: true, last_use: counter(), switches: 0, t_cache: 0, t_gpu: 0, staged: false, ring_pa: mem_pa, wptr: g.wptr, size: cmd32(G3D_INFO + 12) })
     }
 
     /// Ask the GMU for performance level `index` (`a6xx_gmu_set_freq`, legacy GMU: the DCVS words, then the out-of-band request bit 23, acknowledged in bit 31 of the interrupt
@@ -520,8 +522,20 @@ impl Gpu3d {
 
     /// Put the 3D pipeline's six shaders and its border-colour page in the scratch page (after the fence words): the shader image (768 bytes) at +0x100, the page at +0x400
     /// (0x600 bytes), room for the texture block (80 bytes) at +0xA00. Returns where they are.
-    fn stage_3d(&self) -> a6xx::Pipeline3d {
+    fn stage_3d(&mut self) -> a6xx::Pipeline3d {
+        // (staged once: writing and cleaning these 2.3 KB every time made a 3D fill 140 us slower than the 2D one, measured on the phone)
         let off = self.size as usize * 4;
+        let p = a6xx::Pipeline3d {
+            shaders: self.ring_pa + off as u64 + 0x100,
+            global: self.ring_pa + off as u64 + 0x400,
+            texture: self.ring_pa + off as u64 + 0xA00,
+            // (every operation re-emits the static state: leaving it out saves 7 us but the textured operations then draw wrong, measured on the phone)
+            with_init: true,
+        };
+        if self.staged {
+            return p;
+        }
+        self.staged = true;
         let image = a6xx::shader_image();
         for (i, &w) in image.iter().enumerate() {
             // SAFETY: the scratch page after the ring, inside slot 30's mapping; 0x100 + 768 bytes is inside its 4096.
@@ -532,7 +546,7 @@ impl Gpu3d {
             unsafe { write_volatile((va(G3D_RING_VA) + off + 0x400 + i * 4) as *mut u32, 0) };
         }
         metallium_driver_rt::dma::clean(va(G3D_RING_VA) + off + 0x100, 0x900);
-        a6xx::Pipeline3d { shaders: self.ring_pa + off as u64 + 0x100, global: self.ring_pa + off as u64 + 0x400, texture: self.ring_pa + off as u64 + 0xA00 }
+        p
     }
 
     /// The 3D pipeline's solid rectangle (a two-vertex RECTLIST) of `rect` of `dst`, in `rgba` (floats 0..1).
@@ -1193,6 +1207,15 @@ pub fn gpu_driver() -> ! {
                     }
                 }
                 println!("[gpu3d] 3D display textured copy {}", if all == 0 { "ok" } else { "DIFFERS from the wanted pixels" });
+            }
+            // 0. what a 3D operation costs against a 2D one: 100 fills of 64 x 64 (the 3D path emits its 123-word init every time)
+            for (name, three_d) in [("2D", false), ("3D", true), ("2D", false), ("3D", true)] {
+                let t0 = counter();
+                let mut ok = true;
+                for i in 0..100usize {
+                    ok &= if three_d { g.fill_rect_3d(0, (i % 50, 1500 + i % 20, 64, 64), [0.1, 0.2, 0.3, 1.0], a6xx::Blend::None) } else { g.fill_rect(0, (i % 50, 1500 + i % 20, 64, 64), 0xFF33_2211) };
+                }
+                println!("[gpu3d] 100 fills of 64x64 by the {name} path: {} us each ({})", (counter() - t0) / 19 / 100, if ok { "ok" } else { "FAILED" });
             }
             // 3. a triangle on rows of both parities, over black
             {
