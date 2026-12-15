@@ -84,6 +84,8 @@ const RMB_VA: usize = 0x8021_0000;
 const AOSS_VA: usize = 0x8022_0000;
 const PDC_VA: usize = 0x8023_0000;
 const PDC_SYNC_OFF: usize = 0x100;
+/// The modem's bit in the PDC's sync-reset register (`PDC_MODEM_SYNC_RESET` = 9 in reset-qcom-pdc.c; `qcom,mss_pdc_offset = <9>` in the phone's own tree). Bit 0 is the APPS sync reset.
+const PDC_MODEM_SYNC: u32 = 1 << 9;
 const RMB_MBA_IMAGE: usize = 0x00;
 const RMB_PBL_STATUS: usize = 0x04;
 const RMB_MBA_STATUS: usize = 0x0C;
@@ -123,18 +125,18 @@ impl Windows {
 
     /// `q6v5_reset_deassert` for a machine with the alternate reset: the PDC sync reset held, the alternate reset set, the modem restart pulsed, the alternate reset cleared, the PDC released.
     fn reset_deassert(&self) {
-        wr(self.pdc, PDC_SYNC_OFF, rd(self.pdc, PDC_SYNC_OFF) | 1);
+        wr(self.pdc, PDC_SYNC_OFF, rd(self.pdc, PDC_SYNC_OFF) | PDC_MODEM_SYNC);
         wr(self.rmb, RMB_ALT_RESET, 1);
         Self::pulse(self.aoss, 0);
         wr(self.rmb, RMB_ALT_RESET, 0);
-        wr(self.pdc, PDC_SYNC_OFF, rd(self.pdc, PDC_SYNC_OFF) & !1);
+        wr(self.pdc, PDC_SYNC_OFF, rd(self.pdc, PDC_SYNC_OFF) & !PDC_MODEM_SYNC);
     }
 
     /// `q6v5_reset_assert`: the same without the alternate reset word.
     fn reset_assert(&self) {
-        wr(self.pdc, PDC_SYNC_OFF, rd(self.pdc, PDC_SYNC_OFF) | 1);
+        wr(self.pdc, PDC_SYNC_OFF, rd(self.pdc, PDC_SYNC_OFF) | PDC_MODEM_SYNC);
         Self::pulse(self.aoss, 0);
-        wr(self.pdc, PDC_SYNC_OFF, rd(self.pdc, PDC_SYNC_OFF) & !1);
+        wr(self.pdc, PDC_SYNC_OFF, rd(self.pdc, PDC_SYNC_OFF) & !PDC_MODEM_SYNC);
     }
 
     /// `q6v5proc_halt_axi_port`: ask the port to stop and wait for it (up to 100 ms), unless it is idle already; the request is cleared afterwards (the port stays halted until reset).
