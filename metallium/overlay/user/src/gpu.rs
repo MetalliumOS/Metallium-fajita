@@ -518,13 +518,13 @@ impl Gpu3d {
         self.run(|c, s, q| a6xx::fill(c, s, q, &dst, rect, rgba))
     }
 
-    /// Put the 3D pipeline's four shaders and its border-colour page in the scratch page (after the fence words): the shader image (512 bytes) at +0x100, the page at +0x400
+    /// Put the 3D pipeline's six shaders and its border-colour page in the scratch page (after the fence words): the shader image (768 bytes) at +0x100, the page at +0x400
     /// (0x600 bytes), room for the texture block (80 bytes) at +0xA00. Returns where they are.
     fn stage_3d(&self) -> a6xx::Pipeline3d {
         let off = self.size as usize * 4;
         let image = a6xx::shader_image();
         for (i, &w) in image.iter().enumerate() {
-            // SAFETY: the scratch page after the ring, inside slot 30's mapping; 0x100 + 256 bytes is inside its 4096.
+            // SAFETY: the scratch page after the ring, inside slot 30's mapping; 0x100 + 768 bytes is inside its 4096.
             unsafe { write_volatile((va(G3D_RING_VA) + off + 0x100 + i * 4) as *mut u32, w) };
         }
         for i in 0..0x600 / 4 {
@@ -545,6 +545,12 @@ impl Gpu3d {
     fn fill_3d_blend(&mut self, dst: a6xx::Target, rect: a6xx::Rect, rgba: [f32; 4], blend: a6xx::Blend) -> bool {
         let p = self.stage_3d();
         self.run_n::<512>(|c, s, q| p.fill_rect_blend(c, s, q, &dst, rect, rgba, blend))
+    }
+
+    /// The 3D pipeline's triangle with a colour at each corner, combined with the target by `blend`.
+    fn triangle_3d(&mut self, dst: a6xx::Target, v: [a6xx::Vertex; 3], blend: a6xx::Blend) -> bool {
+        let p = self.stage_3d();
+        self.run_n::<512>(|c, s, q| p.triangle(c, s, q, &dst, &v, blend))
     }
 
     /// The 3D pipeline's textured rectangle: the `rect.w` x `rect.h` pixels at `src_xy` of `src` onto `rect` of `dst`, combined by `blend`.
@@ -811,6 +817,57 @@ pub fn gpu_driver() -> ! {
             let (mid, corner0, corner1) = unsafe { (read_volatile(px(rx + rw / 2, ry + rh / 2)), read_volatile(px(rx, ry)), read_volatile(px(rx + rw - 1, ry + rh - 1))) };
             println!("[gpu3d] 3D rectangle: {n} non-zero pixels ({hit} of the wanted {want:#x}), box ({x0}, {y0}) .. ({x1}, {y1}); middle {mid:#x}, first {corner0:#x}, last {corner1:#x}");
             println!("[gpu3d] 3D rectangle {}", if ok && hit == rw * rh && n == hit { "ok" } else { "DIFFERS from the wanted rectangle" });
+            // a triangle with a red, a green and a blue corner (blue half transparent): x 66..126, y 2..22 of the surface, empty before
+            if ok && option_env!("FAJITA_GPU3D_TRI").is_some() {
+                let target = a6xx::Target { addr: surf, pitch: SURF_PITCH, height: 64 };
+                let v = [
+                    a6xx::Vertex { x: 66.0, y: 2.0, rgba: [1.0, 0.0, 0.0, 1.0] },
+                    a6xx::Vertex { x: 126.0, y: 2.0, rgba: [0.0, 1.0, 0.0, 1.0] },
+                    a6xx::Vertex { x: 66.0, y: 22.0, rgba: [0.0, 0.0, 1.0, 0.5] },
+                ];
+                let ok3 = g.triangle_3d(target, v, a6xx::Blend::None);
+                g.report("after the triangle");
+                metallium_driver_rt::dma::flush(va(G3D_RING_VA) + surf_off, 65536);
+                // the CPU's version: pixel centre inside the triangle (the corners are on the grid: x 66.., y 2..; the hypotenuse x + 3 y = 132 passes through centres when a + 3 b = 130)
+                let (mut covered, mut wrong_cover, mut worst) = (0u32, 0u32, 0.0f32);
+                let mut first_wrong = (0usize, 0usize, 0u32);
+                // (rows 24.. hold the rectangle test)
+                for y in 0..24usize {
+                    for x in 60..132usize {
+                        // SAFETY: inside the 256 x 64 surface mapped with slot 30.
+                        let got = unsafe { read_volatile(px(x, y)) };
+                        let (cx, cy) = (x as f32 + 0.5 - 66.0, y as f32 + 0.5 - 2.0);
+                        let (w1, w2) = (cx / 60.0, cy / 20.0);
+                        let w0 = 1.0 - w1 - w2;
+                        let inside = w0 > 0.0 && w1 > 0.0 && w2 > 0.0;
+                        let tie = (x as i32 - 66) + 3 * (y as i32 - 2) == 58;
+                        if tie {
+                            continue;
+                        }
+                        if inside {
+                            covered += 1;
+                            let want = [w0, w1, w2 * 1.0, w0 + w1 + 0.5 * w2];
+                            let mut got_f = [0.0f32; 4];
+                            for i in 0..4 {
+                                got_f[i] = ((got >> (8 * i)) & 0xff) as f32 / 255.0;
+                            }
+                            // channel order: red low byte; the vertex colours are r = corner 0, g = corner 1, b = corner 2
+                            let want = [want[0], want[1], want[2], want[3]];
+                            for i in 0..4 {
+                                worst = worst.max((got_f[i] - want[i]).abs());
+                            }
+                        } else if got != 0 {
+                            if wrong_cover == 0 {
+                                first_wrong = (x, y, got);
+                            }
+                            wrong_cover += 1;
+                        }
+                    }
+                }
+                // inside pixels that stayed empty show as a big colour error (alpha is at least 0.5 there), so the coverage check is the colour check plus the outside check
+                println!("[gpu3d] triangle: the CP {}; {covered} pixels inside, {wrong_cover} written outside (first {:?}), worst channel error {:.3}", if ok3 { "read it" } else { "did NOT read it" }, first_wrong, worst);
+                println!("[gpu3d] 3D triangle {}", if ok3 && covered > 500 && wrong_cover == 0 && worst < 0.03 { "ok" } else { "DIFFERS from the wanted pixels" });
+            }
             // a textured rectangle: a gradient the CPU drew (x 192..256, y 0..24 of the surface) copied to x 8..64, y 24..48, then a half-transparent constant source blended over the copy
             if ok && option_env!("FAJITA_GPU3D_BLIT").is_some() {
                 let target = a6xx::Target { addr: surf, pitch: SURF_PITCH, height: 64 };
