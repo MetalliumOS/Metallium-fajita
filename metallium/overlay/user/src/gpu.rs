@@ -520,8 +520,8 @@ impl Gpu3d {
         self.run(|c, s, q| a6xx::fill(c, s, q, &dst, rect, rgba))
     }
 
-    /// Put the 3D pipeline's seven shaders and its border-colour page in the scratch page (after the fence words): the shader image (896 bytes) at +0x100, the page at +0x500
-    /// (0x600 bytes), the texture block (80 bytes) at +0xB00 and room for 85 vertices at +0xC00. Returns where they are.
+    /// Put the 3D pipeline's seven shaders and its border-colour page in the scratch page (after the fence words): the shader image (1024 bytes) at +0x100, the page at +0x500
+    /// (0x600 bytes), the texture block (80 bytes) at +0xB00 and room for 64 textured vertices at +0xC00. Returns where they are.
     fn stage_3d(&mut self) -> a6xx::Pipeline3d {
         // (staged once: writing and cleaning these 2.3 KB every time made a 3D fill 140 us slower than the 2D one, measured on the phone)
         let off = self.size as usize * 4;
@@ -538,7 +538,7 @@ impl Gpu3d {
         self.staged = true;
         let image = a6xx::shader_image();
         for (i, &w) in image.iter().enumerate() {
-            // SAFETY: the scratch page after the ring, inside slot 30's mapping; 0x100 + 896 bytes is inside its 4096.
+            // SAFETY: the scratch page after the ring, inside slot 30's mapping; 0x100 + 1024 bytes is inside its 4096.
             unsafe { write_volatile((va(G3D_RING_VA) + off + 0x100 + i * 4) as *mut u32, w) };
         }
         for i in 0..0x600 / 4 {
@@ -572,6 +572,19 @@ impl Gpu3d {
     fn mesh_3d(&mut self, dst: a6xx::Target, clip: a6xx::Rect, verts: u64, count: u32, t: a6xx::Transform, blend: a6xx::Blend) -> bool {
         let p = self.stage_3d();
         self.run_n::<512>(|c, s, q| p.mesh(c, s, q, &dst, clip, verts, count, t, blend))
+    }
+
+    /// The 3D pipeline's textured mesh: like [`Gpu3d::mesh_3d`], each vertex ([`a6xx::TEXTURED_VERTEX_BYTES`]) has a place in `src`.
+    #[allow(clippy::too_many_arguments)]
+    fn textured_mesh_3d(&mut self, dst: a6xx::Target, clip: a6xx::Rect, verts: u64, count: u32, src: a6xx::Source, filter: a6xx::Filter, t: a6xx::Transform, blend: a6xx::Blend) -> bool {
+        let p = self.stage_3d();
+        let off = self.size as usize * 4 + 0xB00;
+        for (i, &w) in a6xx::texture_block_filtered(&src, filter).iter().enumerate() {
+            // SAFETY: the scratch page after the ring (slot 30's mapping): +0xB00 + 80 bytes is inside its 4096.
+            unsafe { write_volatile((va(G3D_RING_VA) + off + i * 4) as *mut u32, w) };
+        }
+        metallium_driver_rt::dma::clean(va(G3D_RING_VA) + off, 80);
+        self.run_n::<512>(|c, s, q| p.textured_mesh(c, s, q, &dst, clip, verts, count, &src, t, blend))
     }
 
     /// The 3D pipeline's textured rectangle: the `rect.w` x `rect.h` pixels at `src_xy` of `src` onto `rect` of `dst`, combined by `blend`.
@@ -869,6 +882,42 @@ impl Gpu3d {
                     let step = gr.row_step as f32;
                     let tr = a6xx::Transform { x_add: gr.x_off as f32, y_mul: 1.0 / step, y_add: 0.5 - (gr.first_row as f32 + 0.5) / step };
                     ok &= self.mesh_3d(t, a6xx::Rect { x: gr.x_off, y: 0, w: W as u32, h: gr.rows }, verts, count, tr, blend);
+                }
+            }
+            Err(_) => ok = false,
+        }
+        let t2 = counter();
+        for r in 0..H {
+            metallium_driver_rt::dma::flush(base + r * W * 4, W * 4);
+        }
+        self.t_cache += (t1 - t0 + counter() - t2) / 19;
+        self.t_gpu += (t2 - t1) / 19;
+        self.last_use = counter();
+        ok
+    }
+
+    /// A textured mesh in display buffer `buffer`: `count` vertices at `verts` (a GPU address, written and cleaned by the driver) with positions in screen pixels and places in `src` (an image whose rows are
+    /// a multiple of 64 bytes apart, not a display buffer). Two row groups as for [`Gpu3d::mesh_rect_3d`].
+    #[allow(clippy::too_many_arguments)]
+    fn textured_mesh_rect_3d(&mut self, buffer: usize, verts: u64, count: u32, src: a6xx::Source, filter: a6xx::Filter, blend: a6xx::Blend) -> bool {
+        let Some((pa, base)) = self.display(buffer) else { return false };
+        if self.dead {
+            return false;
+        }
+        self.wake();
+        let t0 = counter();
+        for r in 0..H {
+            metallium_driver_rt::dma::flush(base + r * W * 4, W * 4);
+        }
+        let t1 = counter();
+        let mut ok = true;
+        match a6xx::row_groups(pa, (W * 4) as u32, 0, H as u32) {
+            Ok(groups) => {
+                for gr in groups.iter().flatten() {
+                    let t = a6xx::Target { addr: gr.surface.addr, pitch: gr.surface.pitch, height: gr.rows };
+                    let step = gr.row_step as f32;
+                    let tr = a6xx::Transform { x_add: gr.x_off as f32, y_mul: 1.0 / step, y_add: 0.5 - (gr.first_row as f32 + 0.5) / step };
+                    ok &= self.textured_mesh_3d(t, a6xx::Rect { x: gr.x_off, y: 0, w: W as u32, h: gr.rows }, verts, count, src, filter, tr, blend);
                 }
             }
             Err(_) => ok = false,
@@ -1404,6 +1453,105 @@ pub fn gpu_driver() -> ! {
                 println!("[gpu3d] mesh far outside the screen: the call {}", if ok3 { "ok" } else { "refused" });
                 g.report("after the mesh outside the screen");
                 println!("[gpu3d] 3D mesh {}", if ok1 && ok2 && ok3 && inside > 3000 && outside_bad == 0 && worst < 0.03 && mid == 0xFF00_00FF && corner_old != 0xFF00_0000 { "ok" } else { "DIFFERS from the wanted pixels" });
+            }
+            // 6. textured meshes: a 16 x 16 picture the CPU draws in the free corner of the test surface (x 0..16, y 48..64), scaled 2x with the nearest texel (exact), shifted half a texel with the linear
+            // filter (the mean of two neighbours), and rotated on the display buffer (compared with the CPU's own sampling)
+            {
+                const SURF_PITCH: u32 = 1024; // 256 pixels, as in the surface tests
+                let surf_off = g.size as usize * 4 + 4096;
+                let surf = g.ring_pa + surf_off as u64;
+                let px = |x: usize, y: usize| (va(G3D_RING_VA) + surf_off + y * SURF_PITCH as usize + x * 4) as *const u32;
+                let tex_at = |x: usize, y: usize| px(x, 48 + y);
+                let tex_px = |x: u32, y: u32| 0xFF00_0000 | (y * 16) << 16 | (x * 16) << 8 | ((x * 7 + y * 3) & 0xff);
+                for y in 0..16u32 {
+                    for x in 0..16u32 {
+                        // SAFETY: inside the 256 x 64 surface mapped with slot 30.
+                        unsafe { write_volatile(tex_at(x as usize, y as usize) as *mut u32, tex_px(x, y)) };
+                    }
+                }
+                metallium_driver_rt::dma::clean(va(G3D_RING_VA) + surf_off, 65536);
+                let src = a6xx::Source { addr: surf + 48 * SURF_PITCH as u64, pitch: SURF_PITCH, width: 16, height: 16 };
+                let vb = va(G3D_RING_VA) + g.size as usize * 4 + 0xC00;
+                let vpa = g.ring_pa + g.size as u64 * 4 + 0xC00;
+                let put = |quad: [(f32, f32, f32, f32); 4]| {
+                    // two triangles of the quad (corners in the order top-left, top-right, bottom-right, bottom-left)
+                    let order = [0, 1, 2, 0, 2, 3];
+                    for (i, &k) in order.iter().enumerate() {
+                        for (j, w) in a6xx::textured_vertex_words(quad[k].0, quad[k].1, quad[k].2, quad[k].3).iter().enumerate() {
+                            // SAFETY: the scratch page after the ring (slot 30): 0xC00 + 6 * 16 bytes is inside its 4096.
+                            unsafe { write_volatile((vb + (i * 4 + j) * 4) as *mut u32, *w) };
+                        }
+                    }
+                    metallium_driver_rt::dma::clean(vb, 96);
+                };
+                let target = a6xx::Target { addr: surf, pitch: SURF_PITCH, height: 64 };
+                let ident = a6xx::Transform { x_add: 0.0, y_mul: 1.0, y_add: 0.0 };
+                // A: 2x, nearest, (132, 2) .. (164, 34)
+                put([(132.0, 2.0, 0.0, 0.0), (164.0, 2.0, 16.0, 0.0), (164.0, 34.0, 16.0, 16.0), (132.0, 34.0, 0.0, 16.0)]);
+                let oka = g.textured_mesh_3d(target, a6xx::Rect { x: 0, y: 0, w: 256, h: 40 }, vpa, 6, src, a6xx::Filter::Nearest, ident, a6xx::Blend::None);
+                metallium_driver_rt::dma::flush(va(G3D_RING_VA) + surf_off, 65536);
+                let mut bad_a = 0;
+                for j in 0..32usize {
+                    for i in 0..32usize {
+                        // SAFETY: as above.
+                        if unsafe { read_volatile(px(132 + i, 2 + j)) } != tex_px((i / 2) as u32, (j / 2) as u32) {
+                            bad_a += 1;
+                        }
+                    }
+                }
+                // B: 1x, linear, shifted by half a texel: pixel i reads the place i + 1, between texels i and i + 1: (170, 2) .. (186, 18)
+                put([(170.0, 2.0, 0.5, 0.5), (186.0, 2.0, 16.5, 0.5), (186.0, 18.0, 16.5, 16.5), (170.0, 18.0, 0.5, 16.5)]);
+                let okb = g.textured_mesh_3d(target, a6xx::Rect { x: 0, y: 0, w: 256, h: 40 }, vpa, 6, src, a6xx::Filter::Linear, ident, a6xx::Blend::None);
+                metallium_driver_rt::dma::flush(va(G3D_RING_VA) + surf_off, 65536);
+                let mut worst_b = 0u32;
+                for j in 1..14usize {
+                    for i in 1..14usize {
+                        // SAFETY: as above.
+                        let got = unsafe { read_volatile(px(170 + i, 2 + j)) };
+                        // (the place is (i + 1, j + 1): the mean of the 2 x 2 texels i..i+1, j..j+1)
+                        for sh in [0u32, 8, 16] {
+                            let t = |x: usize, y: usize| (tex_px(x as u32, y as u32) >> sh) & 0xff;
+                            let mean = (t(i, j) + t(i + 1, j) + t(i, j + 1) + t(i + 1, j + 1)) as f32 / 4.0;
+                            worst_b = worst_b.max(((got >> sh) & 0xff).abs_diff(mean as u32));
+                        }
+                    }
+                }
+                println!("[gpu3d] textured mesh: nearest 2x {} ({bad_a} of 1024 pixels differ), linear shift {} (worst channel difference from the mean {worst_b})", if oka { "ok" } else { "refused" }, if okb { "ok" } else { "refused" });
+                // C: a 48-pixel square turned by 30 degrees on the display buffer, centre (800, 1300), nearest
+                let (cx, cy, h) = (800.0f32, 1300.0f32, 24.0f32);
+                let (sn, cs) = (0.5f32, 0.866_025_4f32);
+                let corner = |lx: f32, ly: f32, u: f32, v: f32| (cx + cs * lx - sn * ly, cy + sn * lx + cs * ly, u, v);
+                let _ = g.fill_rect(0, (760, 1260, 80, 80), 0xFF00_0000);
+                put([corner(-h, -h, 0.0, 0.0), corner(h, -h, 16.0, 0.0), corner(h, h, 16.0, 16.0), corner(-h, h, 0.0, 16.0)]);
+                let okc = g.textured_mesh_rect_3d(0, vpa, 6, src, a6xx::Filter::Nearest, a6xx::Blend::None);
+                g.report("after the textured mesh");
+                let (mut checked, mut bad_c, mut outside_bad) = (0u32, 0u32, 0u32);
+                for yy in 1260..1340usize {
+                    for xx in 760..840usize {
+                        // SAFETY: inside the 1080x2340 buffer mapped in `init`.
+                        let got = unsafe { read_volatile(at(xx, yy)) };
+                        let (dx, dy) = (xx as f32 + 0.5 - cx, yy as f32 + 0.5 - cy);
+                        // back into the square's own axes
+                        let (lx, ly) = (cs * dx + sn * dy, -sn * dx + cs * dy);
+                        if lx.abs() > h + 0.8 || ly.abs() > h + 0.8 {
+                            if got != 0xFF00_0000 {
+                                outside_bad += 1;
+                            }
+                            continue;
+                        }
+                        let (u, v) = ((lx + h) / (2.0 * h) * 16.0, (ly + h) / (2.0 * h) * 16.0);
+                        // (near an edge of the square or between two texels the rounding decides: not compared)
+                        if lx.abs() > h - 0.8 || ly.abs() > h - 0.8 || (u - (u + 0.5) as u32 as f32).abs() < 0.06 || (v - (v + 0.5) as u32 as f32).abs() < 0.06 {
+                            continue;
+                        }
+                        checked += 1;
+                        if got != tex_px(u as u32, v as u32) {
+                            bad_c += 1;
+                        }
+                    }
+                }
+                println!("[gpu3d] textured mesh turned on the display buffer: the call {}; {checked} pixels checked, {bad_c} differ, {outside_bad} written outside the square", if okc { "ok" } else { "refused" });
+                println!("[gpu3d] 3D textured mesh {}", if oka && okb && okc && bad_a == 0 && worst_b <= 4 && checked > 1200 && bad_c * 100 <= checked && outside_bad == 0 { "ok" } else { "DIFFERS from the wanted pixels" });
             }
             // 3. a triangle on rows of both parities, over black
             {
