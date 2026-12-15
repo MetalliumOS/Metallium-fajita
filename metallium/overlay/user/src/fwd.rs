@@ -163,7 +163,18 @@ pub fn open(ep: u64, id: u64, slot: u64) -> &'static [u8] {
     if !image(id).is_empty() {
         return image(id);
     }
-    let (st, r) = call(ep, [OP_OPEN, id, slot]);
+    // `slot` first; a slot that is in use (the task's own shared-memory objects take the lowest free ones, and its static grants sit between) is answered with status 4: then
+    // the free slots from the top of the table (31, 30, ...) one after the other, never 15 (the console) nor the store's endpoint
+    let mut slot = slot;
+    let mut next = 31u64;
+    let (mut st, mut r) = call(ep, [OP_OPEN, id, slot]);
+    while st == 0 && r[0] == 4 && next >= 16 {
+        if next != 15 && next != ep {
+            slot = next;
+            (st, r) = call(ep, [OP_OPEN, id, slot]);
+        }
+        next -= 1;
+    }
     if st != 0 || r[0] != 0 {
         println!("[fwd] image {id}: the store answered {st}, {}", r[0]);
         return &[];
