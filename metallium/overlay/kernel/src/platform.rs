@@ -689,6 +689,15 @@ pub const OBJ_MSS_MUTEX: u16 = PLATFORM_EXT_FIRST + 40;
 pub const OBJ_MSS_RMTFS: u16 = PLATFORM_EXT_FIRST + 41;
 /// The always-on processor's message RAM (`aoss_qmp`, one page at 0x0C30_0000): where the modem task tells it the modem image is loaded (QMP, as `qcom_q6v5_prepare` does).
 pub const OBJ_MSS_QMP: u16 = PLATFORM_EXT_FIRST + 42;
+/// The storage controller task's windows (role 27, `FAJITA_UFS`): the clock controller's UFS page (0x77: the UFS clocks' and power domain's status words), the host controller (3 pages at
+/// 0x01D8_4000) and its PHY (one page at 0x01D8_7000). Read-only recon first: the boot loader has the controller running when it hands over, and a read of a gated block hangs the bus.
+pub const OBJ_UFS_GCC: u16 = PLATFORM_EXT_FIRST + 43;
+pub const OBJ_UFS_HC: u16 = PLATFORM_EXT_FIRST + 44;
+pub const OBJ_UFS_PHY: u16 = PLATFORM_EXT_FIRST + 45;
+/// The storage task's DMA memory (32 pages of unmanaged DRAM at 0x9900_0000, device-mapped so the controller and the task see the same bytes): the transfer request list, the command and
+/// response frames and the data buffer. The controller's addresses are physical (the survey found its list in DRAM at 0x9BAA_A000, and the boot loader left no translation in front of it).
+pub const OBJ_UFS_DMA: u16 = PLATFORM_EXT_FIRST + 46;
+pub const UFS_DMA_PA: usize = 0x9900_0000;
 pub const RMTFS_PA: usize = 0xF5B0_0000;
 pub const RMTFS_BYTES: usize = 0x20_2000;
 /// Set when the boot image carried an archive: the store runs and its clients get a send right.
@@ -854,6 +863,12 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
         grant(19, Kind::Memory, OBJ_PWR_GCC_G34, R_MAP | R_WRITE | R_INFO);
         grant(20, Kind::Memory, OBJ_PWR_GCC_G38, R_MAP | R_WRITE | R_INFO);
     }
+    if role == 27 {
+        grant(1, Kind::Memory, OBJ_UFS_GCC, R_MAP | R_WRITE | R_INFO);
+        grant(2, Kind::Memory, OBJ_UFS_HC, R_MAP | R_WRITE | R_INFO);
+        grant(3, Kind::Memory, OBJ_UFS_PHY, R_MAP | R_WRITE | R_INFO);
+        grant(4, Kind::Memory, OBJ_UFS_DMA, R_MAP | R_WRITE | R_INFO);
+    }
     if role == 26 && FW_UP.load(Relaxed) {
         grant(0, Kind::Endpoint, crate::ipc::EP_FWD, R_RECV);
         grant(1, Kind::Memory, OBJ_FW_ARCHIVE, R_MAP | R_INFO); // read-only: the store never writes it
@@ -906,6 +921,9 @@ pub fn spawn_extra_tasks() {
     // the modem's task (FAJITA_MODEM=1 at build time): until it has a purpose in every image it starts only where asked
     if option_env!("FAJITA_MODEM").is_some() {
         crate::task::spawn(25, "modemd", metallium_sched::Class::Interactive, true);
+    }
+    if option_env!("FAJITA_UFS").is_some() {
+        crate::task::spawn(27, "ufsd", metallium_sched::Class::Interactive, false);
     }
     if FW_UP.load(Relaxed) {
         crate::task::spawn(26, "fwd", metallium_sched::Class::Interactive, true);
@@ -1023,6 +1041,10 @@ pub fn probe_devices() {
         set(id, ObjKind::Mmio, 0x0010_0000 + 0x1000 * page, 1, 0);
     }
     set(OBJ_PWR_GPUCC, ObjKind::Mmio, 0x0509_0000, 2, 0);
+    set(OBJ_UFS_GCC, ObjKind::Mmio, 0x0010_0000 + 0x77000, 1, 0);
+    set(OBJ_UFS_HC, ObjKind::Mmio, 0x01D8_4000, 3, 0);
+    set(OBJ_UFS_PHY, ObjKind::Mmio, 0x01D8_7000, 1, 0);
+    set(OBJ_UFS_DMA, ObjKind::Mmio, UFS_DMA_PA, 32, 0);
     set(OBJ_MSS_Q6, ObjKind::Mmio, 0x0408_0000, 1, 0);
     set(OBJ_MSS_RMB, ObjKind::Mmio, 0x0418_0000, 1, 0);
     set(OBJ_MSS_AOSS, ObjKind::Mmio, 0x0C2B_0000, 1, 0);
