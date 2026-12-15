@@ -360,6 +360,201 @@ fn smp2p_handshake() -> bool {
     true
 }
 
+/// The windows this task has on the modem's world (the shared memory, the mailbox page, the lock page) as the `Env` of `metallium-qcom`.
+struct QcomEnv;
+static QCOM_ENV: QcomEnv = QcomEnv;
+
+fn qcom_ptr(pa: u64) -> usize {
+    if (0x8600_0000..0x8600_0000 + SMEM_BYTES as u64).contains(&pa) {
+        va(SMEM_VA) + (pa - 0x8600_0000) as usize
+    } else if pa & !0xFFF == 0x1799_0000 {
+        va(MBOX_VA) + (pa & 0xFFF) as usize
+    } else if pa & !0xFFF == 0x01F4_3000 {
+        va(MUTEX_VA) + (pa & 0xFFF) as usize
+    } else {
+        println!("[modemd] address {pa:#x} is outside this task's windows");
+        exit(2)
+    }
+}
+
+impl metallium_qcom::Env for QcomEnv {
+    fn read32(&self, pa: u64) -> u32 {
+        // SAFETY: `qcom_ptr` checked that `pa` lies in a mapped window (device memory); aligned word access.
+        unsafe { read_volatile(qcom_ptr(pa) as *const u32) }
+    }
+    fn write32(&self, pa: u64, v: u32) {
+        // SAFETY: as `read32`.
+        unsafe { write_volatile(qcom_ptr(pa) as *mut u32, v) }
+    }
+    fn read8(&self, pa: u64) -> u8 {
+        // SAFETY: as `read32`, one byte.
+        unsafe { read_volatile(qcom_ptr(pa) as *const u8) }
+    }
+    fn write8(&self, pa: u64, v: u8) {
+        // SAFETY: as `read32`, one byte.
+        unsafe { write_volatile(qcom_ptr(pa) as *mut u8, v) }
+    }
+    fn micros(&self) -> u64 {
+        ticks_us()
+    }
+    fn sleep_us(&self, us: u64) {
+        sleep_us(us)
+    }
+    fn log(&self, args: core::fmt::Arguments) {
+        println!("{}", args);
+    }
+}
+
+fn qcom_write32(pa: u64, v: u32) {
+    // SAFETY: inside a mapped window, see `qcom_ptr`.
+    unsafe { write_volatile(qcom_ptr(pa) as *mut u32, v) }
+}
+
+fn qcom_read32(pa: u64) -> u32 {
+    // SAFETY: inside a mapped window, see `qcom_ptr`.
+    unsafe { read_volatile(qcom_ptr(pa) as *const u32) }
+}
+
+/// The modem's crash reason, as Linux reads it on a fatal error (`qcom_q6v5_...`: `qcom_smem_get(QCOM_SMEM_HOST_ANY, 421, ..)`): the global heap's item 421, a text. The global
+/// heap starts the shared memory: `struct smem_header` (proc_comm 64 bytes, versions 128, then initialized, free_offset, available, reserved) and its item table of 16-byte entries
+/// (allocated, offset, size, aux_base) from +208.
+fn crash_reason() {
+    let Some(base) = smem_base() else { return };
+    // the partitions first: item 421 in any of them, and every item of the partitions the modem is a host of
+    let toc = SMEM_BYTES - 0x1000;
+    for i in 0..(rd(base, toc + 8) as usize).min(20) {
+        let t = toc + 32 + 48 * i;
+        let (off, size, hosts) = (rd(base, t) as usize, rd(base, t + 4) as usize, rd(base, t + 12));
+        if i >= 12 {
+            println!("[modemd] crash reason: partition {i}: offset {off:#x}, size {size:#x}, hosts {:#x} and {:#x}", hosts & 0xFFFF, hosts >> 16);
+        }
+        // (only partitions the apps are a host of: the others, between two other processors, are not readable from here and a read stops the machine)
+        if off == 0 || off + size > SMEM_BYTES || size < 64 || !(hosts & 0xFFFF == 0 || hosts >> 16 == 0 || (hosts & 0xFFFF == 0xFFFE && hosts >> 16 == 0xFFFE)) {
+            continue;
+        }
+        let involves_modem = hosts & 0xFFFF == 1 || hosts >> 16 == 1;
+        if let Some(at) = smem_find(base, off, 421) {
+            let mut text = [0u8; 120];
+            let mut n = 0;
+            for k in 0..120 {
+                let b = rd8(base, at + k);
+                if b == 0 {
+                    break;
+                }
+                text[n] = if (0x20..0x7F).contains(&b) { b } else { b'.' };
+                n += 1;
+            }
+            println!("[modemd] crash reason: item 421 in partition {i} ({:#x} and {:#x}): \"{}\"", hosts & 0xFFFF, hosts >> 16, core::str::from_utf8(&text[..n]).unwrap_or("?"));
+        }
+        if involves_modem {
+            let free = rd(base, off + 12) as usize;
+            let mut p = 32usize;
+            let mut items = [0u16; 24];
+            let mut ni = 0;
+            while p + 16 <= free && off + p + 16 <= SMEM_BYTES && ni < 24 {
+                let w0 = rd(base, off + p);
+                if w0 as u16 != 0xA5A5 {
+                    break;
+                }
+                let (size, pads) = (rd(base, off + p + 4) as usize, rd(base, off + p + 8));
+                items[ni] = (w0 >> 16) as u16;
+                ni += 1;
+                p += 16 + (pads >> 16) as usize + size;
+            }
+            println!("[modemd] crash reason: partition {i} (hosts {:#x} and {:#x}) holds items {:?}", hosts & 0xFFFF, hosts >> 16, &items[..ni]);
+        }
+    }
+    println!("[modemd] crash reason: header words 64.. {:#x} {:#x} {:#x} {:#x}; item table entries 421..: {:#x} {:#x} {:#x} {:#x}", rd(base, 192), rd(base, 196), rd(base, 200), rd(base, 204), rd(base, 208 + 16 * 421), rd(base, 208 + 16 * 421 + 4), rd(base, 208 + 16 * 421 + 8), rd(base, 208 + 16 * 421 + 12));
+    let e = 208 + 16 * 421;
+    let (allocated, off, size) = (rd(base, e), rd(base, e + 4) as usize, rd(base, e + 8) as usize);
+    if allocated == 0 || off == 0 || off + size > SMEM_BYTES || size == 0 {
+        println!("[modemd] crash reason: item 421 is not allocated (allocated {allocated:#x}, offset {off:#x}, size {size:#x})");
+        return;
+    }
+    let mut text = [0u8; 200];
+    let mut n = 0;
+    for i in 0..size.min(200) {
+        let b = rd8(base, off + i);
+        if b == 0 {
+            break;
+        }
+        text[n] = if (0x20..0x7F).contains(&b) { b } else { b'.' };
+        n += 1;
+    }
+    println!("[modemd] crash reason (item 421, {size} bytes): \"{}\"", core::str::from_utf8(&text[..n]).unwrap_or("?"));
+}
+
+/// GLINK with the modem: wait for its descriptor and FIFO, send VERSION, answer what it sends and list the channels it opens.
+fn glink_probe() {
+    metallium_qcom::install(&QCOM_ENV, &metallium_qcom::SDM845_MODEM);
+    println!("[modemd] glink: waiting for the modem's link (up to 15 s), then listening for 10 s");
+    // what the modem has put in the partition shared with it: every item's number and size, and the GLINK descriptor's words
+    if let Some(base) = smem_base() {
+        let toc = SMEM_BYTES - 0x1000;
+        for i in 0..(rd(base, toc + 8) as usize).min(12) {
+            let e = toc + 32 + 48 * i;
+            let (off, hosts) = (rd(base, e) as usize, rd(base, e + 12));
+            if hosts & 0xFFFF == 0 && hosts >> 16 == 1 {
+                let free = rd(base, off + 12) as usize;
+                println!("[modemd] glink: partition at {off:#x}, free offset {free:#x}");
+                let mut p = 32usize;
+                while p + 16 <= free {
+                    let w0 = rd(base, off + p);
+                    if w0 as u16 != 0xA5A5 {
+                        println!("[modemd] glink: bad item header {w0:#x} at {p:#x}");
+                        break;
+                    }
+                    let (size, pads) = (rd(base, off + p + 4) as usize, rd(base, off + p + 8));
+                    println!("[modemd] glink:   item {} size {size:#x} at {:#x}", w0 >> 16, off + p + 16 + (pads >> 16) as usize);
+                    p += 16 + (pads >> 16) as usize + size;
+                }
+            }
+        }
+    }
+    match metallium_qcom::open_link(15_000, 0) {
+        Ok(mut s) => {
+            // 30 s: pump the link, print every change in the modem's SMP2P entries, and resend the GLINK kick at 5 s and the SMP2P kick at 10 s
+            let base = smem_base().unwrap_or(0);
+            let item = smem_find(base, 0xB9000, 435);
+            let mut last = [u32::MAX; 16];
+            let t0 = ticks_us();
+            let (mut kicked5, mut kicked10) = (false, false);
+            while ticks_us() - t0 < 30_000_000 {
+                s.run_until(200, |_| false);
+                if let Some(item) = item {
+                    let valid = (rd(base, item + 12) >> 16) as usize;
+                    for i in 0..valid.min(16) {
+                        let v = rd(base, item + 20 + 20 * i + 16);
+                        if last[i] != v {
+                            last[i] = v;
+                            println!("[modemd] glink: at {} ms the modem's SMP2P entry {i} is {v:#x}", (ticks_us() - t0) / 1000);
+                            if i == 1 && v & 1 != 0 {
+                                crash_reason();
+                            }
+                        }
+                    }
+                }
+                if !kicked5 && ticks_us() - t0 > 5_000_000 {
+                    kicked5 = true;
+                    qcom_write32(0x1799_000C, 1 << 12);
+                    println!("[modemd] glink: kicked bit 12 again");
+                }
+                if !kicked10 && ticks_us() - t0 > 10_000_000 {
+                    kicked10 = true;
+                    qcom_write32(0x1799_000C, 1 << 14);
+                    println!("[modemd] glink: kicked bit 14");
+                }
+            }
+            println!("[modemd] glink: the link is up; our channel ids {:?}, theirs mirrored {:?}", s.next_lcid, &s.lcid_of[..8]);
+            if let (Some(d), Some(r)) = (metallium_qcom::find_item(478), metallium_qcom::find_item(480)) {
+                let (rdw, tx) = (|a: u64| qcom_read32(a), metallium_qcom::find_item(479).unwrap_or(0));
+                println!("[modemd] glink: descriptor {:#x} {:#x} {:#x} {:#x} | the modem's FIFO starts {:#x} {:#x} {:#x} {:#x} | ours {:#x} {:#x}", rdw(d), rdw(d + 4), rdw(d + 8), rdw(d + 12), rdw(r), rdw(r + 4), rdw(r + 8), rdw(r + 12), rdw(tx), rdw(tx + 4));
+            }
+        }
+        Err(e) => println!("[modemd] glink: {e}"),
+    }
+}
+
 /// Look for the modem's own signs of life: its SMP2P item (the modem's outgoing table, item 435 on this phone: `qcom,smem = <435>, <428>` of `smp2p-mpss`) appearing in the
 /// shared memory, and what it says (entries `slave-kernel`: bit 0 fatal, bit 1 ready, bit 2 handover, bit 3 stop-ack, bit 7 shutdown-ack: `mss_pil` of sdm845.dtsi). Reads only; nothing is written to the modem's side.
 fn smem_watch(w: &Windows, seconds: u64) -> bool {
@@ -462,10 +657,11 @@ fn full_load(w: &Windows) {
         if st == 4 { "every segment authenticated, the modem is started" } else if !done { "no verdict in 30 s" } else { "REFUSED" }
     );
     if st == 4 {
-        if option_env!("FAJITA_MODEM_SMP2P").is_some() {
-            smp2p_handshake();
+        let shaken = option_env!("FAJITA_MODEM_SMP2P").is_some() && smp2p_handshake();
+        let ready = smem_watch(w, 30);
+        if shaken && ready {
+            glink_probe();
         }
-        smem_watch(w, 30);
     }
 }
 
