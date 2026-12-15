@@ -194,6 +194,28 @@ impl Windows {
     }
 }
 
+fn modem_crash_diag(region: usize) {
+    const ERR_OFF: usize = 0x4C81C; // err_fatal_core record: modem VA 0xC004C81C
+    let (w0, w1, w2, w3) = (rd(region, ERR_OFF), rd(region, ERR_OFF + 4), rd(region, ERR_OFF + 8), rd(region, ERR_OFF + 12));
+    println!("[modemd] crash diag (0x4C81C): {w0:#010x} {w1:#010x} {w2:#010x} {w3:#010x}");
+    for (label, mv) in [("fname", w0), ("cause", w1)] {
+        if (0xC000_0000..0xC800_0000).contains(&mv) {
+            let off = mv as usize - 0xC000_0000usize;
+            if off + 64 <= REGION_BYTES as usize {
+                let mut buf = [0u8; 64];
+                let mut n = 0;
+                for i in 0..64usize {
+                    let b = rd8(region, off + i);
+                    if b == 0 { break; }
+                    buf[n] = b; n += 1;
+                }
+                println!("[modemd] crash {label}: \"{}\"", core::str::from_utf8(&buf[..n]).unwrap_or("?"));
+            }
+        }
+    }
+    println!("[modemd] crash diag: err_x={w2:#010x} line={w3}");
+}
+
 /// One boot of the modem's boot image and everything taken down again (the steps of `q6v5_mba_load` and `q6v5_mba_reclaim`), logged. `cycle` counts the repeats of a debug build
 /// (FAJITA_MODEM_REPEAT=<n>: the same boot and teardown n times in one boot, to catch a rare hang without rebooting the phone).
 /// The MBA's own text log (`q6v5_dump_mba_logs` of the mainline driver reads the first 0x4000 bytes of the MBA's region): every run of printable characters in it, one line each.
@@ -250,7 +272,11 @@ fn modem_cycle(w: &Windows) {
     w.reset_assert();
     w.mailbox("after holding it in reset again");
     if REGION_AWAY.swap(false, core::sync::atomic::Ordering::Relaxed) {
-        println!("[modemd] the modem's memory back to the apps: {}", give(SLOT_REGION, 0, REGION_BYTES, VMID_MSS_MSA, VMID_HLOS, PERM_RWX));
+        let back = give(SLOT_REGION, 0, REGION_BYTES, VMID_MSS_MSA, VMID_HLOS, PERM_RWX);
+        println!("[modemd] the modem's memory back to the apps: {back}");
+        if back == 0 && FATAL_SEEN.load(core::sync::atomic::Ordering::Relaxed) {
+            modem_crash_diag(va(REGION_VA));
+        }
     }
     if !mba().is_empty() {
         let back = give(SLOT_MBA, 0, MBA_BYTES, VMID_MSS_MSA, VMID_HLOS, PERM_RWX);
@@ -285,6 +311,7 @@ static CRC: [u32; 256] = crc_table();
 /// The image is in the modem's memory (`deliver` copied and checked it); and the memory is with the modem's side (`full_load` handed it over).
 static DELIVERED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static REGION_AWAY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static FATAL_SEEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 const REGION_BYTES: u64 = 0x780_0000;
 
 /// The data offset of `item` in the shared-memory partition at `part` (`smem.c`'s uncached list: 16-byte headers from +32 with 0xA5A5 and the item number, up to the free offset at +12).
@@ -868,7 +895,7 @@ fn smem_watch(w: &Windows, seconds: u64) -> bool {
     let ssr = option_env!("FAJITA_MODEM_SSR").is_some();
     let (mut made, mut extra, mut lastflags) = (0usize, 0u32, 0xFFFF_FFFFu32);
     let mut kicks = 0u32;
-    while ticks_us() - t0 < seconds * 1_000_000 {
+    'outer: while ticks_us() - t0 < seconds * 1_000_000 {
         for &(off, _, hosts) in &parts[..np] {
             // the modem's table is in the partition shared by the apps (host 0) and the modem (host 1)
             if !(hosts & 0xFFFF == 0 && hosts >> 16 == 1 || hosts & 0xFFFF == 1 && hosts >> 16 == 0) {
@@ -907,8 +934,13 @@ fn smem_watch(w: &Windows, seconds: u64) -> bool {
                     let len = name.iter().position(|&b| b == 0).unwrap_or(16);
                     println!("[modemd] smem: modem entry {i} \"{}\" = {v:#x} (at {} ms)", core::str::from_utf8(&name[..len]).unwrap_or("?"), (ticks_us() - t0) / 1000);
                     last[i] = v;
-                    if len == 12 && &name[..12] == b"slave-kernel" && v & 2 != 0 {
-                        ready = true;
+                    if len == 12 && &name[..12] == b"slave-kernel" {
+                        if v & 2 != 0 { ready = true; }
+                        if v & 1 != 0 { // fatal bit set by the modem's ERR_FATAL path
+                            println!("[modemd] smem: FATAL bit set in slave-kernel at {} ms (v={v:#010x})", (ticks_us() - t0) / 1000);
+                            FATAL_SEEN.store(true, core::sync::atomic::Ordering::Relaxed);
+                            break 'outer;
+                        }
                     }
                 }
             }
@@ -919,7 +951,7 @@ fn smem_watch(w: &Windows, seconds: u64) -> bool {
                 break;
             }
             extra += 1;
-            if extra > 300 {
+            if extra > 15_000 {
                 break;
             }
         }
@@ -1000,7 +1032,7 @@ fn full_load(w: &Windows) {
     }
     if st == 4 {
         let shaken = option_env!("FAJITA_MODEM_SMP2P").is_some() && smp2p_handshake(false);
-        let ready = smem_watch(w, 30);
+        let ready = smem_watch(w, 60);
         if shaken && ready {
             glink_probe(w);
         }
