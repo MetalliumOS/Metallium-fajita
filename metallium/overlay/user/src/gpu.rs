@@ -689,6 +689,143 @@ impl Gpu3d {
         ok
     }
 
+    /// The physical address of display buffer `b` (0 or `BACK_ID`), and where the CPU sees it.
+    fn display(&self, b: usize) -> Option<(u64, usize)> {
+        match b {
+            0 => Some((self.fb[0], va(FB_VA))),
+            BACK_ID => Some((self.fb[1], va(BACK_VA))),
+            _ => None,
+        }
+    }
+
+    /// [`Gpu3d::fill_rect`] by the 3D pipeline: `rgba` (floats 0..1, as the pixel reads 0xAARRGGBB) combined with what is in the rectangle by `blend`. Needs the same two row groups.
+    fn fill_rect_3d(&mut self, buffer: usize, (x, y, w, h): (usize, usize, usize, usize), rgba: [f32; 4], blend: a6xx::Blend) -> bool {
+        let Some((pa, base)) = self.display(buffer) else { return false };
+        if self.dead || w == 0 || h == 0 || x + w > W || y + h > H {
+            return false;
+        }
+        self.wake();
+        let t0 = counter();
+        for r in y..y + h {
+            metallium_driver_rt::dma::flush(base + (r * W + x) * 4, w * 4);
+        }
+        let t1 = counter();
+        let mut ok = true;
+        // (the 3D pipeline writes the first byte of a pixel from the first colour: the display's is blue)
+        let colour = [rgba[2], rgba[1], rgba[0], rgba[3]];
+        match a6xx::row_groups(pa, (W * 4) as u32, y as u32, h as u32) {
+            Ok(groups) => {
+                for gr in groups.iter().flatten() {
+                    let t = a6xx::Target { addr: gr.surface.addr, pitch: gr.surface.pitch, height: gr.rows };
+                    ok &= self.fill_3d_blend(t, a6xx::Rect { x: x as u32 + gr.x_off, y: 0, w: w as u32, h: gr.rows }, colour, blend);
+                }
+            }
+            Err(_) => ok = false,
+        }
+        let t2 = counter();
+        for r in y..y + h {
+            metallium_driver_rt::dma::flush(base + (r * W + x) * 4, w * 4);
+        }
+        self.t_cache += (t1 - t0 + counter() - t2) / 19;
+        self.t_gpu += (t2 - t1) / 19;
+        self.last_use = counter();
+        ok
+    }
+
+    /// [`Gpu3d::copy_rect`] by the 3D pipeline (the source is a texture): the pixels are combined with the destination by `blend`. Overlapping rectangles of one buffer are refused.
+    fn blit_rect_3d(&mut self, sbuf: usize, dbuf: usize, (sx, sy): (usize, usize), (dx, dy): (usize, usize), (w, h): (usize, usize), blend: a6xx::Blend) -> bool {
+        let (Some((spa, sva)), Some((dpa, dva))) = (self.display(sbuf), self.display(dbuf)) else { return false };
+        if self.dead || w == 0 || h == 0 || sx + w > W || dx + w > W || sy + h > H || dy + h > H {
+            return false;
+        }
+        if sbuf == dbuf && sx < dx + w && dx < sx + w && sy < dy + h && dy < sy + h {
+            return false;
+        }
+        self.wake();
+        let t0 = counter();
+        for r in 0..h {
+            metallium_driver_rt::dma::flush(sva + ((sy + r) * W + sx) * 4, w * 4);
+            metallium_driver_rt::dma::flush(dva + ((dy + r) * W + dx) * 4, w * 4);
+        }
+        let t1 = counter();
+        let mut ok = true;
+        match (a6xx::row_groups(spa, (W * 4) as u32, sy as u32, h as u32), a6xx::row_groups(dpa, (W * 4) as u32, dy as u32, h as u32)) {
+            (Ok(sg), Ok(dg)) => {
+                for (s, d) in sg.iter().zip(dg.iter()) {
+                    if let (Some(s), Some(d)) = (s, d) {
+                        let t = a6xx::Target { addr: d.surface.addr, pitch: d.surface.pitch, height: d.rows };
+                        // (the texture is as wide as the buffer's row, so the sampler never needs to clamp inside the rectangle)
+                        let src = a6xx::Source { addr: s.surface.addr, pitch: s.surface.pitch, width: W as u32 + s.x_off, height: s.rows };
+                        ok &= self.blit_3d(t, a6xx::Rect { x: dx as u32 + d.x_off, y: 0, w: w as u32, h: d.rows }, src, (sx as u32 + s.x_off, 0), blend);
+                    }
+                }
+            }
+            _ => ok = false,
+        }
+        let t2 = counter();
+        for r in 0..h {
+            metallium_driver_rt::dma::flush(dva + ((dy + r) * W + dx) * 4, w * 4);
+        }
+        self.t_cache += (t1 - t0 + counter() - t2) / 19;
+        self.t_gpu += (t2 - t1) / 19;
+        self.last_use = counter();
+        ok
+    }
+
+    /// A triangle in display buffer `buffer`, its corners in screen pixels (y of at least 0.5, inside the screen) with a colour each (floats 0..1, as the pixel reads 0xAARRGGBB). The buffer's rows go in
+    /// two groups (even rows, odd rows) as for a fill, so each group draws the triangle squeezed to half its height: the pixel centres of the group's rows are then the buffer's.
+    fn triangle_rect_3d(&mut self, buffer: usize, v: [a6xx::Vertex; 3], blend: a6xx::Blend) -> bool {
+        let Some((pa, base)) = self.display(buffer) else { return false };
+        let in_screen = |p: &a6xx::Vertex| p.x >= 0.0 && p.x <= W as f32 && p.y >= 0.5 && p.y <= H as f32;
+        if self.dead || !v.iter().all(in_screen) {
+            return false;
+        }
+        let min = |f: fn(&a6xx::Vertex) -> f32| v.iter().map(f).fold(f32::MAX, f32::min);
+        let max = |f: fn(&a6xx::Vertex) -> f32| v.iter().map(f).fold(0.0, f32::max);
+        // the pixels the triangle can touch (one more on each side for the edge rules)
+        let (x0, x1) = ((min(|p| p.x) as usize).saturating_sub(1), (max(|p| p.x) as usize + 2).min(W));
+        let (y0, y1) = ((min(|p| p.y) as usize).saturating_sub(1), (max(|p| p.y) as usize + 2).min(H));
+        self.wake();
+        let t0 = counter();
+        for r in y0..y1 {
+            metallium_driver_rt::dma::flush(base + (r * W + x0) * 4, (x1 - x0) * 4);
+        }
+        let t1 = counter();
+        let mut ok = true;
+        match a6xx::row_groups(pa, (W * 4) as u32, 0, H as u32) {
+            Ok(groups) => {
+                for gr in groups.iter().flatten() {
+                    let t = a6xx::Target { addr: gr.surface.addr, pitch: gr.surface.pitch, height: gr.rows };
+                    let mut q = v;
+                    for p in q.iter_mut() {
+                        p.rgba = [p.rgba[2], p.rgba[1], p.rgba[0], p.rgba[3]];
+                        p.x += gr.x_off as f32;
+                        // buffer row y is group row (y - first_row) / row_step; its centre moves with it
+                        p.y = (p.y - gr.first_row as f32 - 0.5) / gr.row_step as f32 + 0.5;
+                    }
+                    if q.iter().any(|p| p.y < 0.0) {
+                        // (a corner above the group's first row: the triangle needs rows above it, which do not exist)
+                        if q.iter().all(|p| p.y < 0.0) {
+                            continue;
+                        }
+                        ok = false;
+                        continue;
+                    }
+                    ok &= self.triangle_3d(t, q, blend);
+                }
+            }
+            Err(_) => ok = false,
+        }
+        let t2 = counter();
+        for r in y0..y1 {
+            metallium_driver_rt::dma::flush(base + (r * W + x0) * 4, (x1 - x0) * 4);
+        }
+        self.t_cache += (t1 - t0 + counter() - t2) / 19;
+        self.t_gpu += (t2 - t1) / 19;
+        self.last_use = counter();
+        ok
+    }
+
     /// A fence: flush the GPU's caches, then write `value` at `iova` (inside the scratch page after the ring).
     fn fence(&mut self, iova: u64, value: u32) -> bool {
         let mut c = a6xx::CmdBuf::<8>::new();
@@ -992,6 +1129,111 @@ pub fn gpu_driver() -> ! {
             let edge = unsafe { [read_volatile(at(dx - 1, dy + 3)), read_volatile(at(dx + w, dy + 3)), read_volatile(at(dx + 3, dy - 1)), read_volatile(at(dx + 3, dy + h))] };
             println!("[gpu3d] copy {}: {bad} of {} pixels differ; just outside {edge:x?} (wanted 0)", if ok && bad == 0 && edge == [0; 4] { "ok" } else { "FAILED" }, w * h);
             g.report("after the copy");
+        }
+        // the 3D pipeline on the real display buffer (odd and even rows, odd first rows): a blended fill, a textured copy, a triangle
+        if option_env!("FAJITA_GPU3D_DISPLAY").is_some() {
+            let near = |v: u32, want: [u32; 4]| (0..4).all(|i| ((v >> (8 * i)) & 0xff).abs_diff(want[i]) <= 2);
+            // 1. a half-transparent red over an opaque 0xFF336699, at an odd first row and an odd x
+            {
+                let (rx, ry, rw, rh) = (201usize, 601usize, 99usize, 45usize);
+                let okf = g.fill_rect(0, (200, 600, 101, 48), 0xFF33_6699);
+                let okb = g.fill_rect_3d(0, (rx, ry, rw, rh), [1.0, 0.0, 0.0, 0.5], a6xx::Blend::Over);
+                // SAFETY: pixels inside the 1080x2340 buffer mapped in `init`.
+                let (mut bad, mut seen) = (0, 0);
+                for yy in 600..648usize {
+                    for xx in 200..301usize {
+                        let v = unsafe { read_volatile(at(xx, yy)) };
+                        let inside = xx >= rx && xx < rx + rw && yy >= ry && yy < ry + rh;
+                        // red 0xFF at alpha .502 over (0x33, 0x66, 0x99): R .502 * 255 + .498 * 0x33 = 153, G 51, B 76 -> read back as 0xAARRGGBB; the alpha is .502 + .498
+                        let want = if inside { [0x4c, 0x33, 0x99, 0xff] } else { [0x99, 0x66, 0x33, 0xff] };
+                        if !near(v, want) {
+                            if bad == 0 {
+                                seen = v;
+                            }
+                            bad += 1;
+                        }
+                    }
+                }
+                println!("[gpu3d] display blend: {bad} of {} pixels differ (first {seen:#x}); the 2D fill {}, the 3D {}", 101 * 48, if okf { "ok" } else { "refused" }, if okb { "ok" } else { "refused" });
+                g.report("after the display-buffer blend");
+                println!("[gpu3d] 3D display blend {}", if okf && okb && bad == 0 { "ok" } else { "DIFFERS from the wanted pixels" });
+            }
+            // 2. a textured copy between odd and even rows, twice with another picture in the source (the texture cache must not hold the first)
+            {
+                let (sx, sy, dx, dy, w, h) = (21usize, 301usize, 700usize, 700usize, 131usize, 61usize);
+                let mut all = 0;
+                for pass in 0..2u32 {
+                    let pat = |r: usize, c: usize| 0xFF00_0000 | (r as u32) << 12 | (c as u32 * 3 + r as u32 + pass * 77) & 0xfff;
+                    for r in 0..h {
+                        for c in 0..w {
+                            // SAFETY: as above.
+                            unsafe { write_volatile(at(sx + c, sy + r) as *mut u32, pat(r, c)) };
+                        }
+                    }
+                    let ok = g.blit_rect_3d(0, 0, (sx, sy), (dx, dy), (w, h), a6xx::Blend::None);
+                    g.report("after the display-buffer textured copy");
+                    let mut bad = 0;
+                    for r in 0..h {
+                        for c in 0..w {
+                            // SAFETY: as above.
+                            if unsafe { read_volatile(at(dx + c, dy + r)) } != pat(r, c) {
+                                bad += 1;
+                            }
+                        }
+                    }
+                    // SAFETY: as above.
+                    let edge = unsafe { [read_volatile(at(dx - 1, dy + 3)), read_volatile(at(dx + w, dy + 3)), read_volatile(at(dx + 3, dy - 1)), read_volatile(at(dx + 3, dy + h))] };
+                    println!("[gpu3d] display textured copy, pass {pass}: {bad} of {} pixels differ; just outside {edge:x?} (wanted 0)", w * h);
+                    if !(ok && bad == 0 && edge == [0; 4]) {
+                        all += 1;
+                    }
+                    if pass == 0 {
+                        // the neighbours are empty on the first pass only if nothing wrote them: clear the destination for the second
+                        let _ = g.fill_rect(0, (dx, dy, w, h), 0xFF00_0000);
+                    }
+                }
+                println!("[gpu3d] 3D display textured copy {}", if all == 0 { "ok" } else { "DIFFERS from the wanted pixels" });
+            }
+            // 3. a triangle on rows of both parities, over black
+            {
+                let _ = g.fill_rect(0, (290, 795, 130, 70), 0xFF00_0000);
+                let v = [
+                    a6xx::Vertex { x: 300.0, y: 801.0, rgba: [1.0, 0.0, 0.0, 1.0] },
+                    a6xx::Vertex { x: 400.0, y: 801.0, rgba: [0.0, 1.0, 0.0, 1.0] },
+                    a6xx::Vertex { x: 300.0, y: 851.0, rgba: [0.0, 0.0, 1.0, 1.0] },
+                ];
+                let ok = g.triangle_rect_3d(0, v, a6xx::Blend::None);
+                g.report("after the display-buffer triangle");
+                let (mut inside_n, mut outside_bad, mut worst) = (0u32, 0u32, 0.0f32);
+                let mut first = (0usize, 0usize, 0u32);
+                for yy in 795..865usize {
+                    for xx in 290..420usize {
+                        // SAFETY: as above.
+                        let got = unsafe { read_volatile(at(xx, yy)) };
+                        let (cx, cy) = (xx as f32 + 0.5 - 300.0, yy as f32 + 0.5 - 801.0);
+                        let (w1, w2) = (cx / 100.0, cy / 50.0);
+                        let w0 = 1.0 - w1 - w2;
+                        if w0.abs() < 0.006 || w1.abs() < 0.006 || w2.abs() < 0.006 {
+                            continue;
+                        }
+                        if w0 > 0.0 && w1 > 0.0 && w2 > 0.0 {
+                            inside_n += 1;
+                            // the pixel reads 0xAARRGGBB: the red corner is w0, the green w1, the blue w2
+                            let ch = |sh: u32| ((got >> sh) & 0xff) as f32 / 255.0;
+                            for (c, want) in [(ch(16), w0), (ch(8), w1), (ch(0), w2), (ch(24), 1.0)] {
+                                worst = worst.max((c - want).abs());
+                            }
+                        } else if got != 0xFF00_0000 {
+                            if outside_bad == 0 {
+                                first = (xx, yy, got);
+                            }
+                            outside_bad += 1;
+                        }
+                    }
+                }
+                println!("[gpu3d] display triangle: the call {}; {inside_n} pixels inside, {outside_bad} changed outside (first {first:x?}), worst channel error {worst:.3}", if ok { "ok" } else { "refused" });
+                println!("[gpu3d] 3D display triangle {}", if ok && inside_n > 2000 && outside_bad == 0 && worst < 0.03 { "ok" } else { "DIFFERS from the wanted pixels" });
+            }
         }
         // how fast is a copy: 1080 x 1000, 540 x 400 and 100 x 40 from the top of the buffer to further down, by the GPU and by the CPU
         for (name, (w, h)) in [("1080x1000", (W, 1000)), ("540x400", (540, 400)), ("100x40", (100, 40))] {
