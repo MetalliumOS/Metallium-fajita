@@ -540,6 +540,12 @@ impl Gpu3d {
         self.run_n::<512>(|c, s, q| p.fill_rect(c, s, q, &dst, rect, rgba))
     }
 
+    /// [`Gpu3d::fill_3d`] combined with what is in the target by `blend`.
+    fn fill_3d_blend(&mut self, dst: a6xx::Target, rect: a6xx::Rect, rgba: [f32; 4], blend: a6xx::Blend) -> bool {
+        let p = self.stage_3d();
+        self.run_n::<512>(|c, s, q| p.fill_rect_blend(c, s, q, &dst, rect, rgba, blend))
+    }
+
     /// The 2D engine's copy of the rectangle at `src_xy` of `src` to `rect` of `dst`.
     fn copy(&mut self, dst: a6xx::Surface, rect: a6xx::Rect, src: a6xx::Surface, src_xy: (u32, u32)) -> bool {
         self.run(|c, s, q| a6xx::copy(c, s, q, &dst, rect, &src, src_xy))
@@ -792,6 +798,20 @@ pub fn gpu_driver() -> ! {
             let (mid, corner0, corner1) = unsafe { (read_volatile(px(rx + rw / 2, ry + rh / 2)), read_volatile(px(rx, ry)), read_volatile(px(rx + rw - 1, ry + rh - 1))) };
             println!("[gpu3d] 3D rectangle: {n} non-zero pixels ({hit} of the wanted {want:#x}), box ({x0}, {y0}) .. ({x1}, {y1}); middle {mid:#x}, first {corner0:#x}, last {corner1:#x}");
             println!("[gpu3d] 3D rectangle {}", if ok && hit == rw * rh && n == hit { "ok" } else { "DIFFERS from the wanted rectangle" });
+            // alpha blending: a half-transparent red rectangle (x 96..160, y 40..64) over the one above (x 64..128, y 24..56) and over empty (zero) memory
+            if ok && option_env!("FAJITA_GPU3D_BLEND").is_some() {
+                let target = a6xx::Target { addr: surf, pitch: SURF_PITCH, height: 64 };
+                let ok2 = g.fill_3d_blend(target, a6xx::Rect { x: 96, y: 40, w: 64, h: 24 }, [1.0, 0.0, 0.0, 0.5], a6xx::Blend::Over);
+                g.report("after the blended rectangle");
+                metallium_driver_rt::dma::flush(va(G3D_RING_VA) + surf_off, 65536);
+                // SAFETY: pixels inside the 256 x 64 surface mapped with slot 30.
+                let (over_old, over_empty, old_only, outside) = unsafe { (read_volatile(px(110, 50)), read_volatile(px(150, 60)), read_volatile(px(70, 30)), read_volatile(px(200, 30)) | read_volatile(px(140, 35)) | read_volatile(px(50, 50))) };
+                // red 1.0 over (0x33, 0x66, 0x99, 0xff) at alpha 0.5: R .5 + .1 = .6 (153), G .2 (51), B .3 (76.5), A .5 + .5 = 1 (255); over zero: R .5 (127.5), G 0, B 0, A .5 (127.5)
+                let near = |v: u32, want: [u32; 4]| (0..4).all(|i| ((v >> (8 * i)) & 0xff).abs_diff(want[i]) <= 2);
+                println!("[gpu3d] blend: over the old rectangle {over_old:#x} (wanted ~0xff4c3399), over nothing {over_empty:#x} (wanted ~0x80000080), old only {old_only:#x} (wanted 0xff996633), outside {outside:#x} (wanted 0)");
+                let good = ok2 && near(over_old, [0x99, 0x33, 0x4c, 0xff]) && near(over_empty, [0x80, 0, 0, 0x80]) && old_only == want && outside == 0;
+                println!("[gpu3d] 3D blend {}", if good { "ok" } else { "DIFFERS from the wanted pixels" });
+            }
         }
     }
     // a rectangle of the real display buffer, through `fill_rect` (odd and even rows, an odd first row)
