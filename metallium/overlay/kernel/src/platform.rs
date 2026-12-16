@@ -863,6 +863,12 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
         grant(19, Kind::Memory, OBJ_PWR_GCC_G34, R_MAP | R_WRITE | R_INFO);
         grant(20, Kind::Memory, OBJ_PWR_GCC_G38, R_MAP | R_WRITE | R_INFO);
     }
+    if role == 4 && option_env!("FAJITA_UFS").is_some() {
+        grant(8, Kind::Memory, OBJ_UFS_GCC, R_MAP | R_WRITE | R_INFO);
+        grant(9, Kind::Memory, OBJ_UFS_HC, R_MAP | R_WRITE | R_INFO);
+        grant(10, Kind::Memory, OBJ_UFS_PHY, R_MAP | R_WRITE | R_INFO);
+        grant(11, Kind::Memory, OBJ_UFS_DMA, R_MAP | R_WRITE | R_INFO);
+    }
     if role == 27 {
         grant(1, Kind::Memory, OBJ_UFS_GCC, R_MAP | R_WRITE | R_INFO);
         grant(2, Kind::Memory, OBJ_UFS_HC, R_MAP | R_WRITE | R_INFO);
@@ -922,7 +928,7 @@ pub fn spawn_extra_tasks() {
     if option_env!("FAJITA_MODEM").is_some() {
         crate::task::spawn(25, "modemd", metallium_sched::Class::Interactive, true);
     }
-    if option_env!("FAJITA_UFS").is_some() {
+    if option_env!("FAJITA_UFS_SURVEY").is_some() {
         crate::task::spawn(27, "ufsd", metallium_sched::Class::Interactive, false);
     }
     if FW_UP.load(Relaxed) {

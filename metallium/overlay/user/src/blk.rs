@@ -37,14 +37,34 @@ pub fn blk_driver() -> ! {
             exit(1)
         }
     }
-    let sectors = pages * 8;
+    let ram_sectors = pages * 8;
+    // `FAJITA_UFS=1`: the data partition (from `LFS_BASE` on) lives on the phone's flash (`ufsd::open_region`); the system partition stays on the RAM disk. If the flash cannot be used the whole
+    // disk stays in RAM, as without the flag.
+    const LFS_BASE: u64 = 13312;
+    let flash_sectors = if option_env!("FAJITA_UFS").is_some() && ram_sectors > LFS_BASE { crate::ufsd::open_region(8) } else { None };
+    let sectors = match flash_sectors {
+        Some(n) => LFS_BASE + n,
+        None => ram_sectors,
+    };
     let disk = va(RAMDISK_VA) as *mut u8;
-    println!("[blk] RAM disk ready: {sectors} sectors ({} KiB), not persistent", sectors / 2);
+    if flash_sectors.is_some() {
+        println!("[blk] system on the RAM disk, data partition on the flash: {sectors} sectors ({} KiB), persistent", sectors / 2);
+    } else {
+        println!("[blk] RAM disk ready: {sectors} sectors ({} KiB), not persistent", sectors / 2);
+    }
 
     let mut srv: [Option<Server>; 3] = [None, None, None];
     let instance = fresh_instance();
     // the copy of one request (always succeeds: RAM)
     let io = |write: bool, sector: u64, nsec: u64, mine: *mut u8| -> bool {
+        if flash_sectors.is_some() {
+            if sector >= LFS_BASE {
+                return crate::ufsd::transfer(write, (sector - LFS_BASE) * 512, mine, nsec as usize * 512);
+            }
+            if sector + nsec > LFS_BASE {
+                return false; // (a request across the line between the two)
+            }
+        }
         // SAFETY: the callers checked `sector + nsec <= sectors`, so the bytes lie inside the RAM disk; `mine` is inside the client's own buffer.
         let (dev, n) = (unsafe { disk.add(sector as usize * 512) }, nsec as usize * 512);
         unsafe {
@@ -157,7 +177,7 @@ pub fn blk_driver() -> ! {
                 if io(m.w[0] == BLK_WRITE, sector, nsec, va(BUF_VA + c * BUF_STRIDE) as *mut u8) {
                     reply([0, nsec * 512, 0]);
                 } else {
-                    reply([1, 0, 0]); // (cannot happen: RAM)
+                    reply([1, 0, 0]); // (a failed flash transfer)
                 }
             }
             BLK_INFO => {
