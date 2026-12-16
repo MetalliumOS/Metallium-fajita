@@ -1300,6 +1300,25 @@ impl Gpu3d {
     }
 }
 
+/// `GPU_GLASS` (`proto::gpu`): the rectangle's pixels are the backdrop; the pane is drawn over them. Returns the reply code as [`draw_3d`] does.
+fn draw_glass(g: Option<&mut Gpu3d>, buffer: usize, w: [u64; 3]) -> u64 {
+    let (x, y, rw, rh) = (w[1] as usize & 0xffff, (w[1] >> 16) as usize & 0xffff, (w[1] >> 32) as usize & 0xffff, (w[1] >> 48) as usize);
+    let blur = (w[0] >> 16) as u32 & 0xFF;
+    if rw < 8 || rh < 8 || x + rw > W || y + rh > H || rw * rh > 350_000 || blur < 3 {
+        return 2;
+    }
+    let look = GlassLook { radius: (w[0] >> 24) as i32 & 0xFF, blur, tint: w[2] as u32 & 0xFF_FFFF, tint_alpha: (w[2] >> 24) as u32 & 0xFF, refract: (w[2] >> 32) as u8 as i8 as i32, edge: (w[2] >> 40) as i32 & 0xFF };
+    let Some(g) = g else { return 1 };
+    g.images_reset();
+    let Some(back) = g.image_new(rw as u32, rh as u32) else { return 1 };
+    if g.display_to_image(buffer, (x, y, rw, rh), &back) && g.glass_pane(buffer, (x, y, rw, rh), &back, &look) {
+        0
+    } else {
+        println!("[gpu] glass pane {rw}x{rh} in buffer {buffer}: refused");
+        1
+    }
+}
+
 /// `GPU_BLEND_FILL`, `GPU_BLIT` and `GPU_TRIANGLE` (`proto::gpu`) as the driver's loop gets them: `w` are the message's words, `buffer` the one the sender draws in (its binding's, or the one it named),
 /// `bound` whether the sender is bound to a tty's buffer. Returns the reply code: 0 done, 1 the GPU cannot, 2 not acceptable.
 fn draw_3d(g: Option<&mut Gpu3d>, op: u64, buffer: usize, bound: bool, w: [u64; 3]) -> u64 {
@@ -2342,6 +2361,9 @@ pub fn gpu_driver() -> ! {
                     println!("[gpu] fill of buffer {buffer}, {}x{} at {},{}: refused", r.2, r.3, r.0, r.1);
                 }
                 reply([if done { 0 } else { 1 }, 0, 0]);
+            }
+            GPU_GLASS => {
+                reply([draw_glass(g3d.as_mut(), buffer, m.w), 0, 0]);
             }
             GPU_BLEND_FILL | GPU_BLIT | GPU_TRIANGLE => {
                 let r = draw_3d(g3d.as_mut(), op, buffer, bound.iter().any(|b| b.0 as u64 == m.sender), m.w);
