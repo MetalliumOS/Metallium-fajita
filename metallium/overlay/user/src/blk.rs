@@ -19,6 +19,10 @@ fn buf_for(sender: u64) -> Option<usize> {
     }
 }
 
+/// From the kernel only (its messages carry `KERNEL_SENDER`; a task's carry its own number): mark both boot slots unbootable, so the next start ends in fastboot.
+const BLK_BOOTLOADER: u64 = 0xB007_0001;
+const KERNEL_SENDER: u64 = 0xFFFF;
+
 pub fn blk_driver() -> ! {
     println!("[blk] driver starting (RAM disk)");
     const RAMDISK_VA: usize = 0xBC00_0000; // large shared-memory window: the disk is several MiB
@@ -178,6 +182,13 @@ pub fn blk_driver() -> ! {
                     reply([0, nsec * 512, 0]);
                 } else {
                     reply([1, 0, 0]); // (a failed flash transfer)
+                }
+            }
+            BLK_BOOTLOADER if m.sender == KERNEL_SENDER => {
+                if flash_sectors.is_some() {
+                    crate::ufsd::slots_to_fastboot();
+                } else {
+                    println!("[blk] boot loader request: this run has no flash storage open: nothing to mark");
                 }
             }
             BLK_INFO => {

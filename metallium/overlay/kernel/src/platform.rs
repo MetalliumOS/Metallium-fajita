@@ -496,29 +496,23 @@ pub fn warm_reset() {
     psci_power(true);
 }
 
-/// "Restart into the boot loader" (the shell's Boot loader button, POWER op 2). The 6T's firmware does not take a software request for fastboot from here:
-/// the restart-reason cell in IMEM (0x146BF65C = 0x77665500) is ignored, PSCI SYSTEM_RESET2 has no vendor "bootloader" type (returns -1), and a write to
-/// the power chip's PON restart-reason register is blocked by the hardware (it crashes the phone into Qualcomm crash dump mode; tried 2026-12-08).
-/// When boot_a is LineageOS, `scripts/to-bootloader.sh` on the host resets it from crash dump, LineageOS comes up and `adb reboot bootloader` ends in fastboot.
-/// When boot_a is Metallium (the normal case during development), there is no LineageOS/ADB, so the phone counts down 5 s before crashing to give the user
-/// time to hold Vol Up + Power: `scripts/to-bootloader.sh` recognises the countdown line on ttyACM0 and prompts the user, then watches for fastboot.
+/// "Restart into the boot loader" (the shell's Boot loader button, POWER op 2, and the USB `bootloader` command). The 6T's firmware does not take a software request for fastboot from here:
+/// the restart-reason cell in IMEM (0x146BF65C = 0x77665500) is ignored, PSCI SYSTEM_RESET2 has no vendor "bootloader" type (returns -1), and a write to the power chip's PON restart-reason
+/// register is blocked by the hardware (it crashes the phone into Qualcomm crash dump mode; tried 2026-12-08). What works is the state the boot loader itself ends in when no slot will start:
+/// the block driver (which owns the flash) is asked, by a message from the kernel, to mark boot_a and boot_b unbootable in the partition table (`ufsd::slots_to_fastboot`); after 3 s (the
+/// write is a few milliseconds) the phone restarts and the boot loader, finding no slot to start, enters fastboot. `fastboot set_active a` (scripts/boot-ram.sh) undoes it.
+/// With no flash storage in the image (or `FAJITA_UFS_MARK` unset) the slots stay as they are and the restart is a normal one: then hold Vol Up + Power (see scripts/to-bootloader.sh).
 pub fn reboot_bootloader() {
-    for i in (1u32..=5).rev() {
-        crate::uart::panic_print(format_args!("[fajita] entering fastboot in {i}s — hold Vol Up + Power now"));
-        fbcon::flush();
-        // busy-wait ~1 s using CNTPCT_EL0 (19.2 MHz system counter)
-        let start: u64;
-        unsafe { core::arch::asm!("mrs {}, cntpct_el0", out(reg) start, options(nomem, nostack)) };
-        loop {
-            let now: u64;
-            unsafe { core::arch::asm!("mrs {}, cntpct_el0", out(reg) now, options(nomem, nostack)) };
-            if now.wrapping_sub(start) >= 19_200_000 { break; }
-        }
-    }
-    crate::uart::panic_print(format_args!("[fajita] stopping in crash dump mode (scripts/to-bootloader.sh takes the phone to fastboot from there)"));
+    const BLK_BOOTLOADER: u64 = 0xB007_0001;
+    let m = crate::ipc::Msg { sender: 0xFFFF, call: false, tag: 0, w: [BLK_BOOTLOADER, 0, 0] };
+    let sent = crate::ipc::send(0, crate::ipc::EP_BLK, m).is_ok();
+    crate::uart::panic_print(format_args!("[fajita] boot loader requested: block driver {}, restarting in 3 s", if sent { "asked to mark the slots" } else { "did not take the request" }));
     fbcon::flush();
-    timertest::crash_on_purpose();
-    warm_reset(); // (only if that did not stop it)
+    let start = counter();
+    while counter().wrapping_sub(start) < 3 * 19_200_000 {
+        core::hint::spin_loop();
+    }
+    psci_power(true);
 }
 
 /// # Safety

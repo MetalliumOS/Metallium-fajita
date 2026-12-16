@@ -493,6 +493,50 @@ fn mark_boot_successful() {
     }
 }
 
+/// "Restart into the boot loader" without the buttons: mark both boot slots as used up (unbootable, no tries left, not successful), the state the boot loader itself leaves them in after
+/// a slot failed to start every time; with no slot to start it enters fastboot on its own. `fastboot set_active a` (scripts/boot-ram.sh does it) makes slot A bootable again. Same checks and
+/// the same four ranges as `mark_boot_successful`; only with `FAJITA_UFS_MARK` set. True when both slots read back as unbootable from both tables.
+pub fn slots_to_fastboot() -> bool {
+    let Some(mut p) = load_gpt(1) else { println!("[ufsd] boot loader request: the primary partition table of LUN 4 is not valid: leaving it"); return false };
+    let Some(mut b) = load_gpt(u64_at(&p.hdr, 32)) else { println!("[ufsd] boot loader request: the backup partition table of LUN 4 is not valid: leaving it"); return false };
+    let (Some(a), Some(bb)) = (p.find("boot_a"), p.find("boot_b")) else { println!("[ufsd] boot loader request: no boot_a / boot_b"); return false };
+    if p.ent != b.ent || p.ent_lba == b.ent_lba || u64_at(&b.hdr, 32) != 1 || u64_at(&b.hdr, 24) != p.hdr_lba.max(u64_at(&p.hdr, 32)) {
+        println!("[ufsd] boot loader request: the two tables differ: leaving them");
+        return false;
+    }
+    if option_env!("FAJITA_UFS_MARK").is_none() {
+        println!("[ufsd] boot loader request: would mark boot_a and boot_b unbootable (FAJITA_UFS_MARK is not set: not writing)");
+        return false;
+    }
+    println!("[ufsd] boot loader request: boot_a {:#04x}, boot_b {:#04x} -> unbootable", p.flags(a), p.flags(bb));
+    let eb = ((p.n * p.size + 4095) / 4096) as u64;
+    allow(1, 4, b.ent_lba, b.ent_lba + eb - 1);
+    allow(2, 4, b.hdr_lba, b.hdr_lba);
+    allow(3, 4, p.ent_lba, p.ent_lba + eb - 1);
+    allow(4, 4, p.hdr_lba, p.hdr_lba);
+    for t in [&mut p, &mut b] {
+        for i in [a, bb] {
+            let f = &mut t.ent[i * t.size + 48 + 6];
+            *f = (*f & !0x78) | 0x80; // successful and the retry count cleared, unbootable set (priority and active as they were)
+        }
+    }
+    let ok = b.store() && p.store();
+    for i in 1..5 {
+        allow(i, 0, 1, 0);
+    }
+    let good = |t: &Gpt| [("boot_a"), ("boot_b")].iter().all(|n| t.find(n).map_or(false, |i| t.flags(i) & 0x80 != 0 && t.flags(i) & 0x78 == 0));
+    match load_gpt(1).zip(load_gpt(u64_at(&p.hdr, 32))) {
+        Some((p2, b2)) if ok && good(&p2) && good(&b2) => {
+            println!("[ufsd] boot loader request: both slots unbootable (read back from both tables): the next start ends in fastboot");
+            true
+        }
+        _ => {
+            println!("[ufsd] boot loader request: the write FAILED or did not read back (ok {ok}): the tables need a look");
+            false
+        }
+    }
+}
+
 /// WRITE(10) with FUA (the data is on the flash when the command is done, so a flush has nothing left to do).
 fn write10(lba: u64, count: u16) -> [u8; 10] {
     let mut cdb = [0u8; 10];

@@ -3,7 +3,8 @@
 # Brings the phone from Metallium back to the boot loader (fastboot), ready for scripts/boot-ram.sh, without touching the buttons.
 #
 # If boot_a is LineageOS: crash dump → Sahara RESET → LineageOS → `adb reboot bootloader`.
-# If boot_a is Metallium: sends the bootloader command (5-second countdown + crash), reads the
+# If boot_a is Metallium (a current image, built with FAJITA_UFS_MARK): `usb-cmd.sh bootloader` marks both slots unbootable and the phone restarts into fastboot at once.
+# Older Metallium images: sends the bootloader command (5-second countdown + crash), reads the
 #   dump log, fires Sahara RESET, and waits for fastboot. If the phone boots Metallium again
 #   instead of entering fastboot (healthy slot still has retry count > 0), the loop repeats:
 #   each crash+reset cycle decrements the boot-slot retry count by one and after a few cycles
