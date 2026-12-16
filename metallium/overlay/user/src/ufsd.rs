@@ -57,9 +57,17 @@ fn ticks_us() -> u64 {
     svc(CLOCK, 0, 0, 0, 0, 0)[0] / 1000
 }
 
-/// The only blocks that may be written: logical unit 0, blocks `WLO..=WHI` (set once by `open_region`; 1 and 0 until then, so nothing can be written).
-static WLO: AtomicU64 = AtomicU64::new(1);
-static WHI: AtomicU64 = AtomicU64::new(0);
+/// The only blocks that may be written: up to 5 ranges (logical unit, first block, last block), empty (last < first) until `open_region` / `mark_boot_successful` set them. Range 0 is the
+/// Metallium region in `userdata`; 1..=4 the blocks of the boot slot flags' partition tables (LUN 4: both headers and both entry arrays), allowed only while a flag write is under way.
+static GUARD: [[AtomicU64; 3]; 5] = [const { [AtomicU64::new(0), AtomicU64::new(1), AtomicU64::new(0)] }; 5];
+fn allow(i: usize, lun: u64, lo: u64, hi: u64) {
+    GUARD[i][0].store(lun, Ordering::Relaxed);
+    GUARD[i][1].store(lo, Ordering::Relaxed);
+    GUARD[i][2].store(hi, Ordering::Relaxed);
+}
+fn allowed(lun: u8, lba: u64, n: u64) -> bool {
+    n != 0 && GUARD.iter().any(|g| g[0].load(Ordering::Relaxed) == lun as u64 && lba >= g[1].load(Ordering::Relaxed) && lba + n - 1 <= g[2].load(Ordering::Relaxed))
+}
 
 #[derive(Debug)]
 enum Fail {
@@ -84,8 +92,7 @@ fn scsi_dir(lun: u8, cdb: &[u8], len: usize, write: bool) -> Result<(), Fail> {
         0x2A if write && len != 0 && len % 4096 == 0 && cdb.len() >= 10 => {
             let lba = u32::from_be_bytes([cdb[2], cdb[3], cdb[4], cdb[5]]) as u64;
             let n = u16::from_be_bytes([cdb[7], cdb[8]]) as u64;
-            let (lo, hi) = (WLO.load(Ordering::Relaxed), WHI.load(Ordering::Relaxed));
-            if lun != 0 || n == 0 || n * 4096 != len as u64 || lba < lo || lba + n - 1 > hi {
+            if n * 4096 != len as u64 || !allowed(lun, lba, n) {
                 return Err(Fail::Refused);
             }
         }
@@ -316,8 +323,7 @@ pub fn open_region(slot: u64) -> Option<u64> {
     if lo > u32::MAX as u64 || last > u32::MAX as u64 {
         return None;
     }
-    WLO.store(lo, Ordering::Relaxed);
-    WHI.store(last, Ordering::Relaxed);
+    allow(0, 0, lo, last);
     read_blocks(0, lo as u32, 1, 4096).ok()?;
     let mine = (0..16).all(|i| data8(i) == MAGIC[i]);
     if !mine {
@@ -345,7 +351,146 @@ pub fn open_region(slot: u64) -> Option<u64> {
     BASE.store(lo + 1, Ordering::Relaxed);
     NBLK.store(REGION_BLOCKS - 1, Ordering::Relaxed);
     println!("[ufsd] Metallium region: blocks {lo}..={last} of userdata ({} MiB), {}", REGION_BLOCKS * 4 / 1024, if mine { "found" } else { "made" });
+    mark_boot_successful();
     Some((REGION_BLOCKS - 1) * 8)
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut c = 0xFFFF_FFFFu32;
+    for &b in data {
+        c ^= b as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+        }
+    }
+    !c
+}
+
+/// `bytes` (whole blocks) from block `lba` of `lun` into a vector.
+fn read_vec(lun: u8, lba: u64, nblk: usize) -> Option<alloc::vec::Vec<u8>> {
+    if nblk == 0 || nblk * 4096 > DATA_MAX || !with_retry(|| read_blocks(lun, lba as u32, nblk as u16, 4096)) {
+        return None;
+    }
+    Some((0..nblk * 4096).map(data8).collect())
+}
+
+fn write_vec(lun: u8, lba: u64, bytes: &[u8]) -> bool {
+    for (i, b) in bytes.iter().enumerate() {
+        dma_w8(DATA + i, *b);
+    }
+    with_retry(|| scsi_dir(lun, &write10(lba, (bytes.len() / 4096) as u16), bytes.len(), true))
+}
+
+fn u32_at(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+}
+fn u64_at(b: &[u8], o: usize) -> u64 {
+    u32_at(b, o) as u64 | (u32_at(b, o + 4) as u64) << 32
+}
+
+/// One side of a GUID partition table on LUN 4: its header block and its array of entries.
+struct Gpt {
+    hdr_lba: u64,
+    hdr: alloc::vec::Vec<u8>,
+    ent_lba: u64,
+    ent: alloc::vec::Vec<u8>,
+    n: usize,
+    size: usize,
+}
+
+fn load_gpt(hdr_lba: u64) -> Option<Gpt> {
+    let hdr = read_vec(4, hdr_lba, 1)?;
+    if &hdr[0..8] != b"EFI PART" || u32_at(&hdr, 12) != 92 {
+        return None;
+    }
+    let mut h = hdr[..92].to_vec();
+    h[16..20].fill(0);
+    if crc32(&h) != u32_at(&hdr, 16) {
+        return None;
+    }
+    let (ent_lba, n, size) = (u64_at(&hdr, 72), u32_at(&hdr, 80) as usize, u32_at(&hdr, 84) as usize);
+    if size != 128 || n == 0 || n > 128 {
+        return None;
+    }
+    let blocks = (n * size + 4095) / 4096;
+    let mut ent = read_vec(4, ent_lba, blocks)?;
+    ent.truncate(n * size);
+    if crc32(&ent) != u32_at(&hdr, 88) {
+        return None;
+    }
+    Some(Gpt { hdr_lba, hdr, ent_lba, ent, n, size })
+}
+
+impl Gpt {
+    fn find(&self, name: &str) -> Option<usize> {
+        (0..self.n).find(|&i| {
+            let at = i * self.size;
+            let got: alloc::string::String = (0..36).map(|k| self.ent[at + 56 + 2 * k] as u16 | (self.ent[at + 57 + 2 * k] as u16) << 8).take_while(|&c| c != 0).map(|c| char::from_u32(c as u32).unwrap_or('?')).collect();
+            got == name
+        })
+    }
+    /// The slot flags: byte 6 of the 8-byte attributes (bits 48..63): priority 0..1, active 2, retries 3..5, successful 6, unbootable 7.
+    fn flags(&self, i: usize) -> u8 {
+        self.ent[i * self.size + 48 + 6]
+    }
+    /// Fix the checksums after a change to `ent` and put the whole table (entries, then header) on the flash.
+    fn store(&mut self) -> bool {
+        let crc = crc32(&self.ent);
+        self.hdr[88..92].copy_from_slice(&crc.to_le_bytes());
+        self.hdr[16..20].fill(0);
+        let hc = crc32(&self.hdr[..92]);
+        self.hdr[16..20].copy_from_slice(&hc.to_le_bytes());
+        let mut e = self.ent.clone();
+        e.resize((self.n * self.size + 4095) / 4096 * 4096, 0);
+        // (the padding after the entries was whatever it was: keep it)
+        let Some(old) = read_vec(4, self.ent_lba, e.len() / 4096) else { return false };
+        e[self.n * self.size..].copy_from_slice(&old[self.n * self.size..]);
+        write_vec(4, self.ent_lba, &e) && write_vec(4, self.hdr_lba, &self.hdr)
+    }
+}
+
+/// Mark the running boot slot (A: the one the flash script writes) as having booted successfully: the "successful" bit in its partition entry's attributes, in both copies of the partition
+/// table of LUN 4, checksums included; without it the boot loader counts down the slot's tries and ends in fastboot after about seven starts. Only when the slot is the active one, both
+/// tables are valid and agree, and the bit is not set yet. With `FAJITA_UFS_MARK` unset only reports. The only writes outside the Metallium region, and only to those four ranges.
+fn mark_boot_successful() {
+    let Some(mut p) = load_gpt(1) else { return println!("[ufsd] slot flags: the primary partition table of LUN 4 is not valid: leaving it") };
+    let Some(mut b) = load_gpt(u64_at(&p.hdr, 32)) else { return println!("[ufsd] slot flags: the backup partition table of LUN 4 is not valid: leaving it") };
+    let (Some(a), Some(bb)) = (p.find("boot_a"), p.find("boot_b")) else { return println!("[ufsd] slot flags: no boot_a / boot_b") };
+    println!("[ufsd] slot flags: boot_a {:#04x}, boot_b {:#04x} (active 0x04, successful 0x40, unbootable 0x80, retries 0x38, priority 0x03); backup table: boot_a {:#04x}", p.flags(a), p.flags(bb), b.find("boot_a").map_or(0xFF, |i| b.flags(i)));
+    if p.ent != b.ent || p.ent_lba == b.ent_lba || u64_at(&b.hdr, 32) != 1 || u64_at(&b.hdr, 24) != p.hdr_lba.max(u64_at(&p.hdr, 32)) {
+        return println!("[ufsd] slot flags: the two tables differ: leaving them");
+    }
+    let f = p.flags(a);
+    if f & 0x04 == 0 || f & 0x80 != 0 {
+        return println!("[ufsd] slot flags: boot_a is not the active, bootable slot: leaving it");
+    }
+    if f & 0x40 != 0 {
+        return println!("[ufsd] slot flags: boot_a is already marked successful");
+    }
+    if option_env!("FAJITA_UFS_MARK").is_none() {
+        return println!("[ufsd] slot flags: would set boot_a's successful bit (FAJITA_UFS_MARK is not set: not writing)");
+    }
+    // the four ranges, for the writes below only
+    let eb = ((p.n * p.size + 4095) / 4096) as u64;
+    allow(1, 4, b.ent_lba, b.ent_lba + eb - 1);
+    allow(2, 4, b.hdr_lba, b.hdr_lba);
+    allow(3, 4, p.ent_lba, p.ent_lba + eb - 1);
+    allow(4, 4, p.hdr_lba, p.hdr_lba);
+    for t in [&mut p, &mut b] {
+        t.ent[a * t.size + 48 + 6] |= 0x40;
+    }
+    // the backup first: if this is interrupted, the primary still has the old, valid table
+    let ok = b.store() && p.store();
+    for i in 1..5 {
+        allow(i, 0, 1, 0);
+    }
+    let again = load_gpt(1).zip(load_gpt(u64_at(&p.hdr, 32)));
+    match again {
+        Some((p2, b2)) if ok && p2.find("boot_a").map_or(false, |i| p2.flags(i) & 0x40 != 0) && b2.find("boot_a").map_or(false, |i| b2.flags(i) & 0x40 != 0) => {
+            println!("[ufsd] slot flags: boot_a marked successful (read back from both tables, checksums good)")
+        }
+        _ => println!("[ufsd] slot flags: the write FAILED or did not read back (ok {ok}): the tables need a look"),
+    }
 }
 
 /// WRITE(10) with FUA (the data is on the flash when the command is done, so a flush has nothing left to do).

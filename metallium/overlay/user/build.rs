@@ -26,7 +26,7 @@ fn main() {
         "FAJITA_MODEM_EXP",
         "FAJITA_MODEM_REPEAT",
         "FAJITA_MODEM_MBALOG",
-        "FAJITA_IPA_START", "FAJITA_UFS", "FAJITA_UFS_SURVEY",
+        "FAJITA_IPA_START", "FAJITA_UFS", "FAJITA_UFS_SURVEY", "FAJITA_UFS_MARK",
     ] {
         println!("cargo:rerun-if-env-changed={v}");
         if let Ok(val) = std::env::var(v) {
