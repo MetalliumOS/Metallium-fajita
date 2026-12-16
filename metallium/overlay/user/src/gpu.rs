@@ -1023,6 +1023,93 @@ impl Gpu3d {
         self.textured_mesh_3d(t, a6xx::Rect { x: 0, y: 0, w: dst.w, h: dst.h }, vpa, 6, s, filter, ident, blend)
     }
 
+    /// `src` blurred into `dst` (the same size) by about `blur` pixels (a Gaussian's sigma), all on the GPU with the linear filter: reduced by 2 until the blur is 1.5 to 3 texels, an even number of passes
+    /// that each sample half a texel off (a linear sample there is the mean of 2 x 2 texels, so each pass is a 2 x 2 box, and the passes add up to a Gaussian), and enlarged back. Works in
+    /// temporary pictures of the pool (given back at the end). `false` when the blur is under 3 pixels (nothing to gain: the caller blurs on the CPU), the pool is short or a draw was refused.
+    fn blur_image(&mut self, src: &Image, dst: &Image, blur: u32) -> bool {
+        if blur < 3 || src.w != dst.w || src.h != dst.h {
+            return false;
+        }
+        let mark = self.img_used;
+        let ok = self.blur_levels(src, dst, blur);
+        self.img_used = mark;
+        ok
+    }
+
+    fn blur_levels(&mut self, src: &Image, dst: &Image, blur: u32) -> bool {
+        let mut l = 0u32;
+        while l < 5 && (3u32 << (l + 1)) <= 2 * blur {
+            l += 1;
+        }
+        let dim = |v: u32, i: u32| ((v + (1 << i) - 1) >> i).max(1);
+        // the way down: level 0 is `src` itself
+        let mut down = [*src; 6];
+        for i in 1..=l as usize {
+            let Some(im) = self.image_new(dim(src.w, i as u32), dim(src.h, i as u32)) else { return false };
+            down[i] = im;
+            let s = down[i - 1];
+            if !self.image_draw(&s, (0.0, 0.0, s.w as f32, s.h as f32), &im, (0, 0, im.w, im.h), a6xx::Filter::Linear, a6xx::Blend::None) {
+                return false;
+            }
+        }
+        // the passes at the small size: sigma in texels is blur / 2^l, and each pass adds 1/4 to the variance
+        let (a, f) = (down[l as usize], (1u32 << l) as f32);
+        let sigma = blur as f32 / f;
+        let mut k = (4.0 * sigma * sigma + 0.5) as u32;
+        k = (k + 1) & !1;
+        let Some(b) = self.image_new(a.w, a.h) else { return false };
+        let (mut from, mut to) = (a, b);
+        for p in 0..k {
+            let sh = if p % 2 == 0 { 0.5 } else { -0.5 };
+            if !self.image_draw(&from, (sh, sh, from.w as f32, from.h as f32), &to, (0, 0, to.w, to.h), a6xx::Filter::Linear, a6xx::Blend::None) {
+                return false;
+            }
+            core::mem::swap(&mut from, &mut to);
+        }
+        // `from` holds the result (k is even: it is `a` again)
+        let mut cur = from;
+        for i in (0..l as usize).rev() {
+            let target = if i == 0 { *dst } else {
+                match self.image_new(down[i].w, down[i].h) {
+                    Some(im) => im,
+                    None => return false,
+                }
+            };
+            if !self.image_draw(&cur, (0.0, 0.0, cur.w as f32, cur.h as f32), &target, (0, 0, target.w, target.h), a6xx::Filter::Linear, a6xx::Blend::None) {
+                return false;
+            }
+            cur = target;
+        }
+        true
+    }
+
+    /// The rectangle `(x, y, w, h)` of display buffer `buffer` copied by the CPU into the top left of picture `img` (which must be at least that big), ready for the GPU.
+    fn display_to_image(&mut self, buffer: usize, (x, y, w, h): (usize, usize, usize, usize), img: &Image) -> bool {
+        let Some((_, base)) = self.display(buffer) else { return false };
+        if w == 0 || h == 0 || x + w > W || y + h > H || w > img.w as usize || h > img.h as usize {
+            return false;
+        }
+        for r in 0..h {
+            let src = base + ((y + r) * W + x) * 4;
+            metallium_driver_rt::dma::flush(src, w * 4);
+            // SAFETY: a row of the display buffer mapped in `init`, and a row of the picture (checked to fit) in the image pool; the two never overlap.
+            unsafe { core::ptr::copy_nonoverlapping(src as *const u32, self.image_px(img, 0, r as u32), w) };
+        }
+        self.image_clean(img);
+        true
+    }
+
+    /// The rectangle `sr` (texels) of picture `img` drawn onto the rectangle `dr` (pixels) of display buffer `buffer`, filtered by `filter`, combined by `blend`: the pictures' way back to the screen.
+    fn image_to_display(&mut self, buffer: usize, dr: (usize, usize, usize, usize), img: &Image, sr: (f32, f32, f32, f32), filter: a6xx::Filter, blend: a6xx::Blend) -> bool {
+        if dr.0 + dr.2 > W || dr.1 + dr.3 > H || dr.2 == 0 || dr.3 == 0 {
+            return false;
+        }
+        let (x0, y0, x1, y1) = (dr.0 as f32, dr.1 as f32, (dr.0 + dr.2) as f32, (dr.1 + dr.3) as f32);
+        let vpa = self.put_quad([(x0, y0, sr.0, sr.1), (x1, y0, sr.0 + sr.2, sr.1), (x1, y1, sr.0 + sr.2, sr.1 + sr.3), (x0, y1, sr.0, sr.1 + sr.3)]);
+        let src = self.image_source(img);
+        self.textured_mesh_rect_3d(buffer, vpa, 6, src, filter, blend)
+    }
+
     /// A fence: flush the GPU's caches, then write `value` at `iova` (inside the scratch page after the ring).
     fn fence(&mut self, iova: u64, value: u32) -> bool {
         let mut c = a6xx::CmdBuf::<8>::new();
@@ -1794,6 +1881,73 @@ pub fn gpu_driver() -> ! {
                 println!("[gpu3d] pictures {}", if ok && worst <= 6 && bad * 50 < d.w * d.h * 3 { "ok" } else { "DIFFERS from the wanted pixels" });
             }
             g.report("after the pictures");
+        }
+    }
+    // the GPU's blur: a region of the display buffer blurred by 24 px (a Gaussian's sigma) with the linear filter only, timed in parts and checked for what a blur must do
+    if option_env!("FAJITA_GPU3D_BLUR").is_some() {
+        if let Some(g) = g3d.as_mut() {
+            g.images_reset();
+            let (rw, rh) = (544usize, 384usize);
+            let pair = (g.image_new(rw as u32, rh as u32), g.image_new(rw as u32, rh as u32));
+            if let (Some(a), Some(out)) = pair {
+            // a picture on the display buffer: stripes (period 48 px, 60 levels of red), a ramp and a little noise
+            let src_px = |x: usize, y: usize| 0xFF00_0000u32 | ((((x * 160 / rw) + ((x / 24) % 2) * 60) & 0xFF) as u32) << 16 | ((y * 255 / rh) as u32) << 8 | (((x * 7 + y * 13 + (x ^ y)) & 0x3F) as u32 + 80);
+            let base = va(FB_VA);
+            for y in 0..rh {
+                for x in 0..rw {
+                    // SAFETY: inside the 1080x2340 display buffer mapped in `init`.
+                    unsafe { write_volatile((base + ((100 + y) * W + 100 + x) * 4) as *mut u32, src_px(x, y)) };
+                }
+            }
+            metallium_driver_rt::dma::clean(base + 100 * W * 4, rh * W * 4 + 100 * 4);
+            let mut ok = true;
+            let t0 = counter();
+            ok &= g.display_to_image(0, (100, 100, rw, rh), &a);
+            let t1 = counter();
+            let blurred = g.blur_image(&a, &out, 24);
+            let t2 = counter();
+            // (a second run: the first includes the pipeline's staging)
+            let blurred2 = g.blur_image(&a, &out, 24);
+            let t3 = counter();
+            ok &= g.image_to_display(0, (100, 700, rw, rh), &out, (0.0, 0.0, rw as f32, rh as f32), a6xx::Filter::Linear, a6xx::Blend::None);
+            let t4 = counter();
+            println!("[gpu3d] blur {rw}x{rh} by 24: copy in {} us, blur {} us (then again {} us), out to the display {} us ({})", (t1 - t0) / 19, (t2 - t1) / 19, (t3 - t2) / 19, (t4 - t3) / 19, if ok && blurred && blurred2 { "ok" } else { "refused" });
+            g.image_invalidate(&out);
+            // what a blur must do: keep the mean (over the middle, away from the edges), remove the stripes (contrast in the middle under 8), and the display shows the picture
+            let (mut mean_in, mut mean_out, mut n) = (0u64, 0u64, 0u64);
+            let (mut mn, mut mx) = (255u32, 0u32);
+            let mut disp_bad = 0u32;
+            for y in 96..rh as u32 - 96 {
+                for x in 96..rw as u32 - 96 {
+                    // SAFETY: inside the pictures / the display buffer.
+                    let (i, o) = unsafe { (read_volatile(g.image_px(&a, x, y)), read_volatile(g.image_px(&out, x, y))) };
+                    mean_in += (i >> 16 & 0xFF) as u64;
+                    mean_out += (o >> 16 & 0xFF) as u64;
+                    n += 1;
+                    if y == 190 && (250..298).contains(&x) {
+                        mn = mn.min(o >> 16 & 0xFF);
+                        mx = mx.max(o >> 16 & 0xFF);
+                    }
+                    let on_screen = unsafe { read_volatile((base + ((700 + y as usize) * W + 100 + x as usize) * 4) as *const u32) };
+                    disp_bad += (on_screen.abs_diff(o) > 0x010101) as u32;
+                }
+            }
+            let stripes_in = {
+                let (mut lo, mut hi) = (255u32, 0u32);
+                for x in 250..298u32 {
+                    // SAFETY: inside the picture.
+                    let r = unsafe { read_volatile(g.image_px(&a, x, 190)) } >> 16 & 0xFF;
+                    lo = lo.min(r);
+                    hi = hi.max(r);
+                }
+                hi - lo
+            };
+            g.report("after the blur");
+            println!("[gpu3d] blur check: mean red {} -> {} (middle), contrast along a row {} -> {}, {disp_bad} display pixels differ from the picture", mean_in / n, mean_out / n, stripes_in, mx - mn);
+            println!("[gpu3d] blur {}", if ok && blurred && blurred2 && (mean_in / n).abs_diff(mean_out / n) <= 6 && mx - mn <= 24 && stripes_in > 55 && disp_bad < 100 { "ok" } else { "DIFFERS from the wanted pixels" });
+            } else {
+                println!("[gpu3d] blur: the picture pool is too small");
+            }
         }
     }
     // the ring wraps: 300 small fills are more than twice the ring (8192 dwords; a list is about 60), and every one must complete
