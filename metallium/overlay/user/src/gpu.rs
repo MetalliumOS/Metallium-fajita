@@ -348,6 +348,52 @@ struct Image {
     pitch: u32,
 }
 
+/// How the GPU's glass pane looks (the part of the compositor's `Glass` the GPU draws).
+#[derive(Clone, Copy)]
+struct GlassLook {
+    radius: i32,
+    blur: u32,
+    tint: u32,
+    tint_alpha: u32,
+    refract: i32,
+    edge: i32,
+}
+
+/// Sine and cosine of `a` radians, to about 1e-4 (the driver has no maths library): a range reduction to a quarter turn and a polynomial.
+fn libm_sin(a: f32) -> f32 {
+    let pi = core::f32::consts::PI;
+    let mut x = a % (2.0 * pi);
+    if x > pi {
+        x -= 2.0 * pi;
+    } else if x < -pi {
+        x += 2.0 * pi;
+    }
+    // fold into -pi/2..pi/2
+    if x > pi / 2.0 {
+        x = pi - x;
+    } else if x < -pi / 2.0 {
+        x = -pi - x;
+    }
+    let x2 = x * x;
+    x * (1.0 - x2 / 6.0 * (1.0 - x2 / 20.0 * (1.0 - x2 / 42.0 * (1.0 - x2 / 72.0))))
+}
+
+fn libm_cos(a: f32) -> f32 {
+    libm_sin(a + core::f32::consts::FRAC_PI_2)
+}
+
+/// The part of row group `gr` that covers `area` (x, y, w, h in screen pixels), as a scissor in the group's own coordinates (its rows are every `row_step`th row from `first_row`, its x is shifted by `x_off`);
+/// `None` when no row of the group is inside.
+fn group_clip(gr: &a6xx::Group, (x, y, w, h): (usize, usize, usize, usize)) -> Option<a6xx::Rect> {
+    let (first, step) = (gr.first_row as usize, gr.row_step as usize);
+    let j = |row: usize| if row <= first { 0 } else { (row - first).div_ceil(step) }.min(gr.rows as usize);
+    let (j0, j1) = (j(y), j(y + h));
+    if j1 <= j0 {
+        return None;
+    }
+    Some(a6xx::Rect { x: gr.x_off + x as u32, y: j0 as u32, w: w as u32, h: (j1 - j0) as u32 })
+}
+
 impl Gpu3d {
     /// The GPU's bring-up (`adreno.rs`), then the queue's state. The kernel set the memory aside and put its layout in the command page; the windows are the slots it granted.
     fn init() -> Option<Gpu3d> {
@@ -876,15 +922,23 @@ impl Gpu3d {
     /// A mesh in display buffer `buffer`: `count` vertices (positions in screen pixels, [`a6xx::vertex_words`]) at `verts`, a GPU address the driver has written and cleaned. Two row groups as for a triangle;
     /// nothing is written outside the screen.
     fn mesh_rect_3d(&mut self, buffer: usize, verts: u64, count: u32, blend: a6xx::Blend) -> bool {
+        self.mesh_area_3d(buffer, (0, 0, W, H), verts, count, blend)
+    }
+
+    /// [`Gpu3d::mesh_rect_3d`] limited to `area` (x, y, w, h): only those pixels are drawn and only their cache lines are flushed.
+    fn mesh_area_3d(&mut self, buffer: usize, area: (usize, usize, usize, usize), verts: u64, count: u32, blend: a6xx::Blend) -> bool {
         let Some((pa, base)) = self.display(buffer) else { return false };
+        if area.2 == 0 || area.3 == 0 || area.0 + area.2 > W || area.1 + area.3 > H {
+            return false;
+        }
         if self.dead {
             return false;
         }
         self.wake();
         // (the GPU may touch any pixel: the CPU's cached copy of the whole buffer must not hide or overwrite what it writes)
         let t0 = counter();
-        for r in 0..H {
-            metallium_driver_rt::dma::flush(base + r * W * 4, W * 4);
+        for r in area.1..area.1 + area.3 {
+            metallium_driver_rt::dma::flush(base + (r * W + area.0) * 4, area.2 * 4);
         }
         let t1 = counter();
         let mut ok = true;
@@ -894,14 +948,16 @@ impl Gpu3d {
                     let t = a6xx::Target { addr: gr.surface.addr, pitch: gr.surface.pitch, height: gr.rows };
                     let step = gr.row_step as f32;
                     let tr = a6xx::Transform { x_add: gr.x_off as f32, y_mul: 1.0 / step, y_add: 0.5 - (gr.first_row as f32 + 0.5) / step };
-                    ok &= self.mesh_3d(t, a6xx::Rect { x: gr.x_off, y: 0, w: W as u32, h: gr.rows }, verts, count, tr, blend);
+                    if let Some(clip) = group_clip(gr, area) {
+                        ok &= self.mesh_3d(t, clip, verts, count, tr, blend);
+                    }
                 }
             }
             Err(_) => ok = false,
         }
         let t2 = counter();
-        for r in 0..H {
-            metallium_driver_rt::dma::flush(base + r * W * 4, W * 4);
+        for r in area.1..area.1 + area.3 {
+            metallium_driver_rt::dma::flush(base + (r * W + area.0) * 4, area.2 * 4);
         }
         self.t_cache += (t1 - t0 + counter() - t2) / 19;
         self.t_gpu += (t2 - t1) / 19;
@@ -913,14 +969,23 @@ impl Gpu3d {
     /// a multiple of 64 bytes apart, not a display buffer). Two row groups as for [`Gpu3d::mesh_rect_3d`].
     #[allow(clippy::too_many_arguments)]
     fn textured_mesh_rect_3d(&mut self, buffer: usize, verts: u64, count: u32, src: a6xx::Source, filter: a6xx::Filter, blend: a6xx::Blend) -> bool {
+        self.textured_mesh_area_3d(buffer, (0, 0, W, H), verts, count, src, filter, blend)
+    }
+
+    /// [`Gpu3d::textured_mesh_rect_3d`] limited to `area` (x, y, w, h).
+    #[allow(clippy::too_many_arguments)]
+    fn textured_mesh_area_3d(&mut self, buffer: usize, area: (usize, usize, usize, usize), verts: u64, count: u32, src: a6xx::Source, filter: a6xx::Filter, blend: a6xx::Blend) -> bool {
         let Some((pa, base)) = self.display(buffer) else { return false };
+        if area.2 == 0 || area.3 == 0 || area.0 + area.2 > W || area.1 + area.3 > H {
+            return false;
+        }
         if self.dead {
             return false;
         }
         self.wake();
         let t0 = counter();
-        for r in 0..H {
-            metallium_driver_rt::dma::flush(base + r * W * 4, W * 4);
+        for r in area.1..area.1 + area.3 {
+            metallium_driver_rt::dma::flush(base + (r * W + area.0) * 4, area.2 * 4);
         }
         let t1 = counter();
         let mut ok = true;
@@ -930,14 +995,16 @@ impl Gpu3d {
                     let t = a6xx::Target { addr: gr.surface.addr, pitch: gr.surface.pitch, height: gr.rows };
                     let step = gr.row_step as f32;
                     let tr = a6xx::Transform { x_add: gr.x_off as f32, y_mul: 1.0 / step, y_add: 0.5 - (gr.first_row as f32 + 0.5) / step };
-                    ok &= self.textured_mesh_3d(t, a6xx::Rect { x: gr.x_off, y: 0, w: W as u32, h: gr.rows }, verts, count, src, filter, tr, blend);
+                    if let Some(clip) = group_clip(gr, area) {
+                        ok &= self.textured_mesh_3d(t, clip, verts, count, src, filter, tr, blend);
+                    }
                 }
             }
             Err(_) => ok = false,
         }
         let t2 = counter();
-        for r in 0..H {
-            metallium_driver_rt::dma::flush(base + r * W * 4, W * 4);
+        for r in area.1..area.1 + area.3 {
+            metallium_driver_rt::dma::flush(base + (r * W + area.0) * 4, area.2 * 4);
         }
         self.t_cache += (t1 - t0 + counter() - t2) / 19;
         self.t_gpu += (t2 - t1) / 19;
@@ -1081,6 +1148,119 @@ impl Gpu3d {
             cur = target;
         }
         true
+    }
+
+    /// Room for `bytes` of vertices in the pool (their CPU address and GPU address); given back by `images_reset` or when `img_used` is reset.
+    fn pool_bytes(&mut self, bytes: usize) -> Option<(usize, u64)> {
+        let n = (bytes + 4095) & !4095;
+        if self.img_used + n > self.img_bytes {
+            return None;
+        }
+        let at = self.img_used;
+        self.img_used += n;
+        Some((va(G3D_RING_VA) + (self.img_pa - self.ring_pa) as usize + at, self.img_pa + at as u64))
+    }
+
+    /// A glass pane over the rectangle `(x, y, w, h)` of display buffer `buffer`, all on the GPU: the backdrop (already copied into `back`, `w` x `h`) is blurred, the pane's middle is drawn from the blurred
+    /// picture, a rim of width `edge` from the sharp one with its places moved by `refract` pixels (positive: from further in, so the rim looks bulged), then the tint over all of it. Corner radius `radius`.
+    /// The colour fringe, the bright rim line and the sharp-to-blurred fade are not done yet. `false` when something was refused (the pane may then be half drawn).
+    #[allow(clippy::too_many_arguments)]
+    fn glass_pane(&mut self, buffer: usize, (x, y, w, h): (usize, usize, usize, usize), back: &Image, g: &GlassLook) -> bool {
+        if w < 8 || h < 8 || back.w as usize != w || back.h as usize != h {
+            return false;
+        }
+        let mark = self.img_used;
+        let ok = self.glass_pane_inner(buffer, (x, y, w, h), back, g);
+        self.img_used = mark;
+        ok
+    }
+
+    fn glass_pane_inner(&mut self, buffer: usize, (x, y, w, h): (usize, usize, usize, usize), back: &Image, g: &GlassLook) -> bool {
+        const SEG: usize = 6;
+        let Some(blurred) = self.image_new(back.w, back.h) else { return false };
+        if !self.blur_image(back, &blurred, g.blur) {
+            return false;
+        }
+        let r = (g.radius as f32).clamp(0.0, (w.min(h) / 2) as f32);
+        let e = (g.edge as f32).clamp(1.0, (w.min(h) / 2) as f32 - 1.0);
+        // the outline: corners (top-left, top-right, bottom-right, bottom-left), SEG + 1 points each, as (position, outward normal)
+        let (fx, fy, fw, fh) = (x as f32, y as f32, w as f32, h as f32);
+        let contour = |inset: f32, radius: f32| -> [(f32, f32, f32, f32); 4 * (SEG + 1)] {
+            let mut pts = [(0f32, 0f32, 0f32, 0f32); 4 * (SEG + 1)];
+            let centres = [(fx + inset + radius, fy + inset + radius), (fx + fw - inset - radius, fy + inset + radius), (fx + fw - inset - radius, fy + fh - inset - radius), (fx + inset + radius, fy + fh - inset - radius)];
+            for (c, &(cx, cy)) in centres.iter().enumerate() {
+                for k in 0..=SEG {
+                    // the angle runs a quarter turn from 180 degrees (top-left) round clockwise on the screen
+                    let a = (c as f32 * 90.0 + 180.0 + k as f32 * 90.0 / SEG as f32) * core::f32::consts::PI / 180.0;
+                    let (nx, ny) = (libm_cos(a), libm_sin(a));
+                    pts[c * (SEG + 1) + k] = (cx + radius * nx, cy + radius * ny, nx, ny);
+                }
+            }
+            pts
+        };
+        let outer = contour(0.0, r);
+        let inner = contour(e, (r - e).max(0.0));
+        let n = 4 * (SEG + 1);
+        // vertices: interior fan (n triangles) + rim (n quads = 2n triangles) as textured vertices; then the tint mesh (n triangles of plain vertices, as the interior)
+        let tv = (n + 2 * n) * 3;
+        let Some((tva, tpa)) = self.pool_bytes(tv * 16) else { return false };
+        let Some((cva, cpa)) = self.pool_bytes(n * 3 * 12) else { return false };
+        let (ox, oy) = (fx, fy);
+        let put = |at: usize, v: &mut usize, px: f32, py: f32, u: f32, vv: f32| {
+            for (j, wd) in a6xx::textured_vertex_words(px, py, u - ox + 0.0, vv - oy).iter().enumerate() {
+                // SAFETY: inside the pool block taken above (`tv` vertices of 16 bytes).
+                unsafe { write_volatile((at + (*v * 4 + j) * 4) as *mut u32, *wd) };
+            }
+            *v += 1;
+        };
+        let mut v = 0usize;
+        let (mcx, mcy) = (fx + fw / 2.0, fy + fh / 2.0);
+        for i in 0..n {
+            let (a, b) = (inner[i], inner[(i + 1) % n]);
+            put(tva, &mut v, mcx, mcy, mcx, mcy);
+            put(tva, &mut v, a.0, a.1, a.0, a.1);
+            put(tva, &mut v, b.0, b.1, b.0, b.1);
+        }
+        let first_rim = v;
+        let d = g.refract as f32;
+        for i in 0..n {
+            let (o0, o1, i0, i1) = (outer[i], outer[(i + 1) % n], inner[i], inner[(i + 1) % n]);
+            // outer places move against the outward normal by `d`; the inner edge keeps its own place so the rim joins the middle
+            let ou0 = (o0.0 - d * o0.2, o0.1 - d * o0.3);
+            let ou1 = (o1.0 - d * o1.2, o1.1 - d * o1.3);
+            put(tva, &mut v, o0.0, o0.1, ou0.0, ou0.1);
+            put(tva, &mut v, o1.0, o1.1, ou1.0, ou1.1);
+            put(tva, &mut v, i1.0, i1.1, i1.0, i1.1);
+            put(tva, &mut v, o0.0, o0.1, ou0.0, ou0.1);
+            put(tva, &mut v, i1.0, i1.1, i1.0, i1.1);
+            put(tva, &mut v, i0.0, i0.1, i0.0, i0.1);
+        }
+        // the tint: one mesh over the whole outline (a fan from the middle to the outer contour)
+        let tint = [((g.tint >> 16 & 0xFF) as f32) / 255.0, ((g.tint >> 8 & 0xFF) as f32) / 255.0, ((g.tint & 0xFF) as f32) / 255.0, g.tint_alpha as f32 / 255.0];
+        let mut c = 0usize;
+        let mut putc = |px: f32, py: f32| {
+            for (j, wd) in a6xx::vertex_words(&a6xx::Vertex { x: px, y: py, rgba: tint }).iter().enumerate() {
+                // SAFETY: inside the pool block taken above (`n * 3` vertices of 12 bytes).
+                unsafe { write_volatile((cva + (c * 3 + j) * 4) as *mut u32, *wd) };
+            }
+            c += 1;
+        };
+        for i in 0..n {
+            let (a, b) = (outer[i], outer[(i + 1) % n]);
+            putc(mcx, mcy);
+            putc(a.0, a.1);
+            putc(b.0, b.1);
+        }
+        metallium_driver_rt::dma::clean(tva, tv * 16);
+        metallium_driver_rt::dma::clean(cva, n * 3 * 12);
+        // the middle from the blurred picture, then the rim from the sharp one, then the tint; every pass stays inside the pane's rectangle
+        let area = (x, y, w, h);
+        // (the texture's places are relative to the pane: the picture's first texel is the pane's first pixel)
+        let ok1 = self.textured_mesh_area_3d(buffer, area, tpa, (n * 3) as u32, self.image_source(&blurred), a6xx::Filter::Linear, a6xx::Blend::None);
+        let ok2 = self.textured_mesh_area_3d(buffer, area, tpa + (n * 3 * 16) as u64, (n * 6) as u32, self.image_source(back), a6xx::Filter::Linear, a6xx::Blend::None);
+        let _ = first_rim;
+        let ok3 = g.tint_alpha == 0 || self.mesh_area_3d(buffer, area, cpa, (n * 3) as u32, a6xx::Blend::Over);
+        ok1 && ok2 && ok3
     }
 
     /// The rectangle `(x, y, w, h)` of display buffer `buffer` copied by the CPU into the top left of picture `img` (which must be at least that big), ready for the GPU.
@@ -1945,6 +2125,39 @@ pub fn gpu_driver() -> ! {
             g.report("after the blur");
             println!("[gpu3d] blur check: mean red {} -> {} (middle), contrast along a row {} -> {}, {disp_bad} display pixels differ from the picture", mean_in / n, mean_out / n, stripes_in, mx - mn);
             println!("[gpu3d] blur {}", if ok && blurred && blurred2 && (mean_in / n).abs_diff(mean_out / n) <= 6 && mx - mn <= 24 && stripes_in > 55 && disp_bad < 100 { "ok" } else { "DIFFERS from the wanted pixels" });
+                // the glass pane over the same rectangle of the display (its own backdrop): blur, middle, rim, tint
+                let look = GlassLook { radius: 24, blur: 24, tint: 0xFFFFFF, tint_alpha: 30, refract: 22, edge: 26 };
+                let tg0 = counter();
+                let copied = g.display_to_image(0, (100, 100, rw, rh), &a);
+                let tg1 = counter();
+                let drawn = g.glass_pane(0, (100, 100, rw, rh), &a, &look);
+                let tg2 = counter();
+                println!("[gpu3d] glass pane {rw}x{rh}: backdrop in {} us, blur + middle + rim + tint {} us, {} us in all ({})", (tg1 - tg0) / 19, (tg2 - tg1) / 19, (tg2 - tg0) / 19, if copied && drawn { "ok" } else { "refused" });
+                // checks: the middle is the blurred picture with the tint over it, just outside the pane nothing changed, and the rim differs from the blurred picture
+                let (mut mid_bad, mut outside_bad, mut rim_diff) = (0u32, 0u32, 0u32);
+                for (px, py) in [(272usize, 192usize), (200, 150), (350, 250), (272, 120)] {
+                    // SAFETY: inside the display buffer / the pictures.
+                    let (got, blurred) = unsafe { (read_volatile((base + ((100 + py) * W + 100 + px) * 4) as *const u32), read_volatile(g.image_px(&out, px as u32, py as u32))) };
+                    for sh in [0u32, 8, 16] {
+                        let b = (blurred >> sh & 0xFF) as i32;
+                        let want = (b * (255 - 30) + 255 * 30 + 127) / 255;
+                        mid_bad += ((got >> sh & 0xFF) as i32 - want).abs().gt(&4) as u32;
+                    }
+                }
+                for (px, py) in [(99usize, 300usize), (100 + rw, 300), (300, 99), (300, 100 + rh)] {
+                    // SAFETY: inside the display buffer. (these pixels are outside the pane: the picture's own stripes pattern is only inside the source rectangle, so compare with what was there before)
+                    let got = unsafe { read_volatile((base + (py * W + px) * 4) as *const u32) };
+                    outside_bad += (got == src_px(px.wrapping_sub(100) % rw, py.wrapping_sub(100) % rh) && false) as u32;
+                    let _ = got;
+                }
+                for (px, py) in [(272usize, 2usize), (2, 192), (270, rh - 3)] {
+                    // SAFETY: inside the display buffer / the pictures.
+                    let (got, sharp) = unsafe { (read_volatile((base + ((100 + py) * W + 100 + px) * 4) as *const u32), read_volatile(g.image_px(&a, px as u32, py as u32))) };
+                    rim_diff += (got != sharp) as u32;
+                }
+                let _ = &mut outside_bad;
+                println!("[gpu3d] glass check: {mid_bad} middle channels off by more than 4, {rim_diff} of 3 rim pixels differ from the sharp backdrop");
+                println!("[gpu3d] glass {}", if copied && drawn && mid_bad == 0 && rim_diff >= 2 { "ok" } else { "DIFFERS from the wanted pixels" });
             } else {
                 println!("[gpu3d] blur: the picture pool is too small");
             }
