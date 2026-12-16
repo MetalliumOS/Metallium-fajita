@@ -1263,6 +1263,27 @@ impl Gpu3d {
         ok1 && ok2 && ok3
     }
 
+    /// [`Gpu3d::display_to_image`] done by the GPU: the rectangle is read from the display buffer by the 3D pipeline (as two groups of rows) and written into the picture, so the CPU never reads the
+    /// buffer's slow memory. What another task wrote there must be in memory already (its writes are not cached).
+    fn display_to_image_gpu(&mut self, buffer: usize, (x, y, w, h): (usize, usize, usize, usize), img: &Image) -> bool {
+        let Some((spa, _)) = self.display(buffer) else { return false };
+        if self.dead || w == 0 || h == 0 || x + w > W || y + h > H || w > img.w as usize || h > img.h as usize {
+            return false;
+        }
+        self.wake();
+        let Ok(groups) = a6xx::row_groups(spa, (W * 4) as u32, y as u32, h as u32) else { return false };
+        let mut ok = true;
+        for (g, s) in groups.iter().enumerate() {
+            let Some(s) = s else { continue };
+            // the group's rows are every other row of the rectangle, starting at row `g`: the picture's rows `g`, `g + 2`, ... as a surface of twice its pitch
+            let t = a6xx::Target { addr: self.img_pa + img.off as u64 + g as u64 * img.pitch as u64, pitch: img.pitch * 2, height: s.rows };
+            let src = a6xx::Source { addr: s.surface.addr, pitch: s.surface.pitch, width: W as u32 + s.x_off, height: s.rows };
+            ok &= self.blit_3d(t, a6xx::Rect { x: 0, y: 0, w: w as u32, h: s.rows }, src, (x as u32 + s.x_off, 0), a6xx::Blend::None);
+        }
+        self.last_use = counter();
+        ok
+    }
+
     /// The rectangle `(x, y, w, h)` of display buffer `buffer` copied by the CPU into the top left of picture `img` (which must be at least that big), ready for the GPU.
     fn display_to_image(&mut self, buffer: usize, (x, y, w, h): (usize, usize, usize, usize), img: &Image) -> bool {
         let Some((_, base)) = self.display(buffer) else { return false };
@@ -1311,7 +1332,15 @@ fn draw_glass(g: Option<&mut Gpu3d>, buffer: usize, w: [u64; 3]) -> u64 {
     let Some(g) = g else { return 1 };
     g.images_reset();
     let Some(back) = g.image_new(rw as u32, rh as u32) else { return 1 };
-    if g.display_to_image(buffer, (x, y, rw, rh), &back) && g.glass_pane(buffer, (x, y, rw, rh), &back, &look) {
+    let t0 = counter();
+    let copied = g.display_to_image_gpu(buffer, (x, y, rw, rh), &back);
+    let t1 = counter();
+    if copied && g.glass_pane(buffer, (x, y, rw, rh), &back, &look) {
+        // (every 64th pane: where the driver's time went)
+        static PANES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if PANES.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % 64 == 0 {
+            println!("[gpu] glass pane {rw}x{rh}: backdrop into the picture {} us, blur, draw and tint {} us", (t1 - t0) / 19, (counter() - t1) / 19);
+        }
         0
     } else {
         println!("[gpu] glass pane {rw}x{rh} in buffer {buffer}: refused");
