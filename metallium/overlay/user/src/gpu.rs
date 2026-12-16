@@ -338,10 +338,13 @@ struct Gpu3d {
     img_bytes: usize,
     img_used: usize,
     blur_us: u32,
-    /// The kept layer picture (a finished window), at the start of the pool, and where on the screen its top left was: `images_reset` leaves it.
-    layer: Option<(Image, (u32, u32))>,
+    /// The kept pictures (finished windows), at the start of the pool in the order they were made: `images_reset` leaves them.
+    layers: [Option<Image>; LAYER_SLOTS],
     img_base: usize,
 }
+
+/// How many finished pictures the GPU keeps at once (`GPU_LAYER` slots).
+const LAYER_SLOTS: usize = 6;
 
 /// A picture in the image pool: `pitch` bytes a row (a multiple of 64, what the GPU's textures and targets need), 4 bytes a pixel, in memory the GPU and this driver both reach.
 #[derive(Clone, Copy)]
@@ -435,7 +438,7 @@ impl Gpu3d {
             }
         };
         println!("[gpu3d] the Adreno is up after {} ms: ring {mem_pa:#x}, write pointer {}", (counter() - start) / 19_200, g.wptr);
-        Some(Gpu3d { dead: false, last: [0; 512], last_n: 0, fb: [cmd32(G3D_INFO + 16) as u64, cmd32(G3D_INFO + 20) as u64], seq: 0, high: true, last_use: counter(), switches: 0, t_cache: 0, t_gpu: 0, staged: false, ring_pa: mem_pa, wptr: g.wptr, size: cmd32(G3D_INFO + 12), img_pa: mem_pa + cmd32(G3D_INFO + 40) as u64, img_bytes: cmd32(G3D_INFO + 44) as usize, img_used: 0, blur_us: 0, layer: None, img_base: 0 })
+        Some(Gpu3d { dead: false, last: [0; 512], last_n: 0, fb: [cmd32(G3D_INFO + 16) as u64, cmd32(G3D_INFO + 20) as u64], seq: 0, high: true, last_use: counter(), switches: 0, t_cache: 0, t_gpu: 0, staged: false, ring_pa: mem_pa, wptr: g.wptr, size: cmd32(G3D_INFO + 12), img_pa: mem_pa + cmd32(G3D_INFO + 40) as u64, img_bytes: cmd32(G3D_INFO + 44) as usize, img_used: 0, blur_us: 0, layers: [None; LAYER_SLOTS], img_base: 0 })
     }
 
     /// Ask the GMU for performance level `index` (`a6xx_gmu_set_freq`, legacy GMU: the DCVS words, then the out-of-band request bit 23, acknowledged in bit 31 of the interrupt
@@ -1327,33 +1330,48 @@ impl Gpu3d {
     }
 }
 
-/// `GPU_LAYER` (`proto::gpu`): sub-op 0 keeps the rectangle `(x, y, w, h)` of the buffer as the layer picture (replacing the one kept), sub-op 1 draws the part `(x, y, w, h)` of it (screen coordinates, inside what was
-/// kept) onto the buffer. Replies as [`draw_glass`].
+/// `GPU_LAYER` (`proto::gpu`): the GPU keeps finished pictures in numbered slots. Sub-op 0 keeps the rectangle `(x, y, w, h)` of the buffer in slot `slot` (replacing what it held); sub-op 1 draws the rectangle
+/// of slot `slot`'s picture whose top left is `(sx, sy)` (picture coordinates) onto the buffer at `(x, y)`, `w` x `h`. Replies as [`draw_glass`], and 3 when keeping a picture of another size made the GPU drop
+/// every picture it kept (the one just made stays): the client keeps them all again as it needs them.
 fn draw_layer(g: Option<&mut Gpu3d>, buffer: usize, w: [u64; 3]) -> u64 {
     let (x, y, rw, rh) = (w[1] as usize & 0xffff, (w[1] >> 16) as usize & 0xffff, (w[1] >> 32) as usize & 0xffff, (w[1] >> 48) as usize);
-    let sub = (w[0] >> 16) & 0xFF;
-    if rw == 0 || rh == 0 || x + rw > W || y + rh > H || sub > 1 || (sub == 0 && rw * rh > 2_700_000) {
+    let (sub, slot) = ((w[0] >> 16) & 0xFF, ((w[0] >> 24) & 0xFF) as usize);
+    if rw == 0 || rh == 0 || x + rw > W || y + rh > H || sub > 1 || slot >= LAYER_SLOTS || (sub == 0 && rw * rh > 2_700_000) {
         return 2;
     }
     let Some(g) = g else { return 1 };
     if sub == 0 {
-        g.layer = None;
-        g.img_base = 0;
-        g.img_used = 0;
-        let Some(img) = g.image_new(rw as u32, rh as u32) else { return 1 };
+        // (the same size as before: the memory is reused; another size: the pictures are kept from the start of the pool in the order they come, so all of them go)
+        let same = g.layers[slot].filter(|i| i.w as usize == rw && i.h as usize == rh);
+        let mut lost_others = false;
+        let img = match same {
+            Some(i) => i,
+            None => {
+                if g.layers[slot].is_some() {
+                    lost_others = g.layers.iter().enumerate().any(|(k, l)| k != slot && l.is_some());
+                    g.layers = [None; LAYER_SLOTS];
+                    g.img_base = 0;
+                }
+                g.img_used = g.img_base;
+                let Some(i) = g.image_new(rw as u32, rh as u32) else { return 1 };
+                g.img_base = g.img_used;
+                i
+            }
+        };
+        g.img_used = g.img_base;
         if !g.display_to_image_gpu(buffer, (x, y, rw, rh), &img) {
+            g.layers[slot] = None;
             return 1;
         }
-        g.img_base = g.img_used;
-        g.layer = Some((img, (x as u32, y as u32)));
-        0
+        g.layers[slot] = Some(img);
+        if lost_others { 3 } else { 0 }
     } else {
-        let Some((img, (ox, oy))) = g.layer else { return 1 };
-        if x < ox as usize || y < oy as usize || x + rw > ox as usize + img.w as usize || y + rh > oy as usize + img.h as usize {
+        let Some(img) = g.layers[slot] else { return 1 };
+        let (sx, sy) = (w[2] as usize & 0xffff, (w[2] >> 16) as usize & 0xffff);
+        if sx + rw > img.w as usize || sy + rh > img.h as usize {
             return 2;
         }
-        let sr = ((x - ox as usize) as f32, (y - oy as usize) as f32, rw as f32, rh as f32);
-        if g.image_to_display(buffer, (x, y, rw, rh), &img, sr, a6xx::Filter::Linear, a6xx::Blend::None) {
+        if g.image_to_display(buffer, (x, y, rw, rh), &img, (sx as f32, sy as f32, rw as f32, rh as f32), a6xx::Filter::Linear, a6xx::Blend::None) {
             0
         } else {
             1
