@@ -29,8 +29,8 @@ pub const UCODE_PAGES: usize = 10;
 pub const HFI_PAGES: usize = 4;
 pub const LOG_PAGES: usize = 1;
 pub const DEBUG_PAGES: usize = 7;
-/// Pictures the display driver makes for the GPU to draw into and read (blur and glass work on them): 24 MiB after everything else (a pane of 1.5 million pixels needs about 16), in rows of a multiple of 64 bytes.
-pub const IMAGE_PAGES: usize = 6144;
+/// Pictures the display driver makes for the GPU to draw into and read (blur and glass work on them): 32 MiB after everything else (a pane of 2.5 million pixels, the screen under the status bar, needs about 27), in rows of a multiple of 64 bytes.
+pub const IMAGE_PAGES: usize = 8192;
 pub const SCRATCH_AT: usize = RING_PAGES;
 pub const SURFACE_AT: usize = SCRATCH_AT + 1;
 pub const UCODE_AT: usize = SURFACE_AT + SURFACE_PAGES;
@@ -167,7 +167,7 @@ pub fn iommu_setup(device: u64, op: u64) -> i64 {
             n += 1;
             // (every 2 MiB block of the memory: the images make it more than one)
             let mut a = pa;
-            while a < pa + TOTAL_PAGES * 4096 && n < 20 {
+            while a < pa + TOTAL_PAGES * 4096 && n < 28 {
                 blocks[n] = a;
                 n += 1;
                 a += 2 << 20;

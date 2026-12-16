@@ -1325,7 +1325,7 @@ impl Gpu3d {
 fn draw_glass(g: Option<&mut Gpu3d>, buffer: usize, w: [u64; 3]) -> u64 {
     let (x, y, rw, rh) = (w[1] as usize & 0xffff, (w[1] >> 16) as usize & 0xffff, (w[1] >> 32) as usize & 0xffff, (w[1] >> 48) as usize);
     let blur = (w[0] >> 16) as u32 & 0xFF;
-    if rw < 8 || rh < 8 || x + rw > W || y + rh > H || rw * rh > 1_700_000 || blur < 3 {
+    if rw < 8 || rh < 8 || x + rw > W || y + rh > H || rw * rh > 2_700_000 || blur < 3 {
         return 2;
     }
     let look = GlassLook { radius: (w[0] >> 24) as i32 & 0xFF, blur, tint: w[2] as u32 & 0xFF_FFFF, tint_alpha: (w[2] >> 24) as u32 & 0xFF, refract: (w[2] >> 32) as u8 as i8 as i32, edge: (w[2] >> 40) as i32 & 0xFF };
