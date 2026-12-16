@@ -29,8 +29,8 @@ pub const UCODE_PAGES: usize = 10;
 pub const HFI_PAGES: usize = 4;
 pub const LOG_PAGES: usize = 1;
 pub const DEBUG_PAGES: usize = 7;
-/// Pictures the display driver makes for the GPU to draw into and read (blur and glass work on them): 4 MiB after everything else, in blocks of 64-byte-aligned rows.
-pub const IMAGE_PAGES: usize = 1024;
+/// Pictures the display driver makes for the GPU to draw into and read (blur and glass work on them): 24 MiB after everything else (a pane of 1.5 million pixels needs about 16), in rows of a multiple of 64 bytes.
+pub const IMAGE_PAGES: usize = 6144;
 pub const SCRATCH_AT: usize = RING_PAGES;
 pub const SURFACE_AT: usize = SCRATCH_AT + 1;
 pub const UCODE_AT: usize = SURFACE_AT + SURFACE_PAGES;
@@ -161,13 +161,13 @@ pub fn iommu_setup(device: u64, op: u64) -> i64 {
         0 => smmu_bank(3, &[(3, 4), (4, 5)], &[pa + GMU_AT * 4096, pa + DEBUG_AT * 4096]),
         1 => {
             // blocks: the ring and everything after it (to the end), then the display's buffers 2 MiB at a time and their last byte
-            let mut blocks = [0usize; 32];
+            let mut blocks = [0usize; 64];
             let mut n = 0;
             blocks[n] = pa + UCODE_AT * 4096;
             n += 1;
             // (every 2 MiB block of the memory: the images make it more than one)
             let mut a = pa;
-            while a < pa + TOTAL_PAGES * 4096 && n < 8 {
+            while a < pa + TOTAL_PAGES * 4096 && n < 20 {
                 blocks[n] = a;
                 n += 1;
                 a += 2 << 20;
