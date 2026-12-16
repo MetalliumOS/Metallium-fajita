@@ -29,8 +29,8 @@ pub const UCODE_PAGES: usize = 10;
 pub const HFI_PAGES: usize = 4;
 pub const LOG_PAGES: usize = 1;
 pub const DEBUG_PAGES: usize = 7;
-/// Pictures the display driver makes for the GPU to draw into and read (blur and glass work on them): 32 MiB after everything else (a pane of 2.5 million pixels, the screen under the status bar, needs about 27), in rows of a multiple of 64 bytes.
-pub const IMAGE_PAGES: usize = 8192;
+/// Pictures the display driver makes for the GPU to draw into and read (blur and glass work on them): 40 MiB after everything else (a pane of 2.5 million pixels, the screen under the status bar, needs about 27, and a kept layer picture of that size another 10), in rows of a multiple of 64 bytes.
+pub const IMAGE_PAGES: usize = 10240;
 pub const SCRATCH_AT: usize = RING_PAGES;
 pub const SURFACE_AT: usize = SCRATCH_AT + 1;
 pub const UCODE_AT: usize = SURFACE_AT + SURFACE_PAGES;

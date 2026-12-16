@@ -337,6 +337,10 @@ struct Gpu3d {
     img_pa: u64,
     img_bytes: usize,
     img_used: usize,
+    blur_us: u32,
+    /// The kept layer picture (a finished window), at the start of the pool, and where on the screen its top left was: `images_reset` leaves it.
+    layer: Option<(Image, (u32, u32))>,
+    img_base: usize,
 }
 
 /// A picture in the image pool: `pitch` bytes a row (a multiple of 64, what the GPU's textures and targets need), 4 bytes a pixel, in memory the GPU and this driver both reach.
@@ -431,7 +435,7 @@ impl Gpu3d {
             }
         };
         println!("[gpu3d] the Adreno is up after {} ms: ring {mem_pa:#x}, write pointer {}", (counter() - start) / 19_200, g.wptr);
-        Some(Gpu3d { dead: false, last: [0; 512], last_n: 0, fb: [cmd32(G3D_INFO + 16) as u64, cmd32(G3D_INFO + 20) as u64], seq: 0, high: true, last_use: counter(), switches: 0, t_cache: 0, t_gpu: 0, staged: false, ring_pa: mem_pa, wptr: g.wptr, size: cmd32(G3D_INFO + 12), img_pa: mem_pa + cmd32(G3D_INFO + 40) as u64, img_bytes: cmd32(G3D_INFO + 44) as usize, img_used: 0 })
+        Some(Gpu3d { dead: false, last: [0; 512], last_n: 0, fb: [cmd32(G3D_INFO + 16) as u64, cmd32(G3D_INFO + 20) as u64], seq: 0, high: true, last_use: counter(), switches: 0, t_cache: 0, t_gpu: 0, staged: false, ring_pa: mem_pa, wptr: g.wptr, size: cmd32(G3D_INFO + 12), img_pa: mem_pa + cmd32(G3D_INFO + 40) as u64, img_bytes: cmd32(G3D_INFO + 44) as usize, img_used: 0, blur_us: 0, layer: None, img_base: 0 })
     }
 
     /// Ask the GMU for performance level `index` (`a6xx_gmu_set_freq`, legacy GMU: the DCVS words, then the out-of-band request bit 23, acknowledged in bit 31 of the interrupt
@@ -1035,7 +1039,7 @@ impl Gpu3d {
 
     /// Every picture is given back (their memory is simply reused).
     fn images_reset(&mut self) {
-        self.img_used = 0;
+        self.img_used = self.img_base;
     }
 
     /// The CPU wrote the picture: push it out of the CPU's caches so that the GPU reads it.
@@ -1178,9 +1182,11 @@ impl Gpu3d {
     fn glass_pane_inner(&mut self, buffer: usize, (x, y, w, h): (usize, usize, usize, usize), back: &Image, g: &GlassLook) -> bool {
         const SEG: usize = 6;
         let Some(blurred) = self.image_new(back.w, back.h) else { return false };
+        let tb = counter();
         if !self.blur_image(back, &blurred, g.blur) {
             return false;
         }
+        self.blur_us = ((counter() - tb) / 19) as u32;
         let r = (g.radius as f32).clamp(0.0, (w.min(h) / 2) as f32);
         let e = (g.edge as f32).clamp(1.0, (w.min(h) / 2) as f32 - 1.0);
         // the outline: corners (top-left, top-right, bottom-right, bottom-left), SEG + 1 points each, as (position, outward normal)
@@ -1321,6 +1327,40 @@ impl Gpu3d {
     }
 }
 
+/// `GPU_LAYER` (`proto::gpu`): sub-op 0 keeps the rectangle `(x, y, w, h)` of the buffer as the layer picture (replacing the one kept), sub-op 1 draws the part `(x, y, w, h)` of it (screen coordinates, inside what was
+/// kept) onto the buffer. Replies as [`draw_glass`].
+fn draw_layer(g: Option<&mut Gpu3d>, buffer: usize, w: [u64; 3]) -> u64 {
+    let (x, y, rw, rh) = (w[1] as usize & 0xffff, (w[1] >> 16) as usize & 0xffff, (w[1] >> 32) as usize & 0xffff, (w[1] >> 48) as usize);
+    let sub = (w[0] >> 16) & 0xFF;
+    if rw == 0 || rh == 0 || x + rw > W || y + rh > H || sub > 1 || (sub == 0 && rw * rh > 2_700_000) {
+        return 2;
+    }
+    let Some(g) = g else { return 1 };
+    if sub == 0 {
+        g.layer = None;
+        g.img_base = 0;
+        g.img_used = 0;
+        let Some(img) = g.image_new(rw as u32, rh as u32) else { return 1 };
+        if !g.display_to_image_gpu(buffer, (x, y, rw, rh), &img) {
+            return 1;
+        }
+        g.img_base = g.img_used;
+        g.layer = Some((img, (x as u32, y as u32)));
+        0
+    } else {
+        let Some((img, (ox, oy))) = g.layer else { return 1 };
+        if x < ox as usize || y < oy as usize || x + rw > ox as usize + img.w as usize || y + rh > oy as usize + img.h as usize {
+            return 2;
+        }
+        let sr = ((x - ox as usize) as f32, (y - oy as usize) as f32, rw as f32, rh as f32);
+        if g.image_to_display(buffer, (x, y, rw, rh), &img, sr, a6xx::Filter::Linear, a6xx::Blend::None) {
+            0
+        } else {
+            1
+        }
+    }
+}
+
 /// `GPU_GLASS` (`proto::gpu`): the rectangle's pixels are the backdrop; the pane is drawn over them. Returns the reply code as [`draw_3d`] does.
 fn draw_glass(g: Option<&mut Gpu3d>, buffer: usize, w: [u64; 3]) -> u64 {
     let (x, y, rw, rh) = (w[1] as usize & 0xffff, (w[1] >> 16) as usize & 0xffff, (w[1] >> 32) as usize & 0xffff, (w[1] >> 48) as usize);
@@ -1339,7 +1379,7 @@ fn draw_glass(g: Option<&mut Gpu3d>, buffer: usize, w: [u64; 3]) -> u64 {
         // (every 64th pane: where the driver's time went)
         static PANES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
         if PANES.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % 64 == 0 {
-            println!("[gpu] glass pane {rw}x{rh}: backdrop into the picture {} us, blur, draw and tint {} us", (t1 - t0) / 19, (counter() - t1) / 19);
+            println!("[gpu] glass pane {rw}x{rh}: backdrop into the picture {} us, blur {} us, all {} us", (t1 - t0) / 19, g.blur_us, (counter() - t1) / 19);
         }
         0
     } else {
@@ -2393,6 +2433,9 @@ pub fn gpu_driver() -> ! {
             }
             GPU_GLASS => {
                 reply([draw_glass(g3d.as_mut(), buffer, m.w), 0, 0]);
+            }
+            GPU_LAYER => {
+                reply([draw_layer(g3d.as_mut(), buffer, m.w), 0, 0]);
             }
             GPU_BLEND_FILL | GPU_BLIT | GPU_TRIANGLE => {
                 let r = draw_3d(g3d.as_mut(), op, buffer, bound.iter().any(|b| b.0 as u64 == m.sender), m.w);
