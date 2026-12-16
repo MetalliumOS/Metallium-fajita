@@ -979,7 +979,7 @@ fn gpu3d() {
     set(OBJ_GPU_PDCSEQ, ObjKind::Mmio, 0x0B48_0000, 1, 0);
     set(OBJ_GPU3D_RING, ObjKind::Dma, pa, gpu_sec::TOTAL_PAGES, 0);
     use gpu_sec::*;
-    let words = [GPU3D_MAGIC, pa as u32, 0, (RING_BYTES / 4) as u32, fb0 as u32, twin as u32, (UCODE_AT * 4096) as u32, (UCODE_PAGES * 4096) as u32, (GMU_AT * 4096) as u32, (DEBUG_AT * 4096) as u32];
+    let words = [GPU3D_MAGIC, pa as u32, 0, (RING_BYTES / 4) as u32, fb0 as u32, twin as u32, (UCODE_AT * 4096) as u32, (UCODE_PAGES * 4096) as u32, (GMU_AT * 4096) as u32, (DEBUG_AT * 4096) as u32, (IMAGE_AT * 4096) as u32, (IMAGE_PAGES * 4096) as u32];
     for (i, v) in words.iter().enumerate() {
         // SAFETY: the display driver's command page (a RAM frame the kernel allocated in `display`); the words lie at `GPU3D_INFO`.. inside it.
         unsafe { core::ptr::write_volatile((crate::frame::phys::va(cmd) + GPU3D_INFO + 4 * i) as *mut u32, *v) };

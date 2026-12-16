@@ -333,6 +333,19 @@ struct Gpu3d {
     wptr: u32,
     /// The shaders and the border-colour page are in the scratch page.
     staged: bool,
+    /// The pictures the GPU draws into and reads (the kernel's image pool after the GPU's other memory): its physical address, bytes, and how much of it is handed out.
+    img_pa: u64,
+    img_bytes: usize,
+    img_used: usize,
+}
+
+/// A picture in the image pool: `pitch` bytes a row (a multiple of 64, what the GPU's textures and targets need), 4 bytes a pixel, in memory the GPU and this driver both reach.
+#[derive(Clone, Copy)]
+struct Image {
+    off: usize,
+    w: u32,
+    h: u32,
+    pitch: u32,
 }
 
 impl Gpu3d {
@@ -372,7 +385,7 @@ impl Gpu3d {
             }
         };
         println!("[gpu3d] the Adreno is up after {} ms: ring {mem_pa:#x}, write pointer {}", (counter() - start) / 19_200, g.wptr);
-        Some(Gpu3d { dead: false, last: [0; 512], last_n: 0, fb: [cmd32(G3D_INFO + 16) as u64, cmd32(G3D_INFO + 20) as u64], seq: 0, high: true, last_use: counter(), switches: 0, t_cache: 0, t_gpu: 0, staged: false, ring_pa: mem_pa, wptr: g.wptr, size: cmd32(G3D_INFO + 12) })
+        Some(Gpu3d { dead: false, last: [0; 512], last_n: 0, fb: [cmd32(G3D_INFO + 16) as u64, cmd32(G3D_INFO + 20) as u64], seq: 0, high: true, last_use: counter(), switches: 0, t_cache: 0, t_gpu: 0, staged: false, ring_pa: mem_pa, wptr: g.wptr, size: cmd32(G3D_INFO + 12), img_pa: mem_pa + cmd32(G3D_INFO + 40) as u64, img_bytes: cmd32(G3D_INFO + 44) as usize, img_used: 0 })
     }
 
     /// Ask the GMU for performance level `index` (`a6xx_gmu_set_freq`, legacy GMU: the DCVS words, then the out-of-band request bit 23, acknowledged in bit 31 of the interrupt
@@ -930,6 +943,84 @@ impl Gpu3d {
         self.t_gpu += (t2 - t1) / 19;
         self.last_use = counter();
         ok
+    }
+
+    // ---- pictures ----
+
+    fn img_va(&self, i: &Image) -> usize {
+        va(G3D_RING_VA) + (self.img_pa - self.ring_pa) as usize + i.off
+    }
+
+    /// A new picture of `w` x `h` pixels (contents undefined), or `None` when the pool is used up.
+    fn image_new(&mut self, w: u32, h: u32) -> Option<Image> {
+        if w == 0 || h == 0 || w > 4096 || h > 4096 {
+            return None;
+        }
+        let pitch = (w * 4 + 63) & !63;
+        let bytes = (pitch as usize * h as usize + 4095) & !4095;
+        if self.img_used + bytes > self.img_bytes {
+            return None;
+        }
+        let i = Image { off: self.img_used, w, h, pitch };
+        self.img_used += bytes;
+        Some(i)
+    }
+
+    /// Every picture is given back (their memory is simply reused).
+    fn images_reset(&mut self) {
+        self.img_used = 0;
+    }
+
+    /// The CPU wrote the picture: push it out of the CPU's caches so that the GPU reads it.
+    fn image_clean(&self, i: &Image) {
+        metallium_driver_rt::dma::clean(self.img_va(i), i.pitch as usize * i.h as usize);
+    }
+
+    /// The GPU wrote the picture: drop what the CPU's caches hold of it so that the CPU reads it.
+    fn image_invalidate(&self, i: &Image) {
+        metallium_driver_rt::dma::flush(self.img_va(i), i.pitch as usize * i.h as usize);
+    }
+
+    /// The pixel at (`x`, `y`), as the CPU sees the picture (after `image_invalidate` if the GPU wrote it).
+    fn image_px(&self, i: &Image, x: u32, y: u32) -> *mut u32 {
+        (self.img_va(i) + y as usize * i.pitch as usize + x as usize * 4) as *mut u32
+    }
+
+    fn image_source(&self, i: &Image) -> a6xx::Source {
+        a6xx::Source { addr: self.img_pa + i.off as u64, pitch: i.pitch, width: i.w, height: i.h }
+    }
+
+    fn image_target(&self, i: &Image) -> a6xx::Target {
+        a6xx::Target { addr: self.img_pa + i.off as u64, pitch: i.pitch, height: i.h }
+    }
+
+    /// Write `quad` (corners as (x, y, u, v): top-left, top-right, bottom-right, bottom-left; positions in destination pixels, places in source texels) as two triangles into the scratch page's
+    /// vertex area; returns the vertices' GPU address.
+    fn put_quad(&mut self, quad: [(f32, f32, f32, f32); 4]) -> u64 {
+        let vb = va(G3D_RING_VA) + self.size as usize * 4 + 0xC00;
+        for (i, &k) in [0usize, 1, 2, 0, 2, 3].iter().enumerate() {
+            for (j, w) in a6xx::textured_vertex_words(quad[k].0, quad[k].1, quad[k].2, quad[k].3).iter().enumerate() {
+                // SAFETY: the scratch page after the ring (slot 30's mapping): 0xC00 + 6 * 16 bytes is inside its 4096.
+                unsafe { write_volatile((vb + (i * 4 + j) * 4) as *mut u32, *w) };
+            }
+        }
+        metallium_driver_rt::dma::clean(vb, 96);
+        self.ring_pa + self.size as u64 * 4 + 0xC00
+    }
+
+    /// The rectangle `sr` (x, y, w, h in texels) of picture `src` drawn onto the rectangle `dr` (pixels) of picture `dst`, scaled, filtered by `filter`, combined by `blend`. A 2x reduction with the
+    /// linear filter is the mean of 2 x 2 texels. The caller cleans `src` after writing it and invalidates `dst` before reading it.
+    fn image_draw(&mut self, src: &Image, sr: (f32, f32, f32, f32), dst: &Image, dr: (u32, u32, u32, u32), filter: a6xx::Filter, blend: a6xx::Blend) -> bool {
+        if self.dead || dr.0 + dr.2 > dst.w || dr.1 + dr.3 > dst.h || dr.2 == 0 || dr.3 == 0 {
+            return false;
+        }
+        self.wake();
+        let (x0, y0, x1, y1) = (dr.0 as f32, dr.1 as f32, (dr.0 + dr.2) as f32, (dr.1 + dr.3) as f32);
+        let vpa = self.put_quad([(x0, y0, sr.0, sr.1), (x1, y0, sr.0 + sr.2, sr.1), (x1, y1, sr.0 + sr.2, sr.1 + sr.3), (x0, y1, sr.0, sr.1 + sr.3)]);
+        let (s, t) = (self.image_source(src), self.image_target(dst));
+        let ident = a6xx::Transform { x_add: 0.0, y_mul: 1.0, y_add: 0.0 };
+        self.last_use = counter();
+        self.textured_mesh_3d(t, a6xx::Rect { x: 0, y: 0, w: dst.w, h: dst.h }, vpa, 6, s, filter, ident, blend)
     }
 
     /// A fence: flush the GPU's caches, then write `value` at `iova` (inside the scratch page after the ring).
@@ -1638,6 +1729,71 @@ pub fn gpu_driver() -> ! {
             }
             let cpu = (counter() - t1) / 19;
             println!("[gpu3d] fill {name}: GPU {gpu} us (cache work {} us, GPU {} us; {}), CPU {cpu} us (cached stores, not yet written back)", g.t_cache, g.t_gpu, if ok { "ok" } else { "FAILED" });
+        }
+    }
+    // pictures for the GPU (the glass work): a 736 x 576 picture reduced by 2 three times with the linear filter (each step is the mean of 2 x 2 texels), timed, and compared with the CPU's own means
+    if option_env!("FAJITA_GPU3D_IMG").is_some() {
+        if let Some(g) = g3d.as_mut() {
+            g.images_reset();
+            let sizes = [(736u32, 576u32), (368, 288), (184, 144), (92, 72)];
+            let made: [Option<Image>; 4] = [g.image_new(sizes[0].0, sizes[0].1), g.image_new(sizes[1].0, sizes[1].1), g.image_new(sizes[2].0, sizes[2].1), g.image_new(sizes[3].0, sizes[3].1)];
+            if made.iter().any(|m| m.is_none()) {
+                println!("[gpu3d] pictures: the pool ({} bytes) is too small", g.img_bytes);
+            } else {
+                let imgs = made.map(|m| m.unwrap_or(Image { off: 0, w: 0, h: 0, pitch: 0 }));
+                let a = imgs[0];
+                let src_px = |x: u32, y: u32| 0xFF00_0000 | (x * 255 / 736) << 16 | (y * 255 / 576) << 8 | ((x * 7 + y * 13 + (x ^ y)) & 0xFF);
+                for y in 0..a.h {
+                    for x in 0..a.w {
+                        // SAFETY: inside the picture, in the image pool mapped with slot 30.
+                        unsafe { write_volatile(g.image_px(&a, x, y), src_px(x, y)) };
+                    }
+                }
+                g.image_clean(&a);
+                let mut ok = true;
+                let mut us = [0u64; 3];
+                for k in 0..3 {
+                    let (s, d) = (imgs[k], imgs[k + 1]);
+                    let t0 = counter();
+                    ok &= g.image_draw(&s, (0.0, 0.0, s.w as f32, s.h as f32), &d, (0, 0, d.w, d.h), a6xx::Filter::Linear, a6xx::Blend::None);
+                    us[k] = (counter() - t0) / 19;
+                }
+                let d = imgs[3];
+                g.image_invalidate(&d);
+                // the CPU's means over 8 x 8 blocks (three exact halvings: the means of means, rounded each step, may differ by a few)
+                let (mut worst, mut bad) = (0u32, 0u32);
+                for y in 0..d.h {
+                    for x in 0..d.w {
+                        // SAFETY: inside the picture.
+                        let got = unsafe { read_volatile(g.image_px(&d, x, y)) };
+                        for sh in [0u32, 8, 16] {
+                            let mut sum = 0u32;
+                            for j in 0..8 {
+                                for i in 0..8 {
+                                    sum += (src_px(x * 8 + i, y * 8 + j) >> sh) & 0xff;
+                                }
+                            }
+                            let e = ((got >> sh) & 0xff).abs_diff(sum / 64);
+                            worst = worst.max(e);
+                            bad += (e > 4) as u32;
+                        }
+                    }
+                }
+                println!("[gpu3d] pictures: 736x576 -> 368x288 {} us, -> 184x144 {} us, -> 92x72 {} us ({}); against the CPU's 8x8 means: worst channel error {worst}, {bad} channels off by more than 4", us[0], us[1], us[2], if ok { "ok" } else { "refused" });
+                // the CPU's time for the same first reduction (2x2 means of the 736 x 576 picture)
+                let t1 = counter();
+                let mut acc = 0u32;
+                for y in 0..288u32 {
+                    for x in 0..368u32 {
+                        // SAFETY: inside the picture.
+                        let (p, q, r, s) = unsafe { (read_volatile(g.image_px(&a, 2 * x, 2 * y)), read_volatile(g.image_px(&a, 2 * x + 1, 2 * y)), read_volatile(g.image_px(&a, 2 * x, 2 * y + 1)), read_volatile(g.image_px(&a, 2 * x + 1, 2 * y + 1))) };
+                        acc = acc.wrapping_add(((p & 0xFF00FF) + (q & 0xFF00FF) + (r & 0xFF00FF) + (s & 0xFF00FF)) >> 2);
+                    }
+                }
+                println!("[gpu3d] pictures: the CPU's first reduction takes {} us (sum {acc:#x})", (counter() - t1) / 19);
+                println!("[gpu3d] pictures {}", if ok && worst <= 6 && bad * 50 < d.w * d.h * 3 { "ok" } else { "DIFFERS from the wanted pixels" });
+            }
+            g.report("after the pictures");
         }
     }
     // the ring wraps: 300 small fills are more than twice the ring (8192 dwords; a list is about 60), and every one must complete

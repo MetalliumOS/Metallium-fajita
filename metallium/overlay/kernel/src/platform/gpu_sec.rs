@@ -29,12 +29,15 @@ pub const UCODE_PAGES: usize = 10;
 pub const HFI_PAGES: usize = 4;
 pub const LOG_PAGES: usize = 1;
 pub const DEBUG_PAGES: usize = 7;
+/// Pictures the display driver makes for the GPU to draw into and read (blur and glass work on them): 4 MiB after everything else, in blocks of 64-byte-aligned rows.
+pub const IMAGE_PAGES: usize = 1024;
 pub const SCRATCH_AT: usize = RING_PAGES;
 pub const SURFACE_AT: usize = SCRATCH_AT + 1;
 pub const UCODE_AT: usize = SURFACE_AT + SURFACE_PAGES;
 pub const GMU_AT: usize = UCODE_AT + UCODE_PAGES;
 pub const DEBUG_AT: usize = GMU_AT + HFI_PAGES + LOG_PAGES;
-pub const TOTAL_PAGES: usize = DEBUG_AT + DEBUG_PAGES;
+pub const IMAGE_AT: usize = DEBUG_AT + DEBUG_PAGES;
+pub const TOTAL_PAGES: usize = IMAGE_AT + IMAGE_PAGES;
 
 static MEM: AtomicUsize = AtomicUsize::new(0);
 /// Memory the GPU may also reach (the display's buffers): (physical address, length), mapped one to one in its context bank.
@@ -160,10 +163,17 @@ pub fn iommu_setup(device: u64, op: u64) -> i64 {
             // blocks: the ring and everything after it (to the end), then the display's buffers 2 MiB at a time and their last byte
             let mut blocks = [0usize; 32];
             let mut n = 0;
-            for a in [pa + UCODE_AT * 4096, pa, pa + TOTAL_PAGES * 4096 - 1] {
+            blocks[n] = pa + UCODE_AT * 4096;
+            n += 1;
+            // (every 2 MiB block of the memory: the images make it more than one)
+            let mut a = pa;
+            while a < pa + TOTAL_PAGES * 4096 && n < 8 {
                 blocks[n] = a;
                 n += 1;
+                a += 2 << 20;
             }
+            blocks[n] = pa + TOTAL_PAGES * 4096 - 1;
+            n += 1;
             for i in 0..4 {
                 let (at, len) = (EXTRA[2 * i].load(Ordering::Relaxed), EXTRA[2 * i + 1].load(Ordering::Relaxed));
                 let mut a = at;
