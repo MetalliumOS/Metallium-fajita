@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Drive the phone from the host over its USB serial port (a debugging image: built with FAJITA_TOUCH_INJECT=1 for the USB `touch` command,
+platform/usbdev.rs, and METALLIUM_SCREEN_DEBUG=1 for the screenshots and recordings; anyone with the cable can then touch the screen and read it, so never share such a build) and record what it does.
+
+  scripts/phone-ctl.py [--out DIR] [--wait SECS] ACTION...
+
+Actions (pixels, the screen is 1080x2340):
+  tap X Y                    a finger down and up
+  swipe X1 Y1 X2 Y2 [MS]     a finger down at X1,Y1, moved to X2,Y2 in MS milliseconds (default 300), lifted
+  drag X1 Y1 X2 Y2 MS       like swipe, but slow and uneven as a finger is (reports every 8 ms, a few pixels of wobble)
+  hold X Y MS                a finger down, kept there, lifted
+  record on|off              switch recording on or off (it is off after boot; each recorded gesture freezes the phone for about a minute while its frames are written out; this is a toggle, so `record on` twice is off)
+  wait SECS                  nothing for a while
+  shot                       a screenshot now: the buffer on the screen, the composed picture and the other buffer (the screen is also dumped by itself about 1.5 s after a kept layer such as the dropdown goes away)
+
+The window service records every frame from the touch down of such a finger to 0.7 s after it lifts (an eighth of the size) and writes them into the log when that is over;
+this script reads the log meanwhile, and makes DIR/rec*.png, DIR/swipe.gif (one per action that recorded) and the other screenshots that arrived. DIR defaults to /tmp/phone-ctl.
+--wait: how long to keep reading after the last action (default 20 s: the dump is about a second a frame)."""
+import os, subprocess, sys, time, importlib.util
+
+DEV = "/dev/ttyACM0"
+spec = importlib.util.spec_from_file_location("phone_shot", os.path.join(os.path.dirname(os.path.abspath(__file__)), "phone-shot.py"))
+shot = importlib.util.module_from_spec(spec); spec.loader.exec_module(shot)
+
+def send(f, line):
+    f.write((line + "\n").encode()); f.flush()
+
+def main():
+    a = sys.argv[1:]
+    out, wait, gap = "/tmp/phone-ctl", 20.0, 0.3
+    while a and a[0].startswith("--"):
+        if a[0] == "--out": out = a[1]; a = a[2:]
+        elif a[0] == "--wait": wait = float(a[1]); a = a[2:]
+        elif a[0] == "--gap": gap = float(a[1]); a = a[2:]
+        else: sys.exit("unknown option " + a[0])
+    os.makedirs(out, exist_ok=True)
+    subprocess.run(["stty", "-F", DEV, "115200", "raw", "-echo"], check=True)
+    raw = os.path.join(out, "raw.log")
+    reader = subprocess.Popen(["cat", DEV], stdout=open(raw, "wb"))
+    time.sleep(0.5)
+    w = open(DEV, "wb", buffering=0)
+    send(w, "")  # (whatever the port had before this program is dropped as one unknown line)
+    time.sleep(0.2)
+    i = 0
+    try:
+        while i < len(a):
+            c = a[i]
+            if c == "tap":
+                x, y = a[i + 1], a[i + 2]; i += 3
+                send(w, f"touch d {x} {y}"); time.sleep(0.08); send(w, f"touch u {x} {y}")
+            elif c == "swipe":
+                x1, y1, x2, y2 = (int(v) for v in a[i + 1:i + 5]); i += 5
+                ms = 300
+                if i < len(a) and a[i].isdigit(): ms = int(a[i]); i += 1
+                steps = max(4, ms // 16)
+                send(w, f"touch d {x1} {y1}"); time.sleep(0.05)
+                for k in range(1, steps + 1):
+                    send(w, f"touch m {x1 + (x2 - x1) * k // steps} {y1 + (y2 - y1) * k // steps}"); time.sleep(ms / 1000 / steps)
+                send(w, f"touch u {x2} {y2}")
+            elif c == "drag":
+                # a finger as a person moves one: slowly, unevenly, a little back and forth, a report every 8 ms
+                x1, y1, x2, y2, ms = (int(v) for v in a[i + 1:i + 6]); i += 6
+                import random
+                rnd = random.Random(7)
+                steps = max(4, ms // 8)
+                send(w, f"touch d {x1} {y1}"); time.sleep(0.05)
+                for k in range(1, steps + 1):
+                    jx, jy = rnd.randint(-3, 3), rnd.randint(-3, 3)
+                    send(w, f"touch m {x1 + (x2 - x1) * k // steps + jx} {y1 + (y2 - y1) * k // steps + jy}"); time.sleep(ms / 1000 / steps)
+                send(w, f"touch u {x2} {y2}")
+            elif c == "hold":
+                x, y, ms = int(a[i + 1]), int(a[i + 2]), int(a[i + 3]); i += 4
+                send(w, f"touch d {x} {y}"); time.sleep(ms / 1000); send(w, f"touch u {x} {y}")
+            elif c == "wait":
+                time.sleep(float(a[i + 1])); i += 2
+            elif c == "record":
+                i += 2
+                # (the phone's switch is a toggle: a finger at 40,0)
+                send(w, "touch d 40 0"); time.sleep(0.05); send(w, "touch u 40 0"); time.sleep(0.3)
+            elif c == "shot":
+                i += 1
+                send(w, "touch d 0 0"); time.sleep(0.05); send(w, "touch u 0 0"); time.sleep(12)
+            else:
+                sys.exit("unknown action " + c)
+            time.sleep(gap)
+        time.sleep(wait)
+    finally:
+        reader.terminate(); reader.wait()
+    lines = open(raw, errors="replace").read().splitlines()
+    for path, rows in shot.build(lines, out):
+        print(path)
+    for g in shot.gif(out):
+        print(g)
+
+if __name__ == "__main__":
+    main()

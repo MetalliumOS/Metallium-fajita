@@ -18,6 +18,9 @@ pub const SE_H: usize = 0x8030_0000;
 const PIN_H: usize = 0x8031_0000;
 const SLOT_SE: u64 = 12;
 const SLOT_PIN: u64 = 13;
+/// The page the host's `touch` command writes fingers into (`kernel/src/platform.rs`, `OBJ_INJECT`).
+const SLOT_INJECT: u64 = 19;
+const INJECT_H: usize = 0x8036_0000;
 const ADDR: u32 = 0x20;
 use crate::i2c::Bus;
 
@@ -102,6 +105,58 @@ struct Touch {
 }
 
 static mut STATE: Option<Touch> = None;
+/// How many of the host's `touch` entries were taken, and whether the page is mapped.
+static mut INJECT: (u32, bool) = (0, false);
+
+/// Fingers the host typed (`scripts/phone-ctl.py`): the finger of slot 9 (tracking id 10, which no real contact in these tests uses), as the chip would report it.
+fn inject<S: Sink>(s: &mut S) {
+    // SAFETY: the input task is single-threaded; only this function touches INJECT.
+    let (seen, mapped) = unsafe { *(&raw mut INJECT) };
+    if !mapped {
+        return;
+    }
+    let page = va(INJECT_H) as *const u32;
+    // (what the CPU's caches hold of the page is dropped before it is read: the kernel wrote it)
+    dma::flush(page as usize, 64);
+    // SAFETY: the page was mapped in `init`; 1024 words.
+    let mut count = unsafe { read_volatile(page) };
+    if count != seen {
+        dma::flush(page as usize, 4096);
+        // SAFETY: as above.
+        count = unsafe { read_volatile(page) };
+    }
+    let mut seen = seen;
+    let mut n = 0;
+    while seen != count && n < 8 {
+        // SAFETY: as above: entries lie below word 4 + 4 * 60.
+        let (kind, x, y) = unsafe {
+            let e = page.add(4 + 4 * (seen as usize % 60));
+            (read_volatile(e), read_volatile(e.add(1)), read_volatile(e.add(2)))
+        };
+        seen = seen.wrapping_add(1);
+        n += 1;
+        let slot = 9u32;
+        let (px, py) = (x.min(CLIP_X) * 32767 / CLIP_X, y.min(CLIP_Y) * 32767 / CLIP_Y);
+        s.touch(EV_ABS, ABS_MT_SLOT, slot);
+        match kind {
+            0 => {
+                s.touch(EV_ABS, ABS_MT_TRACKING_ID, 10);
+                s.touch(EV_ABS, ABS_MT_POSITION_X, px);
+                s.touch(EV_ABS, ABS_MT_POSITION_Y, py);
+                s.touch(EV_ABS, ABS_MT_PRESSURE, 40);
+            }
+            1 => {
+                s.touch(EV_ABS, ABS_MT_POSITION_X, px);
+                s.touch(EV_ABS, ABS_MT_POSITION_Y, py);
+                s.touch(EV_ABS, ABS_MT_PRESSURE, 40);
+            }
+            _ => s.touch(EV_ABS, ABS_MT_TRACKING_ID, u32::MAX),
+        }
+        s.touch(EV_SYN, 0, 0);
+    }
+    // SAFETY: as above.
+    unsafe { *(&raw mut INJECT) = (seen, true) };
+}
 
 fn state() -> Option<&'static mut Touch> {
     // SAFETY: the input task is single-threaded and only this module touches STATE; each caller uses the reference for one call.
@@ -481,6 +536,13 @@ fn power_up() -> Result<(), &'static str> {
 }
 
 pub fn init() -> bool {
+    // the page's mapping is optional: only a FAJITA_TOUCH_INJECT build has it (and then the host can touch the screen: never in a build that is shared)
+    let r = mem_map(SLOT_INJECT, INJECT_H, false);
+    if r == 0 {
+        println!("[touch] the host's touch page is mapped: the USB `touch` command works (a debugging build)");
+    }
+    // SAFETY: single-threaded; set before any `poll`.
+    unsafe { *(&raw mut INJECT) = (0, r == 0) };
     if mem_map(SLOT_SE, SE_H, true) != 0 || mem_map(SLOT_PIN, PIN_H, true) != 0 {
         return false;
     }
@@ -533,6 +595,7 @@ pub fn present() -> bool {
 
 /// Called with the input driver's other devices: report a touch if the chip signals one.
 pub fn poll<S: Sink>(s: &mut S) {
+    inject(s);
     let Some(t) = state() else { return };
     if option_env!("FAJITA_TOUCH_STATUS").is_some() {
         let now = ticks();

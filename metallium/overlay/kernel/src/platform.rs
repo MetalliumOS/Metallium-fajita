@@ -671,6 +671,11 @@ pub const OBJ_MSS_REGION: u16 = PLATFORM_EXT_FIRST + 35;
 pub const OBJ_FW_ARCHIVE: u16 = PLATFORM_EXT_FIRST + 36;
 /// Where the USB serial port's `load` command puts what the host sends (FAJITA_MODEM_LOAD builds): a page of header (see `usbdev.rs`), then the data. Read by the modem task.
 pub const OBJ_MSS_STAGE: u16 = PLATFORM_EXT_FIRST + 37;
+/// A page the USB `touch` command (`usbdev.rs`) writes fingers into and the input task (role 14, slot 19) reads: debugging from the host (`scripts/phone-ctl.py`), only in FAJITA_TOUCH_INJECT
+/// builds (anyone with the cable can touch the screen then: never in a build that is shared). Word 0 counts the entries
+/// written; entry `n` is the four words at 4 + 4 * (n % 60): [kind (0 down, 1 move, 2 up), x, y (pixels), n].
+pub const OBJ_INJECT: u16 = PLATFORM_EXT_FIRST + 47;
+pub static INJECT_AT: AtomicUsize = AtomicUsize::new(0);
 /// The staging buffer's size: the modem image's 57.5 MiB of segments, rounded up, and the header page.
 pub const STAGE_PAGES: usize = 15360 + 1;
 pub static STAGE_AT: AtomicUsize = AtomicUsize::new(0);
@@ -911,6 +916,9 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
         grant(18, Kind::Endpoint, crate::ipc::EP_POWERD, R_SEND); // the power service
         grant(12, Kind::Memory, OBJ_TOUCH_I2C, R_MAP | R_WRITE | R_INFO);
         grant(13, Kind::Memory, OBJ_TOUCH_PIN, R_MAP | R_WRITE | R_INFO);
+        if option_env!("FAJITA_TOUCH_INJECT").is_some() {
+            grant(19, Kind::Memory, OBJ_INJECT, R_MAP | R_WRITE | R_INFO);
+        }
         grant(16, Kind::Memory, OBJ_SPMI_CORE, R_MAP | R_WRITE | R_INFO);
         grant(17, Kind::Memory, OBJ_SPMI_OBS, R_MAP | R_WRITE | R_INFO);
     }
@@ -1016,6 +1024,17 @@ pub fn probe_devices() {
     // (one object for the serial engines 10 (the battery gauge, `gauge.rs`), 11 (unused) and 12 (the touchscreen): 0xA88000..0xA94000, the touchscreen's 0x8000 above the start)
     set(OBJ_TOUCH_I2C, ObjKind::Mmio, I2C_SE, 12, 0);
     set(OBJ_TOUCH_PIN, ObjKind::Mmio, IRQ_PIN_PAGE, 1, 0);
+    match mem::alloc_contig(1, mem::OWNER_KERNEL).filter(|_| option_env!("FAJITA_TOUCH_INJECT").is_some()) {
+        Some(pa) => {
+            // SAFETY: a page of kernel owned memory in the direct map.
+            unsafe { core::ptr::write_bytes(crate::frame::phys::va(pa) as *mut u8, 0, 4096) };
+            crate::cache::clean(pa, 4096);
+            set(OBJ_INJECT, ObjKind::Dma, pa, 1, 0);
+            INJECT_AT.store(pa, Relaxed);
+        }
+        None if option_env!("FAJITA_TOUCH_INJECT").is_some() => kprintln!("[dev] no page for the USB `touch` command"),
+        None => {}
+    }
     if AUDIO_UP.load(Relaxed) {
         set(OBJ_AUDIO_SE, ObjKind::Mmio, audio::SE4, audio::SE4_PAGES, 0);
         set(OBJ_AUDIO_SMEM, ObjKind::Mmio, audio::SMEM_PART, audio::SMEM_PART_PAGES, 0);

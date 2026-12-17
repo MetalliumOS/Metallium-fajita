@@ -630,10 +630,12 @@ impl Gadget {
             } else if line.ends_with(b"reboot") {
                 crate::kprintln!("[usbdev] command: reboot");
                 super::warm_reset();
+            } else if let Some((kind, x, y)) = parse_touch(line) {
+                inject_touch(kind, x, y);
             } else if let Some(n) = parse_load(line) {
                 self.begin_load(n);
             } else if !line.is_empty() {
-                crate::kprintln!("[usbdev] unknown command ({} bytes); known: reboot, bootloader, load <bytes>", line.len());
+                crate::kprintln!("[usbdev] unknown command ({} bytes); known: reboot, bootloader, load <bytes>, touch d|m|u <x> <y>", line.len());
             }
             self.rx_len = 0;
         } else {
@@ -717,6 +719,49 @@ impl Gadget {
 }
 
 /// `load <bytes>` at the end of a typed line (leftovers in front are ignored): the byte count.
+/// `touch d|m|u <x> <y>`: a finger down, moved or up at pixel x, y (debugging from the host: `scripts/phone-ctl.py`).
+fn parse_touch(line: &[u8]) -> Option<(u32, u32, u32)> {
+    let at = line.windows(6).rposition(|w| w == b"touch ")?;
+    let mut it = line[at + 6..].split(|&b| b == b' ');
+    let kind = match it.next()? {
+        b"d" => 0,
+        b"m" => 1,
+        b"u" => 2,
+        _ => return None,
+    };
+    let mut num = || -> Option<u32> {
+        let d = it.next()?;
+        if d.is_empty() || d.len() > 5 || !d.iter().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        Some(d.iter().fold(0u32, |a, c| a * 10 + (c - b'0') as u32))
+    };
+    let (x, y) = (num()?, num()?);
+    Some((kind, x, y))
+}
+
+/// Put one finger entry into the page the input task reads (`platform::OBJ_INJECT`).
+fn inject_touch(kind: u32, x: u32, y: u32) {
+    let pa = super::INJECT_AT.load(core::sync::atomic::Ordering::Relaxed);
+    if pa == 0 {
+        crate::kprintln!("[usbdev] touch: not in this build (FAJITA_TOUCH_INJECT)");
+        return;
+    }
+    let page = crate::frame::phys::va(pa) as *mut u32;
+    // SAFETY: the page is kernel owned memory in the direct map, 1024 words; the entries stay below word 4 + 4 * 60.
+    unsafe {
+        let n = core::ptr::read_volatile(page);
+        let e = page.add(4 + 4 * (n as usize % 60));
+        core::ptr::write_volatile(e, kind);
+        core::ptr::write_volatile(e.add(1), x);
+        core::ptr::write_volatile(e.add(2), y);
+        core::ptr::write_volatile(e.add(3), n);
+        crate::cache::clean(pa, 4096);
+        core::ptr::write_volatile(page, n.wrapping_add(1));
+        crate::cache::clean(pa, 64);
+    }
+}
+
 fn parse_load(line: &[u8]) -> Option<u64> {
     let at = line.windows(5).rposition(|w| w == b"load ")?;
     let digits = &line[at + 5..];

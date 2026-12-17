@@ -1275,11 +1275,16 @@ impl Gpu3d {
     /// [`Gpu3d::display_to_image`] done by the GPU: the rectangle is read from the display buffer by the 3D pipeline (as two groups of rows) and written into the picture, so the CPU never reads the
     /// buffer's slow memory. What another task wrote there must be in memory already (its writes are not cached).
     fn display_to_image_gpu(&mut self, buffer: usize, (x, y, w, h): (usize, usize, usize, usize), img: &Image) -> bool {
-        let Some((spa, _)) = self.display(buffer) else { return false };
+        let Some((spa, base)) = self.display(buffer) else { return false };
         if self.dead || w == 0 || h == 0 || x + w > W || y + h > H || w > img.w as usize || h > img.h as usize {
             return false;
         }
         self.wake();
+        // The window service wrote this rectangle through its own mapping a moment ago: what its CPU still holds of it goes out to memory first, or the GPU reads the buffer's old picture
+        // (leftovers of earlier frames: the dropdown's tiles, the drawer's icons, icons that have moved on).
+        for r in 0..h {
+            metallium_driver_rt::dma::clean(base + ((y + r) * W + x) * 4, w * 4);
+        }
         let Ok(groups) = a6xx::row_groups(spa, (W * 4) as u32, y as u32, h as u32) else { return false };
         let mut ok = true;
         for (g, s) in groups.iter().enumerate() {
@@ -1317,7 +1322,8 @@ impl Gpu3d {
         let (x0, y0, x1, y1) = (dr.0 as f32, dr.1 as f32, (dr.0 + dr.2) as f32, (dr.1 + dr.3) as f32);
         let vpa = self.put_quad([(x0, y0, sr.0, sr.1), (x1, y0, sr.0 + sr.2, sr.1), (x1, y1, sr.0 + sr.2, sr.1 + sr.3), (x0, y1, sr.0, sr.1 + sr.3)]);
         let src = self.image_source(img);
-        self.textured_mesh_rect_3d(buffer, vpa, 6, src, filter, blend)
+        // (limited to the rectangle drawn: the caches are cleaned and dropped over it alone, not over the whole screen, which took about 6 ms a picture)
+        self.textured_mesh_area_3d(buffer, dr, vpa, 6, src, filter, blend)
     }
 
     /// A fence: flush the GPU's caches, then write `value` at `iova` (inside the scratch page after the ring).
@@ -1371,7 +1377,21 @@ fn draw_layer(g: Option<&mut Gpu3d>, buffer: usize, w: [u64; 3]) -> u64 {
         if sx + rw > img.w as usize || sy + rh > img.h as usize {
             return 2;
         }
-        if g.image_to_display(buffer, (x, y, rw, rh), &img, (sx as f32, sy as f32, rw as f32, rh as f32), a6xx::Filter::Linear, a6xx::Blend::None) {
+        let (c0, g0, t0) = (g.t_cache, g.t_gpu, counter());
+        let ok = g.image_to_display(buffer, (x, y, rw, rh), &img, (sx as f32, sy as f32, rw as f32, rh as f32), a6xx::Filter::Linear, a6xx::Blend::None);
+        // (every 64 pictures drawn: where the time of one went, in microseconds)
+        static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        static SUM: [core::sync::atomic::AtomicU64; 4] = [const { core::sync::atomic::AtomicU64::new(0) }; 4];
+        use core::sync::atomic::Ordering::Relaxed;
+        SUM[0].fetch_add(g.t_cache - c0, Relaxed);
+        SUM[1].fetch_add(g.t_gpu - g0, Relaxed);
+        SUM[2].fetch_add((counter() - t0) / 19, Relaxed);
+        SUM[3].fetch_add((rw * rh) as u64, Relaxed);
+        if N.fetch_add(1, Relaxed) % 64 == 63 && option_env!("FAJITA_GPU_TIMING").is_some() {
+            let v: [u64; 4] = core::array::from_fn(|k| SUM[k].swap(0, Relaxed) / 64);
+            println!("[gpu] kept picture drawn: {} kpx, caches {} us, GPU {} us, all {} us (average of 64)", v[3] / 1000, v[0], v[1], v[2]);
+        }
+        if ok {
             0
         } else {
             1
@@ -1389,7 +1409,10 @@ fn draw_glass(g: Option<&mut Gpu3d>, buffer: usize, w: [u64; 3]) -> u64 {
     let look = GlassLook { radius: (w[0] >> 24) as i32 & 0xFF, blur, tint: w[2] as u32 & 0xFF_FFFF, tint_alpha: (w[2] >> 24) as u32 & 0xFF, refract: (w[2] >> 32) as u8 as i8 as i32, edge: (w[2] >> 40) as i32 & 0xFF };
     let Some(g) = g else { return 1 };
     g.images_reset();
-    let Some(back) = g.image_new(rw as u32, rh as u32) else { return 1 };
+    let Some(back) = g.image_new(rw as u32, rh as u32) else {
+        println!("[gpu] glass pane {rw}x{rh}: no room in the picture pool ({} of {} bytes kept for pictures)", g.img_base, g.img_bytes);
+        return 1;
+    };
     let t0 = counter();
     let copied = g.display_to_image_gpu(buffer, (x, y, rw, rh), &back);
     let t1 = counter();
@@ -2309,8 +2332,9 @@ pub fn gpu_driver() -> ! {
                     Some(m) => break m,
                     None if g.doze() => {}
                     // (a short sleep: a request that comes while the driver sleeps waits for it, and a compositor that sends one fill after another paid 5 ms for each)
-                    // (for the first 2 ms after the GPU was last used keep looking without sleeping: a sleep lasts at least a scheduler tick, which is far longer than a fill)
-                    None if counter() - g.last_use < 38_400 => core::hint::spin_loop(),
+                    // (for 50 ms after the GPU was last used keep looking without sleeping: a sleep lasts at least a scheduler tick, which is far longer than a fill; the compositor's
+                    // frames come a few milliseconds apart while something moves, and with 2 ms here the first request of every frame found the driver asleep and waited about 3.5 ms)
+                    None if counter() - g.last_use < 960_000 => core::hint::spin_loop(),
                     None => sleep_us(250),
                 },
                 None => break recv(0),
