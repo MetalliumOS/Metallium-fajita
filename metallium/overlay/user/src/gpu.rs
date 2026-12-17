@@ -252,6 +252,8 @@ impl Panel {
 }
 
 fn init() -> Result<Panel, &'static str> {
+    // the GPU's block first (one large object: the kernel places big mappings at random in one window, and the display buffers placed before it would leave no gap large enough)
+    RING_MAPPED.store(mem_map(30, G3D_RING_VA, true) == 0, core::sync::atomic::Ordering::Relaxed);
     if mem_map(1, CTL_VA, true) != 0 || mem_map(3, CMD_VA, true) != 0 || mem_map(2, FRONT_VA, true) != 0 || mem_map(4, FB_VA, true) != 0 {
         return Err("mapping failed");
     }
@@ -341,6 +343,9 @@ struct Gpu3d {
     /// The kept pictures (finished windows), at the start of the pool in the order they were made: `images_reset` leaves them.
     layers: [Option<Image>; LAYER_SLOTS],
     img_base: usize,
+    /// The window pictures (`GPU_PICTURE`), in the pool from `img_bytes` (the scratch's end) to its real end.
+    pics: [Option<Image>; PICS],
+    pic_end: usize,
 }
 
 /// Whether `a` (an address of this driver's) lies in one of the window service's two buffers (display buffer 0 and `BACK_ID`): they are write-combining
@@ -376,6 +381,8 @@ fn disp_clean(a: usize, len: usize) {
 /// How many finished pictures the GPU keeps at once (`GPU_LAYER` slots; the window service uses 0 to 4 for pages that slide, 5 for an overlay such as the drawer and 6 for the
 /// picture under the sliding pages).
 const LAYER_SLOTS: usize = 9;
+/// The GPU's block (slot 30) was mapped at the start, before the display buffers.
+static RING_MAPPED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// A picture in the image pool: `pitch` bytes a row (a multiple of 64, what the GPU's textures and targets need), 4 bytes a pixel, in memory the GPU and this driver both reach.
 #[derive(Clone, Copy)]
@@ -385,6 +392,27 @@ struct Image {
     h: u32,
     pitch: u32,
 }
+
+/// Where a draw goes: a display buffer (0 or `BACK_ID`, rows not a multiple of 64 bytes: drawn as two groups of rows) or a picture of the pool.
+#[derive(Clone, Copy)]
+enum Dest {
+    Display(usize),
+    Image(Image),
+}
+
+/// `GPU_PICTURE`: the compositor's window pictures, kept in the pool until freed. Sub-op 0 makes picture `id` (`w1` = w | h << 16; a picture it already had goes), 1 frees it, 2 copies
+/// the rectangle `w1` (x, y, w, h as for every rectangle) of the buffer into it with its top left at `w2` (x | y << 16). Replies 0 done, 1 no room or the GPU could not, 2 not acceptable.
+const GPU_PICTURE: u64 = 48;
+/// `GPU_SCENE`: a frame drawn by the GPU from the pictures. The buffer named in the first word holds `w2` entries of 8 words (32 bytes) from byte `w1`; the frame is drawn
+/// into a picture of the screen's size, then copied into display buffer `w0 >> 16 & 0xFF` (0 or `BACK_ID`), for the client to present. Entries (first word's low byte = kind):
+/// 0 clear (`[1]` = 0xRRGGBB); 1 picture (`[0] >> 8 & 0xFF` = 1 blend premultiplied, 0 replace; `[1]` = id; `[2]` = source x | y << 16; `[3]` = place x | y << 16, each a signed
+/// 16-bit number; `[4]` = w | h << 16); 2 glass over what is drawn so far (`[1]` = blur | radius << 8 | edge << 16 | refract << 24 (signed); `[2]` = tint 0xRRGGBB | alpha << 24;
+/// `[3]`, `[4]` the rectangle as for a picture). Replies as `GPU_PICTURE`.
+const GPU_SCENE: u64 = 49;
+/// How many pictures (`GPU_PICTURE` ids 0 to `PICS - 2`; the last is the frame's).
+const PICS: usize = 64;
+/// The end of the pool kept for pictures (the rest is for kept layers and the GPU's scratch work).
+const PIC_BYTES: usize = 176 << 20;
 
 /// How the GPU's glass pane looks (the part of the compositor's `Glass` the GPU draws).
 #[derive(Clone, Copy)]
@@ -439,7 +467,8 @@ impl Gpu3d {
             return None;
         }
         let maps = [(14, G3D_REGS_VA), (30, G3D_RING_VA), (12, G3D_RBBM_VA), (13, G3D_GMU_VA), (24, G3D_PDC_VA), (25, G3D_PDCSEQ_VA)];
-        if maps.iter().any(|&(slot, h)| mem_map(slot, h, true) != 0) {
+        let ring_mapped = RING_MAPPED.load(core::sync::atomic::Ordering::Relaxed);
+        if maps.iter().any(|&(slot, h)| !(slot == 30 && ring_mapped) && mem_map(slot, h, true) != 0) {
             println!("[gpu3d] the GPU's windows did not map");
             return None;
         }
@@ -469,7 +498,7 @@ impl Gpu3d {
             }
         };
         println!("[gpu3d] the Adreno is up after {} ms: ring {mem_pa:#x}, write pointer {}", (counter() - start) / 19_200, g.wptr);
-        Some(Gpu3d { dead: false, last: [0; 512], last_n: 0, fb: [cmd32(G3D_INFO + 16) as u64, cmd32(G3D_INFO + 20) as u64], seq: 0, high: true, last_use: counter(), switches: 0, t_cache: 0, t_gpu: 0, staged: false, ring_pa: mem_pa, wptr: g.wptr, size: cmd32(G3D_INFO + 12), img_pa: mem_pa + cmd32(G3D_INFO + 40) as u64, img_bytes: cmd32(G3D_INFO + 44) as usize, img_used: 0, blur_us: 0, layers: [None; LAYER_SLOTS], img_base: 0 })
+        Some(Gpu3d { dead: false, last: [0; 512], last_n: 0, fb: [cmd32(G3D_INFO + 16) as u64, cmd32(G3D_INFO + 20) as u64], seq: 0, high: true, last_use: counter(), switches: 0, t_cache: 0, t_gpu: 0, staged: false, ring_pa: mem_pa, wptr: g.wptr, size: cmd32(G3D_INFO + 12), img_pa: mem_pa + cmd32(G3D_INFO + 40) as u64, img_bytes: (cmd32(G3D_INFO + 44) as usize).saturating_sub(PIC_BYTES).max(cmd32(G3D_INFO + 44) as usize / 2), img_used: 0, blur_us: 0, layers: [None; LAYER_SLOTS], img_base: 0, pics: [None; PICS], pic_end: cmd32(G3D_INFO + 44) as usize })
     }
 
     /// Ask the GMU for performance level `index` (`a6xx_gmu_set_freq`, legacy GMU: the DCVS words, then the out-of-band request bit 23, acknowledged in bit 31 of the interrupt
@@ -1209,17 +1238,17 @@ impl Gpu3d {
     /// picture, a rim of width `edge` from the sharp one with its places moved by `refract` pixels (positive: from further in, so the rim looks bulged), then the tint over all of it. Corner radius `radius`.
     /// The colour fringe, the bright rim line and the sharp-to-blurred fade are not done yet. `false` when something was refused (the pane may then be half drawn).
     #[allow(clippy::too_many_arguments)]
-    fn glass_pane(&mut self, buffer: usize, (x, y, w, h): (usize, usize, usize, usize), back: &Image, g: &GlassLook) -> bool {
+    fn glass_pane(&mut self, dest: Dest, (x, y, w, h): (usize, usize, usize, usize), back: &Image, g: &GlassLook) -> bool {
         if w < 8 || h < 8 || back.w as usize != w || back.h as usize != h {
             return false;
         }
         let mark = self.img_used;
-        let ok = self.glass_pane_inner(buffer, (x, y, w, h), back, g);
+        let ok = self.glass_pane_inner(dest, (x, y, w, h), back, g);
         self.img_used = mark;
         ok
     }
 
-    fn glass_pane_inner(&mut self, buffer: usize, (x, y, w, h): (usize, usize, usize, usize), back: &Image, g: &GlassLook) -> bool {
+    fn glass_pane_inner(&mut self, dest: Dest, (x, y, w, h): (usize, usize, usize, usize), back: &Image, g: &GlassLook) -> bool {
         const SEG: usize = 6;
         let Some(blurred) = self.image_new(back.w, back.h) else { return false };
         let tb = counter();
@@ -1302,18 +1331,98 @@ impl Gpu3d {
         // the middle from the blurred picture, then the rim from the sharp one, then the tint; every pass stays inside the pane's rectangle
         let area = (x, y, w, h);
         // (the texture's places are relative to the pane: the picture's first texel is the pane's first pixel)
-        let ok1 = self.textured_mesh_area_3d(buffer, area, tpa, (n * 3) as u32, self.image_source(&blurred), a6xx::Filter::Linear, a6xx::Blend::None);
-        let ok2 = self.textured_mesh_area_3d(buffer, area, tpa + (n * 3 * 16) as u64, (n * 6) as u32, self.image_source(back), a6xx::Filter::Linear, a6xx::Blend::None);
+        let ok1 = self.dest_textured(dest, area, tpa, (n * 3) as u32, self.image_source(&blurred), a6xx::Filter::Linear, a6xx::Blend::None);
+        let ok2 = self.dest_textured(dest, area, tpa + (n * 3 * 16) as u64, (n * 6) as u32, self.image_source(back), a6xx::Filter::Linear, a6xx::Blend::None);
         let _ = first_rim;
-        let ok3 = g.tint_alpha == 0 || self.mesh_area_3d(buffer, area, cpa, (n * 3) as u32, a6xx::Blend::Over);
+        let ok3 = g.tint_alpha == 0 || self.dest_mesh(dest, area, cpa, (n * 3) as u32, a6xx::Blend::Over);
         ok1 && ok2 && ok3
+    }
+
+    /// A textured mesh drawn into `dest`, limited to `area` (positions in its pixels).
+    #[allow(clippy::too_many_arguments)]
+    fn dest_textured(&mut self, dest: Dest, area: (usize, usize, usize, usize), verts: u64, count: u32, src: a6xx::Source, filter: a6xx::Filter, blend: a6xx::Blend) -> bool {
+        match dest {
+            Dest::Display(b) => self.textured_mesh_area_3d(b, area, verts, count, src, filter, blend),
+            Dest::Image(img) => {
+                if self.dead || area.2 == 0 || area.3 == 0 || area.0 + area.2 > img.w as usize || area.1 + area.3 > img.h as usize {
+                    return false;
+                }
+                self.wake();
+                let ident = a6xx::Transform { x_add: 0.0, y_mul: 1.0, y_add: 0.0 };
+                let clip = a6xx::Rect { x: area.0 as u32, y: area.1 as u32, w: area.2 as u32, h: area.3 as u32 };
+                let ok = self.textured_mesh_3d(self.image_target(&img), clip, verts, count, src, filter, ident, blend);
+                self.last_use = counter();
+                ok
+            }
+        }
+    }
+
+    /// A plain-coloured mesh drawn into `dest`, limited to `area`.
+    fn dest_mesh(&mut self, dest: Dest, area: (usize, usize, usize, usize), verts: u64, count: u32, blend: a6xx::Blend) -> bool {
+        match dest {
+            Dest::Display(b) => self.mesh_area_3d(b, area, verts, count, blend),
+            Dest::Image(img) => {
+                if self.dead || area.2 == 0 || area.3 == 0 || area.0 + area.2 > img.w as usize || area.1 + area.3 > img.h as usize {
+                    return false;
+                }
+                self.wake();
+                let ident = a6xx::Transform { x_add: 0.0, y_mul: 1.0, y_add: 0.0 };
+                let clip = a6xx::Rect { x: area.0 as u32, y: area.1 as u32, w: area.2 as u32, h: area.3 as u32 };
+                let ok = self.mesh_3d(self.image_target(&img), clip, verts, count, ident, blend);
+                self.last_use = counter();
+                ok
+            }
+        }
+    }
+
+    /// Room for a window picture of `w` x `h` at the pool's end (first fit among the pictures there), or `None`.
+    fn pic_alloc(&self, w: u32, h: u32) -> Option<Image> {
+        if w == 0 || h == 0 || w > 4096 || h > 4096 {
+            return None;
+        }
+        let pitch = (w * 4 + 63) & !63;
+        let bytes = (pitch as usize * h as usize + 4095) & !4095;
+        let mut at = self.img_bytes;
+        loop {
+            if at + bytes > self.pic_end {
+                return None;
+            }
+            // the picture that is in the way of [at, at + bytes), if any: try again after it
+            match self.pics.iter().flatten().filter(|p| p.off < at + bytes && at < p.off + (p.pitch as usize * p.h as usize + 4095) & !4095).map(|p| p.off + ((p.pitch as usize * p.h as usize + 4095) & !4095)).max() {
+                None => return Some(Image { off: at, w, h, pitch }),
+                Some(next) => at = next,
+            }
+        }
+    }
+
+    /// The frame's picture (the screen's size), made the first time.
+    fn frame_pic(&mut self) -> Option<Image> {
+        if let Some(f) = self.pics[PICS - 1] {
+            return Some(f);
+        }
+        let f = self.pic_alloc(W as u32, H as u32)?;
+        self.pics[PICS - 1] = Some(f);
+        Some(f)
+    }
+
+    /// The rectangle `(x, y, w, h)` of display buffer `buffer` copied by the GPU into picture `img` with its top left at `at`.
+    fn display_to_pic(&mut self, buffer: usize, (x, y, w, h): (usize, usize, usize, usize), img: &Image, at: (u32, u32)) -> bool {
+        if at.0 as usize + w > img.w as usize || at.1 as usize + h > img.h as usize {
+            return false;
+        }
+        self.display_to_image_at(buffer, (x, y, w, h), img, at)
     }
 
     /// [`Gpu3d::display_to_image`] done by the GPU: the rectangle is read from the display buffer by the 3D pipeline (as two groups of rows) and written into the picture, so the CPU never reads the
     /// buffer's slow memory. What another task wrote there must be in memory already (its writes are not cached).
-    fn display_to_image_gpu(&mut self, buffer: usize, (x, y, w, h): (usize, usize, usize, usize), img: &Image) -> bool {
+    fn display_to_image_gpu(&mut self, buffer: usize, r: (usize, usize, usize, usize), img: &Image) -> bool {
+        self.display_to_image_at(buffer, r, img, (0, 0))
+    }
+
+    /// [`Gpu3d::display_to_image_gpu`] with the rectangle's top left at `at` in the picture (the target stays the picture's start: the GPU wants it aligned).
+    fn display_to_image_at(&mut self, buffer: usize, (x, y, w, h): (usize, usize, usize, usize), img: &Image, at: (u32, u32)) -> bool {
         let Some((spa, base)) = self.display(buffer) else { return false };
-        if self.dead || w == 0 || h == 0 || x + w > W || y + h > H || w > img.w as usize || h > img.h as usize {
+        if self.dead || w == 0 || h == 0 || x + w > W || y + h > H || at.0 as usize + w > img.w as usize || at.1 as usize + h > img.h as usize {
             return false;
         }
         self.wake();
@@ -1327,9 +1436,9 @@ impl Gpu3d {
         for (g, s) in groups.iter().enumerate() {
             let Some(s) = s else { continue };
             // the group's rows are every other row of the rectangle, starting at row `g`: the picture's rows `g`, `g + 2`, ... as a surface of twice its pitch
-            let t = a6xx::Target { addr: self.img_pa + img.off as u64 + g as u64 * img.pitch as u64, pitch: img.pitch * 2, height: s.rows };
+            let t = a6xx::Target { addr: self.img_pa + img.off as u64 + (at.1 as u64 + g as u64) * img.pitch as u64, pitch: img.pitch * 2, height: s.rows };
             let src = a6xx::Source { addr: s.surface.addr, pitch: s.surface.pitch, width: W as u32 + s.x_off, height: s.rows };
-            ok &= self.blit_3d(t, a6xx::Rect { x: 0, y: 0, w: w as u32, h: s.rows }, src, (x as u32 + s.x_off, 0), a6xx::Blend::None);
+            ok &= self.blit_3d(t, a6xx::Rect { x: at.0, y: 0, w: w as u32, h: s.rows }, src, (x as u32 + s.x_off, 0), a6xx::Blend::None);
         }
         self.last_use = counter();
         ok
@@ -1508,6 +1617,178 @@ fn draw_layer(g: Option<&mut Gpu3d>, buffer: usize, w: [u64; 3]) -> u64 {
     }
 }
 
+/// The scene self-test: a red square uploaded as picture 0 from the second buffer, then a scene of a blue clear, the square at (100, 100) and a glass pane over half of it, drawn into
+/// buffer 0. Says what it found at three places.
+fn scene_test(g3d: &mut Option<Gpu3d>) {
+    let Some(g) = g3d.as_mut() else { return };
+    let Some((_, back)) = g.display(BACK_ID) else { println!("[scene-test] no second buffer"); return };
+    let Some((_, front)) = g.display(0) else { return };
+    let put = |base: usize, i: usize, v: u32| unsafe { write_volatile((base + i * 4) as *mut u32, v) };
+    // the square: 64 x 64 opaque red (premultiplied: alpha 0xFF) at (0, 0) of the second buffer
+    for y in 0..64 {
+        for x in 0..64 {
+            put(back, y * W + x, 0xFFFF_0000);
+        }
+    }
+    disp_clean(back, 64 * W * 4);
+    let t0 = counter();
+    let made = picture_op(Some(g), BACK_ID, [GPU_PICTURE | 0 << 16, 64 | 64 << 16, 0]);
+    let up = picture_op(Some(g), BACK_ID, [GPU_PICTURE | 2 << 16, 64 << 32 | 64 << 48, 0]);
+    // the entries at byte 4096 * 64 of the second buffer (past the square)
+    let off = 4096 * 64;
+    let entries: [[u32; 8]; 3] = [[0, 0x0000FF, 0, 0, 0, 0, 0, 0], [1 | 1 << 8, 0, 0, 100 | 100 << 16, 64 | 64 << 16, 0, 0, 0], [2, 8 | 8 << 8 | 4 << 16, 0x0000FF00 | 0x40 << 24, 132 | 80 << 16, 100 | 100 << 16, 0, 0, 0]];
+    for (e, ent) in entries.iter().enumerate() {
+        for (k, &v) in ent.iter().enumerate() {
+            put(back + off, e * 8 + k, v);
+        }
+    }
+    disp_clean(back + off, 3 * 32);
+    let t1 = counter();
+    let drawn = draw_scene(Some(g), BACK_ID, [GPU_SCENE | 0 << 16, off as u64, 3]);
+    let t2 = counter();
+    disp_flush(front, W * H * 4);
+    let px = |x: usize, y: usize| unsafe { core::ptr::read_volatile((front + (y * W + x) * 4) as *const u32) };
+    println!("[scene-test] picture made {made}, uploaded {up} ({} us); scene {drawn} ({} us); clear at (10,10) {:#x} (want blue), square at (110,110) {:#x} (want red), under the glass at (150,150) {:#x} (want red with a little green)", (t1 - t0) / 19, (t2 - t1) / 19, px(10, 10), px(110, 110), px(150, 150));
+    let _ = picture_op(Some(g), BACK_ID, [GPU_PICTURE | 1 << 16, 0, 0]);
+}
+
+/// `GPU_PICTURE` (see the constant).
+fn picture_op(g: Option<&mut Gpu3d>, buffer: usize, w: [u64; 3]) -> u64 {
+    let (sub, id) = ((w[0] >> 16) & 0xFF, ((w[0] >> 24) & 0xFF) as usize);
+    if id >= PICS - 1 || sub > 2 {
+        return 2;
+    }
+    let Some(g) = g else { return 1 };
+    match sub {
+        0 => {
+            let (pw, ph) = (w[1] as u32 & 0xFFFF, (w[1] >> 16) as u32 & 0xFFFF);
+            if pw == 0 || ph == 0 || pw as usize > W || ph as usize > 4096 {
+                return 2;
+            }
+            g.pics[id] = None;
+            match g.pic_alloc(pw, ph) {
+                Some(i) => {
+                    g.pics[id] = Some(i);
+                    0
+                }
+                None => {
+                    println!("[gpu] picture {id} ({pw}x{ph}): no room among the pictures");
+                    1
+                }
+            }
+        }
+        1 => {
+            g.pics[id] = None;
+            0
+        }
+        _ => {
+            let (x, y, rw, rh) = (w[1] as usize & 0xffff, (w[1] >> 16) as usize & 0xffff, (w[1] >> 32) as usize & 0xffff, (w[1] >> 48) as usize);
+            let at = (w[2] as u32 & 0xFFFF, (w[2] >> 16) as u32 & 0xFFFF);
+            let Some(img) = g.pics[id] else { return 2 };
+            if rw == 0 || rh == 0 || x + rw > W || y + rh > H || at.0 as usize + rw > img.w as usize || at.1 as usize + rh > img.h as usize {
+                return 2;
+            }
+            if g.display_to_pic(buffer, (x, y, rw, rh), &img, at) { 0 } else { 1 }
+        }
+    }
+}
+
+/// 0xRRGGBB as 0xBBGGRR.
+fn swap_rb(c: u32) -> u32 {
+    (c & 0xFF00FF00) | (c >> 16 & 0xFF) | (c & 0xFF) << 16
+}
+
+/// The part of a `w` x `h` thing placed at (`x`, `y`) (may be partly off) that is inside a `cw` x `ch` canvas: (place on the canvas, offset into the thing), or `None`.
+fn clip_place(x: i32, y: i32, w: i32, h: i32, cw: i32, ch: i32) -> Option<((usize, usize, usize, usize), (u32, u32))> {
+    let (x0, y0, x1, y1) = (x.max(0), y.max(0), (x + w).min(cw), (y + h).min(ch));
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some(((x0 as usize, y0 as usize, (x1 - x0) as usize, (y1 - y0) as usize), ((x0 - x) as u32, (y0 - y) as u32)))
+}
+
+/// `GPU_SCENE` (see the constant).
+fn draw_scene(g: Option<&mut Gpu3d>, buffer: usize, w: [u64; 3]) -> u64 {
+    const MAX: usize = 256;
+    let (off, n, out) = (w[1] as usize, w[2] as usize, ((w[0] >> 16) & 0xFF) as usize);
+    let Some(g) = g else { return 1 };
+    let Some((_, base)) = g.display(buffer) else { return 2 };
+    if n == 0 || n > MAX || off % 4 != 0 || off + n * 32 > W * H * 4 || g.display(out).is_none() {
+        return 2;
+    }
+    let Some(frame) = g.frame_pic() else { return 1 };
+    disp_flush(base + off, n * 32);
+    let t0 = counter();
+    let mut ok = true;
+    let (sw, sh) = (W as i32, H as i32);
+    let fd = Dest::Image(frame);
+    for e in 0..n {
+        // SAFETY: inside display buffer `buffer` (checked above: `off + n * 32` bytes fit), mapped for the driver's life.
+        let word = |k: usize| unsafe { core::ptr::read_volatile((base + off + e * 32 + k * 4) as *const u32) };
+        let place = |v: u32| ((v & 0xFFFF) as u16 as i16 as i32, (v >> 16) as u16 as i16 as i32);
+        let size = |v: u32| ((v & 0xFFFF) as i32, (v >> 16) as i32);
+        g.images_reset();
+        match word(0) & 0xFF {
+            0 => {
+                // (a colour drawn into a picture lands with red and blue the other way round from a display buffer: given swapped, it reads 0xRRGGBB as the pictures copied in do)
+                let c = swap_rb(word(1));
+                let rgba = [((c >> 16) & 0xFF) as f32 / 255.0, ((c >> 8) & 0xFF) as f32 / 255.0, (c & 0xFF) as f32 / 255.0, 1.0];
+                let Some((va_, pa)) = g.pool_bytes(6 * 12) else { return 1 };
+                let (fw, fh) = (W as f32, H as f32);
+                for (i, &(px, py)) in [(0.0, 0.0), (fw, 0.0), (fw, fh), (0.0, 0.0), (fw, fh), (0.0, fh)].iter().enumerate() {
+                    for (j, wd) in a6xx::vertex_words(&a6xx::Vertex { x: px, y: py, rgba }).iter().enumerate() {
+                        // SAFETY: inside the pool block just taken (6 vertices of 12 bytes).
+                        unsafe { write_volatile((va_ + (i * 3 + j) * 4) as *mut u32, *wd) };
+                    }
+                }
+                metallium_driver_rt::dma::clean(va_, 6 * 12);
+                ok &= g.dest_mesh(fd, (0, 0, W, H), pa, 6, a6xx::Blend::None);
+            }
+            1 => {
+                let id = word(1) as usize;
+                let Some(pic) = g.pics.get(id).copied().flatten().filter(|_| id < PICS - 1) else { continue };
+                let (sx, sy) = (word(2) & 0xFFFF, word(2) >> 16);
+                let (px, py) = place(word(3));
+                let (pw, ph) = size(word(4));
+                let pw = pw.min(pic.w as i32 - sx as i32);
+                let ph = ph.min(pic.h as i32 - sy as i32);
+                let Some((dr, (ox, oy))) = clip_place(px, py, pw, ph, sw, sh) else { continue };
+                let blend = if (word(0) >> 8) & 0xFF == 1 { a6xx::Blend::Premultiplied } else { a6xx::Blend::None };
+                let sr = ((sx + ox) as f32, (sy + oy) as f32, dr.2 as f32, dr.3 as f32);
+                ok &= g.image_draw(&pic, sr, &frame, (dr.0 as u32, dr.1 as u32, dr.2 as u32, dr.3 as u32), a6xx::Filter::Nearest, blend);
+            }
+            2 => {
+                let k = word(1);
+                let look = GlassLook { blur: k & 0xFF, radius: ((k >> 8) & 0xFF) as i32, edge: ((k >> 16) & 0xFF) as i32, refract: (k >> 24) as u8 as i8 as i32, tint: swap_rb(word(2) & 0xFF_FFFF), tint_alpha: word(2) >> 24 };
+                let (px, py) = place(word(3));
+                let (pw, ph) = size(word(4));
+                // (a pane partly off the screen is shaded where it is on it)
+                let Some((r, _)) = clip_place(px, py, pw, ph, sw, sh) else { continue };
+                if r.2 < 8 || r.3 < 8 || look.blur < 3 {
+                    continue;
+                }
+                let Some(back) = g.image_new(r.2 as u32, r.3 as u32) else { return 1 };
+                ok &= g.image_draw(&frame, (r.0 as f32, r.1 as f32, r.2 as f32, r.3 as f32), &back, (0, 0, r.2 as u32, r.3 as u32), a6xx::Filter::Nearest, a6xx::Blend::None);
+                ok &= g.glass_pane(fd, r, &back, &look);
+            }
+            _ => return 2,
+        }
+        if !ok {
+            break;
+        }
+    }
+    g.images_reset();
+    let t1 = counter();
+    ok &= g.image_to_display(out, (0, 0, W, H), &frame, (0.0, 0.0, W as f32, H as f32), a6xx::Filter::Nearest, a6xx::Blend::None);
+    if option_env!("FAJITA_GPU_TIMING").is_some() {
+        static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % 64 == 0 {
+            println!("[gpu] scene of {n}: drawing {} us, out to the buffer {} us", (t1 - t0) / 19, (counter() - t1) / 19);
+        }
+    }
+    if ok { 0 } else { 1 }
+}
+
 /// `GPU_GLASS` (`proto::gpu`): the rectangle's pixels are the backdrop; the pane is drawn over them. Returns the reply code as [`draw_3d`] does.
 fn draw_glass(g: Option<&mut Gpu3d>, buffer: usize, w: [u64; 3]) -> u64 {
     let (x, y, rw, rh) = (w[1] as usize & 0xffff, (w[1] >> 16) as usize & 0xffff, (w[1] >> 32) as usize & 0xffff, (w[1] >> 48) as usize);
@@ -1525,7 +1806,7 @@ fn draw_glass(g: Option<&mut Gpu3d>, buffer: usize, w: [u64; 3]) -> u64 {
     let t0 = counter();
     let copied = g.display_to_image_gpu(buffer, (x, y, rw, rh), &back);
     let t1 = counter();
-    if copied && g.glass_pane(buffer, (x, y, rw, rh), &back, &look) {
+    if copied && g.glass_pane(Dest::Display(buffer), (x, y, rw, rh), &back, &look) {
         // (every 64th pane: where the driver's time went)
         static PANES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
         if PANES.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % 64 == 0 {
@@ -1602,6 +1883,10 @@ pub fn gpu_driver() -> ! {
     };
     // the Adreno (builds with FAJITA_GPU3D): prove the queue works from here, then keep it for the clients
     let mut g3d = Gpu3d::init();
+    // (builds with FAJITA_SCENE_TEST=1: one scene drawn at start, through the same calls the compositor makes, and its pixels checked)
+    if option_env!("FAJITA_SCENE_TEST").is_some() {
+        scene_test(&mut g3d);
+    }
     // the panel's brightness command (`GPU_BACKLIGHT`): the kernel mapped DSI controller 0 and the packet page for this driver
     let mut dsi = dsi::Dsi::open();
     // (debug builds: FAJITA_BACKLIGHT_TEST=1 dims the panel to 10 % for a second and back, and says what each command did)
@@ -2368,7 +2653,7 @@ pub fn gpu_driver() -> ! {
                 let tg0 = counter();
                 let copied = g.display_to_image(0, (100, 100, rw, rh), &a);
                 let tg1 = counter();
-                let drawn = g.glass_pane(0, (100, 100, rw, rh), &a, &look);
+                let drawn = g.glass_pane(Dest::Display(0), (100, 100, rw, rh), &a, &look);
                 let tg2 = counter();
                 println!("[gpu3d] glass pane {rw}x{rh}: backdrop in {} us, blur + middle + rim + tint {} us, {} us in all ({})", (tg1 - tg0) / 19, (tg2 - tg1) / 19, (tg2 - tg0) / 19, if copied && drawn { "ok" } else { "refused" });
                 // checks: the middle is the blurred picture with the tint over it, just outside the pane nothing changed, and the rim differs from the blurred picture
@@ -2587,6 +2872,12 @@ pub fn gpu_driver() -> ! {
             }
             GPU_LAYER => {
                 reply([draw_layer(g3d.as_mut(), buffer, m.w), 0, 0]);
+            }
+            GPU_PICTURE => {
+                reply([picture_op(g3d.as_mut(), buffer, m.w), 0, 0]);
+            }
+            GPU_SCENE => {
+                reply([draw_scene(g3d.as_mut(), buffer, m.w), 0, 0]);
             }
             GPU_BLEND_FILL | GPU_BLIT | GPU_TRIANGLE => {
                 let r = draw_3d(g3d.as_mut(), op, buffer, bound.iter().any(|b| b.0 as u64 == m.sender), m.w);
