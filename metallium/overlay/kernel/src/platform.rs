@@ -1189,7 +1189,11 @@ fn display() {
     }
     set(OBJ_GPU_QUEUE, ObjKind::Dma, s.pa, front_pages, 0); // the splash buffer the panel is fed from: mapped cached (normal memory), the driver cleans what it writes
     set(OBJ_GPU_CMD, ObjKind::Dma, cmd, 1, 0);
-    set(OBJ_GPU_FB, ObjKind::Dma, back, back_pages, 0); // what the console draws into
+    // what the console draws into, and the window service's first buffer: write-combining for programs (the GPU draws into it and reads it; cached, every draw had to
+    // clean and drop the CPU's caches over its area first and after, most of its time). The kernel's console writes it through the direct map and cleans what it writes.
+    crate::cache::clean(back, back_pages * mem::PAGE);
+    crate::cache::invalidate(back, back_pages * mem::PAGE);
+    set(OBJ_GPU_FB, ObjKind::Dma, back, back_pages, crate::obj::AUX_WRITE_COMBINE);
     fbcon::set_handover_page(cmd);
     CMD_PAGE.store(cmd, Relaxed);
     FB0_PA.store(back, Relaxed);
@@ -1205,7 +1209,10 @@ fn display() {
         match mem::alloc_contig(back_pages, mem::OWNER_KERNEL) {
             Some(fb) => {
                     FB_TWIN_PA.store(fb, Relaxed);
-                    set(OBJ_GPU_FB_BACK, ObjKind::Dma, fb, back_pages, 0)
+                    // (write-combining, as the first)
+                    crate::cache::clean(fb, back_pages * mem::PAGE);
+                    crate::cache::invalidate(fb, back_pages * mem::PAGE);
+                    set(OBJ_GPU_FB_BACK, ObjKind::Dma, fb, back_pages, crate::obj::AUX_WRITE_COMBINE)
                 }
             None => kprintln!("[dev] no memory for the second scanout buffer"),
         }

@@ -343,6 +343,36 @@ struct Gpu3d {
     img_base: usize,
 }
 
+/// Whether `a` (an address of this driver's) lies in one of the window service's two buffers (display buffer 0 and `BACK_ID`): they are write-combining
+/// (`platform.rs`, `AUX_WRITE_COMBINE`), nothing of them is in the CPU's caches, and they need no cleaning (which was most of the time of a draw into them).
+/// (`va` searches the handle table, too slow for every row: the two addresses are looked up once.)
+fn write_combining(a: usize) -> bool {
+    use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static AT: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+    let mut fb = AT[0].load(Relaxed);
+    if fb == 0 {
+        fb = va(FB_VA);
+        AT[0].store(fb, Relaxed);
+        AT[1].store(va(BACK_VA), Relaxed);
+    }
+    let back = AT[1].load(Relaxed);
+    (fb..fb + FB_STRIDE).contains(&a) || (back..back + FB_STRIDE).contains(&a)
+}
+
+/// `dma::flush` for display memory: nothing for the write-combining buffers.
+fn disp_flush(a: usize, len: usize) {
+    if !write_combining(a) {
+        metallium_driver_rt::dma::flush(a, len);
+    }
+}
+
+/// `dma::clean` for display memory: nothing for the write-combining buffers (whose writes need only to be complete: the next submission's ring clean ends with a barrier).
+fn disp_clean(a: usize, len: usize) {
+    if !write_combining(a) {
+        metallium_driver_rt::dma::clean(a, len);
+    }
+}
+
 /// How many finished pictures the GPU keeps at once (`GPU_LAYER` slots; the window service uses 0 to 4 for pages that slide, 5 for an overlay such as the drawer and 6 for the
 /// picture under the sliding pages).
 const LAYER_SLOTS: usize = 7;
@@ -573,7 +603,7 @@ impl Gpu3d {
             // how far the list got: the fences it writes (the CCU flush, the cache flush, and the completion word), then the list itself
             let base = va(G3D_RING_VA) + self.size as usize * 4;
             let word = |o: usize| {
-                metallium_driver_rt::dma::flush(base + o, 4);
+                disp_flush(base + o, 4);
                 // SAFETY: words of the scratch page after the ring, inside slot 30's mapping.
                 unsafe { read_volatile((base + o) as *const u32) }
             };
@@ -687,7 +717,7 @@ impl Gpu3d {
         // the CPU's cached copy of the rectangle must not hide, or later overwrite, what the GPU writes
         let t0 = counter();
         for r in y..y + h {
-            metallium_driver_rt::dma::flush(base + (r * W + x) * 4, w * 4);
+            disp_flush(base + (r * W + x) * 4, w * 4);
         }
         let [a, rr, g, b] = [(argb >> 24) as u8, (argb >> 16) as u8, (argb >> 8) as u8, argb as u8];
         let t1 = counter();
@@ -702,7 +732,7 @@ impl Gpu3d {
         }
         let t2 = counter();
         for r in y..y + h {
-            metallium_driver_rt::dma::flush(base + (r * W + x) * 4, w * 4);
+            disp_flush(base + (r * W + x) * 4, w * 4);
         }
         self.t_cache += (t1 - t0 + counter() - t2) / 19;
         self.t_gpu += (t2 - t1) / 19;
@@ -730,8 +760,8 @@ impl Gpu3d {
         // the GPU reads what the CPU wrote (write it back) and writes where the CPU may hold lines (drop them)
         let t0 = counter();
         for r in 0..h {
-            metallium_driver_rt::dma::flush(va_of(sbuf) + ((sy + r) * W + sx) * 4, w * 4);
-            metallium_driver_rt::dma::flush(va_of(dbuf) + ((dy + r) * W + dx) * 4, w * 4);
+            disp_flush(va_of(sbuf) + ((sy + r) * W + sx) * 4, w * 4);
+            disp_flush(va_of(dbuf) + ((dy + r) * W + dx) * 4, w * 4);
         }
         let t1 = counter();
         let mut ok = true;
@@ -747,7 +777,7 @@ impl Gpu3d {
         }
         let t2 = counter();
         for r in 0..h {
-            metallium_driver_rt::dma::flush(va_of(dbuf) + ((dy + r) * W + dx) * 4, w * 4);
+            disp_flush(va_of(dbuf) + ((dy + r) * W + dx) * 4, w * 4);
         }
         self.t_cache += (t1 - t0 + counter() - t2) / 19;
         self.t_gpu += (t2 - t1) / 19;
@@ -770,7 +800,7 @@ impl Gpu3d {
         let sva = if sbuf == BACK_ID { va(BACK_VA) } else { va(FB_VA) };
         let t0 = counter();
         for r in 0..h {
-            metallium_driver_rt::dma::flush(sva + ((y + r) * W + x) * 4, w * 4);
+            disp_flush(sva + ((y + r) * W + x) * 4, w * 4);
         }
         let t1 = counter();
         let mut ok = true;
@@ -808,7 +838,7 @@ impl Gpu3d {
         self.wake();
         let t0 = counter();
         for r in y..y + h {
-            metallium_driver_rt::dma::flush(base + (r * W + x) * 4, w * 4);
+            disp_flush(base + (r * W + x) * 4, w * 4);
         }
         let t1 = counter();
         let mut ok = true;
@@ -825,7 +855,7 @@ impl Gpu3d {
         }
         let t2 = counter();
         for r in y..y + h {
-            metallium_driver_rt::dma::flush(base + (r * W + x) * 4, w * 4);
+            disp_flush(base + (r * W + x) * 4, w * 4);
         }
         self.t_cache += (t1 - t0 + counter() - t2) / 19;
         self.t_gpu += (t2 - t1) / 19;
@@ -845,8 +875,8 @@ impl Gpu3d {
         self.wake();
         let t0 = counter();
         for r in 0..h {
-            metallium_driver_rt::dma::flush(sva + ((sy + r) * W + sx) * 4, w * 4);
-            metallium_driver_rt::dma::flush(dva + ((dy + r) * W + dx) * 4, w * 4);
+            disp_flush(sva + ((sy + r) * W + sx) * 4, w * 4);
+            disp_flush(dva + ((dy + r) * W + dx) * 4, w * 4);
         }
         let t1 = counter();
         let mut ok = true;
@@ -865,7 +895,7 @@ impl Gpu3d {
         }
         let t2 = counter();
         for r in 0..h {
-            metallium_driver_rt::dma::flush(dva + ((dy + r) * W + dx) * 4, w * 4);
+            disp_flush(dva + ((dy + r) * W + dx) * 4, w * 4);
         }
         self.t_cache += (t1 - t0 + counter() - t2) / 19;
         self.t_gpu += (t2 - t1) / 19;
@@ -889,7 +919,7 @@ impl Gpu3d {
         self.wake();
         let t0 = counter();
         for r in y0..y1 {
-            metallium_driver_rt::dma::flush(base + (r * W + x0) * 4, (x1 - x0) * 4);
+            disp_flush(base + (r * W + x0) * 4, (x1 - x0) * 4);
         }
         let t1 = counter();
         let mut ok = true;
@@ -919,7 +949,7 @@ impl Gpu3d {
         }
         let t2 = counter();
         for r in y0..y1 {
-            metallium_driver_rt::dma::flush(base + (r * W + x0) * 4, (x1 - x0) * 4);
+            disp_flush(base + (r * W + x0) * 4, (x1 - x0) * 4);
         }
         self.t_cache += (t1 - t0 + counter() - t2) / 19;
         self.t_gpu += (t2 - t1) / 19;
@@ -946,7 +976,7 @@ impl Gpu3d {
         // (the GPU may touch any pixel: the CPU's cached copy of the whole buffer must not hide or overwrite what it writes)
         let t0 = counter();
         for r in area.1..area.1 + area.3 {
-            metallium_driver_rt::dma::flush(base + (r * W + area.0) * 4, area.2 * 4);
+            disp_flush(base + (r * W + area.0) * 4, area.2 * 4);
         }
         let t1 = counter();
         let mut ok = true;
@@ -965,7 +995,7 @@ impl Gpu3d {
         }
         let t2 = counter();
         for r in area.1..area.1 + area.3 {
-            metallium_driver_rt::dma::flush(base + (r * W + area.0) * 4, area.2 * 4);
+            disp_flush(base + (r * W + area.0) * 4, area.2 * 4);
         }
         self.t_cache += (t1 - t0 + counter() - t2) / 19;
         self.t_gpu += (t2 - t1) / 19;
@@ -993,13 +1023,13 @@ impl Gpu3d {
         self.wake();
         let t0 = counter();
         for r in area.1..area.1 + area.3 {
-            metallium_driver_rt::dma::flush(base + (r * W + area.0) * 4, area.2 * 4);
+            disp_flush(base + (r * W + area.0) * 4, area.2 * 4);
         }
         let t1 = counter();
         let ok = self.mesh_area_draw(pa, area, verts, count, src, filter, blend);
         let t2 = counter();
         for r in area.1..area.1 + area.3 {
-            metallium_driver_rt::dma::flush(base + (r * W + area.0) * 4, area.2 * 4);
+            disp_flush(base + (r * W + area.0) * 4, area.2 * 4);
         }
         self.t_cache += (t1 - t0 + counter() - t2) / 19;
         self.t_gpu += (t2 - t1) / 19;
@@ -1290,7 +1320,7 @@ impl Gpu3d {
         // The window service wrote this rectangle through its own mapping a moment ago: what its CPU still holds of it goes out to memory first, or the GPU reads the buffer's old picture
         // (leftovers of earlier frames: the dropdown's tiles, the drawer's icons, icons that have moved on).
         for r in 0..h {
-            metallium_driver_rt::dma::clean(base + ((y + r) * W + x) * 4, w * 4);
+            disp_clean(base + ((y + r) * W + x) * 4, w * 4);
         }
         let Ok(groups) = a6xx::row_groups(spa, (W * 4) as u32, y as u32, h as u32) else { return false };
         let mut ok = true;
@@ -1313,7 +1343,7 @@ impl Gpu3d {
         }
         for r in 0..h {
             let src = base + ((y + r) * W + x) * 4;
-            metallium_driver_rt::dma::flush(src, w * 4);
+            disp_flush(src, w * 4);
             // SAFETY: a row of the display buffer mapped in `init`, and a row of the picture (checked to fit) in the image pool; the two never overlap.
             unsafe { core::ptr::copy_nonoverlapping(src as *const u32, self.image_px(img, 0, r as u32), w) };
         }
@@ -1343,7 +1373,7 @@ impl Gpu3d {
         self.wake();
         let t0 = counter();
         for r in dr.1..dr.1 + dr.3 {
-            metallium_driver_rt::dma::flush(base + (r * W + dr.0) * 4, dr.2 * 4);
+            disp_flush(base + (r * W + dr.0) * 4, dr.2 * 4);
         }
         let t1 = counter();
         let (x0, y0, x1, y1) = (dr.0 as f32, dr.1 as f32, (dr.0 + dr.2) as f32, (dr.1 + dr.3) as f32);
@@ -1357,7 +1387,7 @@ impl Gpu3d {
         ok &= self.mesh_area_draw(pa, dr, vpa, 6, src, a6xx::Filter::Linear, a6xx::Blend::Premultiplied);
         let t2 = counter();
         for r in dr.1..dr.1 + dr.3 {
-            metallium_driver_rt::dma::flush(base + (r * W + dr.0) * 4, dr.2 * 4);
+            disp_flush(base + (r * W + dr.0) * 4, dr.2 * 4);
         }
         self.t_cache += (t1 - t0 + counter() - t2) / 19;
         self.t_gpu += (t2 - t1) / 19;
@@ -1394,7 +1424,22 @@ fn draw_layer(g: Option<&mut Gpu3d>, buffer: usize, w: [u64; 3]) -> u64 {
         if sx + rw > img.w as usize || sy + rh > img.h as usize || x + rw > u.w as usize || y + rh > u.h as usize {
             return 2;
         }
-        return if g.under_and_picture_to_display(buffer, (x, y, rw, rh), &u, &img, (sx, sy)) { 0 } else { 1 };
+        let (c0, g0, t0) = (g.t_cache, g.t_gpu, counter());
+        let ok = g.under_and_picture_to_display(buffer, (x, y, rw, rh), &u, &img, (sx, sy));
+        if option_env!("FAJITA_GPU_TIMING").is_some() {
+            static N2: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            static S2: [core::sync::atomic::AtomicU64; 4] = [const { core::sync::atomic::AtomicU64::new(0) }; 4];
+            use core::sync::atomic::Ordering::Relaxed;
+            S2[0].fetch_add(g.t_cache - c0, Relaxed);
+            S2[1].fetch_add(g.t_gpu - g0, Relaxed);
+            S2[2].fetch_add((counter() - t0) / 19, Relaxed);
+            S2[3].fetch_add((rw * rh) as u64, Relaxed);
+            if N2.fetch_add(1, Relaxed) % 64 == 63 {
+                let v: [u64; 4] = core::array::from_fn(|k| S2[k].swap(0, Relaxed) / 64);
+                println!("[gpu] picture over the picture under it: {} kpx, caches {} us, GPU {} us, all {} us (average of 64)", v[3] / 1000, v[0], v[1], v[2]);
+            }
+        }
+        return if ok { 0 } else { 1 };
     }
     if sub == 0 {
         // (the same size as before: the memory is reused; another size: the pictures are kept from the start of the pool in the order they come, so all of them go)
@@ -2260,7 +2305,7 @@ pub fn gpu_driver() -> ! {
                     unsafe { write_volatile((base + ((100 + y) * W + 100 + x) * 4) as *mut u32, src_px(x, y)) };
                 }
             }
-            metallium_driver_rt::dma::clean(base + 100 * W * 4, rh * W * 4 + 100 * 4);
+            disp_clean(base + 100 * W * 4, rh * W * 4 + 100 * 4);
             let mut ok = true;
             let t0 = counter();
             ok &= g.display_to_image(0, (100, 100, rw, rh), &a);
