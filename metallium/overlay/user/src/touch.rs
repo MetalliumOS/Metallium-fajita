@@ -108,7 +108,8 @@ static mut STATE: Option<Touch> = None;
 /// How many of the host's `touch` entries were taken, and whether the page is mapped.
 static mut INJECT: (u32, bool) = (0, false);
 
-/// Fingers the host typed (`scripts/phone-ctl.py`): the finger of slot 9 (tracking id 10, which no real contact in these tests uses), as the chip would report it.
+/// Fingers the host typed (`scripts/phone-ctl.py`): the finger of slot 9 (tracking id 10, which no real contact in these tests uses), and a second one for a pinch (kinds 3 to 5:
+/// slot 8, tracking id 11), as the chip would report them.
 fn inject<S: Sink>(s: &mut S) {
     // SAFETY: the input task is single-threaded; only this function touches INJECT.
     let (seen, mapped) = unsafe { *(&raw mut INJECT) };
@@ -135,12 +136,12 @@ fn inject<S: Sink>(s: &mut S) {
         };
         seen = seen.wrapping_add(1);
         n += 1;
-        let slot = 9u32;
+        let (slot, id, kind) = if kind >= 3 { (8u32, 11u32, kind - 3) } else { (9, 10, kind) };
         let (px, py) = (x.min(CLIP_X) * 32767 / CLIP_X, y.min(CLIP_Y) * 32767 / CLIP_Y);
         s.touch(EV_ABS, ABS_MT_SLOT, slot);
         match kind {
             0 => {
-                s.touch(EV_ABS, ABS_MT_TRACKING_ID, 10);
+                s.touch(EV_ABS, ABS_MT_TRACKING_ID, id);
                 s.touch(EV_ABS, ABS_MT_POSITION_X, px);
                 s.touch(EV_ABS, ABS_MT_POSITION_Y, py);
                 s.touch(EV_ABS, ABS_MT_PRESSURE, 40);

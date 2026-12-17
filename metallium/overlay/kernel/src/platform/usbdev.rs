@@ -635,7 +635,7 @@ impl Gadget {
             } else if let Some(n) = parse_load(line) {
                 self.begin_load(n);
             } else if !line.is_empty() {
-                crate::kprintln!("[usbdev] unknown command ({} bytes); known: reboot, bootloader, load <bytes>, touch d|m|u <x> <y>", line.len());
+                crate::kprintln!("[usbdev] unknown command ({} bytes); known: reboot, bootloader, load <bytes>, touch d|m|u|D|M|U <x> <y>", line.len());
             }
             self.rx_len = 0;
         } else {
@@ -719,7 +719,7 @@ impl Gadget {
 }
 
 /// `load <bytes>` at the end of a typed line (leftovers in front are ignored): the byte count.
-/// `touch d|m|u <x> <y>`: a finger down, moved or up at pixel x, y (debugging from the host: `scripts/phone-ctl.py`).
+/// `touch d|m|u <x> <y>`: a finger down, moved or up at pixel x, y (debugging from the host: `scripts/phone-ctl.py`); `D|M|U` the same for a second finger (a pinch).
 fn parse_touch(line: &[u8]) -> Option<(u32, u32, u32)> {
     let at = line.windows(6).rposition(|w| w == b"touch ")?;
     let mut it = line[at + 6..].split(|&b| b == b' ');
@@ -727,6 +727,9 @@ fn parse_touch(line: &[u8]) -> Option<(u32, u32, u32)> {
         b"d" => 0,
         b"m" => 1,
         b"u" => 2,
+        b"D" => 3,
+        b"M" => 4,
+        b"U" => 5,
         _ => return None,
     };
     let mut num = || -> Option<u32> {
