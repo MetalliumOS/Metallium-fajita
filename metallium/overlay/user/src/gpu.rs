@@ -375,7 +375,7 @@ fn disp_clean(a: usize, len: usize) {
 
 /// How many finished pictures the GPU keeps at once (`GPU_LAYER` slots; the window service uses 0 to 4 for pages that slide, 5 for an overlay such as the drawer and 6 for the
 /// picture under the sliding pages).
-const LAYER_SLOTS: usize = 8;
+const LAYER_SLOTS: usize = 9;
 
 /// A picture in the image pool: `pitch` bytes a row (a multiple of 64, what the GPU's textures and targets need), 4 bytes a pixel, in memory the GPU and this driver both reach.
 #[derive(Clone, Copy)]
@@ -1454,7 +1454,19 @@ fn draw_layer(g: Option<&mut Gpu3d>, buffer: usize, w: [u64; 3]) -> u64 {
                     g.img_base = 0;
                 }
                 g.img_used = g.img_base;
-                let Some(i) = g.image_new(rw as u32, rh as u32) else { return 1 };
+                let i = match g.image_new(rw as u32, rh as u32) {
+                    Some(i) => i,
+                    // (no room after the others: they go, and it is kept from the start of the pool)
+                    None if g.layers.iter().any(|l| l.is_some()) => {
+                        lost_others = true;
+                        g.layers = [None; LAYER_SLOTS];
+                        g.img_base = 0;
+                        g.img_used = 0;
+                        let Some(i) = g.image_new(rw as u32, rh as u32) else { return 1 };
+                        i
+                    }
+                    None => return 1,
+                };
                 g.img_base = g.img_used;
                 i
             }
