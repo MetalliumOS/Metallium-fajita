@@ -53,7 +53,7 @@ METALLIUM_OS=$PWD/Metallium-kernel Metallium-fajita/scripts/build-metallium.sh  
 
 Needs: the Rust toolchain the general tree uses (`aarch64-unknown-none-softfloat`), `aarch64-linux-gnu-objcopy`, `dtc`, `mkbootimg`, `gzip`.
 Options: `PHONE_DTB=1` appends the phone's own device tree (from `scripts/pull-device-info.sh`) instead of `boot/fajita.dts`;
-`FAJITA_PHYS_TIMER=1` keeps the general tree's physical timer (see PORT-PLAN.md); `GREETER=<checkout>` and `DESKTOP=<checkout>` (e.g. `../Metallium-greeter`, `../Eclipse-shell`) link a greeter and a desktop into the screen task and put the desktop's programs on the RAM disk; `FAJITA_WFE_IDLE=1` idles with `wfe` and an event stream instead of `wfi` (the old workaround, see below); `METALLIUM_NET` / `METALLIUM_ENTROPY` point at the
+`FAJITA_PHYS_TIMER=1` keeps the general tree's physical timer (see PORT-PLAN.md); `GREETER=<checkout>` and `DESKTOP=<checkout>` (e.g. `../Metallium-greeter`, `../Metallium-window-service`) link a greeter and a desktop into the screen task and put the desktop's programs on the RAM disk; `FAJITA_WFE_IDLE=1` idles with `wfe` and an event stream instead of `wfi` (the old workaround, see below); `METALLIUM_NET` / `METALLIUM_ENTROPY` point at the
 sibling repositories when they are not next to the general tree; `DISK` names another disk image.
 
 ## Running (one boot from RAM)
@@ -76,7 +76,7 @@ discards it). `FAJITA_PMIC_SURVEY=1` dumps the power chips' registers (charger, 
 `FAJITA_WATCHDOG=20 FAJITA_CRASH_DUMP=<seconds>` runs the image for that long, then stops the phone in Qualcomm crash dump mode on purpose; `scripts/read-dump-log.sh` then reads the whole kernel log
 (the pstore console zone, via Sahara memory debug over USB) and restarts the phone into LineageOS. Use the phone normally during the wait. A real crash ends in the same mode, so its log is readable too.
 `FAJITA_SHOW_POINTER=1` draws the shell's mouse arrow (hidden by default: a phone has no mouse). A full-screen app window needs 4936 pages of buffers on this screen (see `SHM_MAX_PAGES` in the
-general kernel and `MAX_POOL_PAGES` in eclipse-proto), which is why those limits are 16384 pages and the console's quota (`CONSOLE_HEAP_PAGES`) is 40000.
+general kernel and `MAX_POOL_PAGES` in the old desktop's protocol), which is why those limits are 16384 pages and the console's quota (`CONSOLE_HEAP_PAGES`) is 40000.
 
 ## Entropy
 The kernel seeds its generator from the SoC's own random generator (`qrng@793000`, `prng.rs`): the driver votes `gcc_prng_ahb_clk` on in the GCC (reading the page with the clock off
