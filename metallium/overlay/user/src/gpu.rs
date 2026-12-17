@@ -400,6 +400,8 @@ struct Image {
 enum Dest {
     Display(usize),
     Image(Image),
+    /// A display buffer at this GPU address, drawn without looking after the CPU's caches (the scene's: the caller saw to them once for the whole frame).
+    Screen(u64),
 }
 
 /// `GPU_PICTURE`: the compositor's window pictures, kept in the pool until freed. Sub-op 0 makes picture `id` (`w1` = w | h << 16; a picture it already had goes), 1 frees it, 2 copies
@@ -1166,6 +1168,51 @@ impl Gpu3d {
         self.textured_mesh_3d(t, a6xx::Rect { x: 0, y: 0, w: dst.w, h: dst.h }, vpa, 6, s, filter, ident, blend)
     }
 
+    /// [`Gpu3d::image_draw`] from any source the texture unit can read (the even rows of a display buffer, say).
+    #[allow(clippy::too_many_arguments)]
+    fn source_draw(&mut self, s: a6xx::Source, sr: (f32, f32, f32, f32), dst: &Image, dr: (u32, u32, u32, u32), filter: a6xx::Filter, blend: a6xx::Blend) -> bool {
+        if self.dead || dr.0 + dr.2 > dst.w || dr.1 + dr.3 > dst.h || dr.2 == 0 || dr.3 == 0 {
+            return false;
+        }
+        self.wake();
+        let (x0, y0, x1, y1) = (dr.0 as f32, dr.1 as f32, (dr.0 + dr.2) as f32, (dr.1 + dr.3) as f32);
+        let vpa = self.put_quad([(x0, y0, sr.0, sr.1), (x1, y0, sr.0 + sr.2, sr.1), (x1, y1, sr.0 + sr.2, sr.1 + sr.3), (x0, y1, sr.0, sr.1 + sr.3)]);
+        let ident = a6xx::Transform { x_add: 0.0, y_mul: 1.0, y_add: 0.0 };
+        self.last_use = counter();
+        self.textured_mesh_3d(self.image_target(dst), a6xx::Rect { x: 0, y: 0, w: dst.w, h: dst.h }, vpa, 6, s, filter, ident, blend)
+    }
+
+    /// A mesh (textured when `tex` is given) into the display buffer at `pa`, limited to `area`, as its two groups of rows; the CPU's caches are the caller's.
+    #[allow(clippy::too_many_arguments)]
+    fn screen_draw(&mut self, pa: u64, area: (usize, usize, usize, usize), verts: u64, count: u32, tex: Option<(a6xx::Source, a6xx::Filter)>, blend: a6xx::Blend) -> bool {
+        if self.dead || area.2 == 0 || area.3 == 0 || area.0 + area.2 > W || area.1 + area.3 > H {
+            return false;
+        }
+        self.wake();
+        let Ok(groups) = a6xx::row_groups(pa, (W * 4) as u32, 0, H as u32) else { return false };
+        let mut ok = true;
+        for gr in groups.iter().flatten() {
+            let t = a6xx::Target { addr: gr.surface.addr, pitch: gr.surface.pitch, height: gr.rows };
+            let step = gr.row_step as f32;
+            let tr = a6xx::Transform { x_add: gr.x_off as f32, y_mul: 1.0 / step, y_add: 0.5 - (gr.first_row as f32 + 0.5) / step };
+            if let Some(clip) = group_clip(gr, area) {
+                ok &= match tex {
+                    Some((src, filter)) => self.textured_mesh_3d(t, clip, verts, count, src, filter, tr, blend),
+                    None => self.mesh_3d(t, clip, verts, count, tr, blend),
+                };
+            }
+        }
+        self.last_use = counter();
+        ok
+    }
+
+    /// The even rows of the display buffer at `pa` as a texture (`W` x `H / 2`; its x places are moved by the returned offset).
+    fn screen_even_rows(&self, pa: u64) -> Option<(a6xx::Source, u32)> {
+        let groups = a6xx::row_groups(pa, (W * 4) as u32, 0, H as u32).ok()?;
+        let g = groups.iter().flatten().find(|g| g.first_row == 0)?;
+        Some((a6xx::Source { addr: g.surface.addr, pitch: g.surface.pitch, width: W as u32 + g.x_off, height: g.rows }, g.x_off))
+    }
+
     /// `src` blurred into `dst` (the same size) by about `blur` pixels (a Gaussian's sigma), all on the GPU with the linear filter: reduced by 2 until the blur is 1.5 to 3 texels, an even number of passes
     /// that each sample half a texel off (a linear sample there is the mean of 2 x 2 texels, so each pass is a 2 x 2 box, and the passes add up to a Gaussian), and enlarged back. Works in
     /// temporary pictures of the pool (given back at the end). `false` when the blur is under 3 pixels (nothing to gain: the caller blurs on the CPU), the pool is short or a draw was refused.
@@ -1269,13 +1316,16 @@ impl Gpu3d {
     /// A scene's glass pane over `r` of the frame picture `frame`, at half size where it can be: the backdrop is reduced by 2 straight from the frame (each texel the mean of 2 x 2 pixels), blurred
     /// there by half the blur, both small pictures tinted, and only then is the pane drawn at full size, once (the middle from the blurred picture, the rim from the sharp one, both enlarged by the
     /// linear filter). Against [`Gpu3d::glass_pane`]: no full-size copy, no blur back up to full size, no full-size tint pass.
-    fn scene_glass(&mut self, frame: &Image, shape: (i32, i32, i32, i32), r: (usize, usize, usize, usize), g: &GlassLook) -> bool {
+    fn scene_glass(&mut self, screen: u64, shape: (i32, i32, i32, i32), r: (usize, usize, usize, usize), g: &GlassLook) -> bool {
         let (hw, hh) = (r.2.div_ceil(2) as u32, r.3.div_ceil(2) as u32);
         let mark = self.img_used;
         let ok = (|| {
             let back = self.image_new(hw, hh)?;
             let blurred = self.image_new(hw, hh)?;
-            let ok = self.image_draw(frame, (r.0 as f32, r.1 as f32, r.2 as f32, r.3 as f32), &back, (0, 0, hw, hh), a6xx::Filter::Linear, a6xx::Blend::None);
+            // (from the screen's even rows: they are already half the height, so a half-size picture of them is the 2 x 2 mean's worth, each texel the mean of 2 pixels of a row)
+            let (even, xo) = self.screen_even_rows(screen)?;
+            let sr = ((r.0 as u32 + xo) as f32, r.1 as f32 / 2.0, r.2 as f32, r.3 as f32 / 2.0);
+            let ok = self.source_draw(even, sr, &back, (0, 0, hw, hh), a6xx::Filter::Linear, a6xx::Blend::None);
             let m = self.img_used;
             let ok = ok && self.blur_levels_at(&back, &blurred, (g.blur / 2).max(3), 1.5);
             self.img_used = m;
@@ -1298,7 +1348,7 @@ impl Gpu3d {
                     return None;
                 }
             }
-            self.glass_draw(Dest::Image(*frame), shape, r, &back, &blurred, g, false).then_some(())
+            self.glass_draw(Dest::Screen(screen), shape, r, &back, &blurred, g, false).then_some(())
         })()
         .is_some();
         self.img_used = mark;
@@ -1399,6 +1449,7 @@ impl Gpu3d {
     fn dest_textured(&mut self, dest: Dest, area: (usize, usize, usize, usize), verts: u64, count: u32, src: a6xx::Source, filter: a6xx::Filter, blend: a6xx::Blend) -> bool {
         match dest {
             Dest::Display(b) => self.textured_mesh_area_3d(b, area, verts, count, src, filter, blend),
+            Dest::Screen(pa) => self.screen_draw(pa, area, verts, count, Some((src, filter)), blend),
             Dest::Image(img) => {
                 if self.dead || area.2 == 0 || area.3 == 0 || area.0 + area.2 > img.w as usize || area.1 + area.3 > img.h as usize {
                     return false;
@@ -1417,6 +1468,7 @@ impl Gpu3d {
     fn dest_mesh(&mut self, dest: Dest, area: (usize, usize, usize, usize), verts: u64, count: u32, blend: a6xx::Blend) -> bool {
         match dest {
             Dest::Display(b) => self.mesh_area_3d(b, area, verts, count, blend),
+            Dest::Screen(pa) => self.screen_draw(pa, area, verts, count, None, blend),
             Dest::Image(img) => {
                 if self.dead || area.2 == 0 || area.3 == 0 || area.0 + area.2 > img.w as usize || area.1 + area.3 > img.h as usize {
                     return false;
@@ -1451,15 +1503,6 @@ impl Gpu3d {
         }
     }
 
-    /// The frame's picture (the screen's size), made the first time.
-    fn frame_pic(&mut self) -> Option<Image> {
-        if let Some(f) = self.pics[PICS - 1] {
-            return Some(f);
-        }
-        let f = self.pic_alloc(W as u32, H as u32)?;
-        self.pics[PICS - 1] = Some(f);
-        Some(f)
-    }
 
     /// The rectangle `(x, y, w, h)` of display buffer `buffer` copied by the GPU into picture `img` with its top left at `at`.
     fn display_to_pic(&mut self, buffer: usize, (x, y, w, h): (usize, usize, usize, usize), img: &Image, at: (u32, u32)) -> bool {
@@ -1769,21 +1812,33 @@ fn draw_scene(g: Option<&mut Gpu3d>, buffer: usize, w: [u64; 3]) -> u64 {
     let (off, n, out) = (w[1] as usize, w[2] as usize, ((w[0] >> 16) & 0xFF) as usize);
     let Some(g) = g else { return 1 };
     let Some((_, base)) = g.display(buffer) else { return 2 };
-    if n == 0 || n > MAX || off % 4 != 0 || off + n * 32 > W * H * 4 || g.display(out).is_none() {
+    if n == 0 || n > MAX || off % 4 != 0 || off + n * 32 > W * H * 4 {
         return 2;
     }
-    let Some(frame) = g.frame_pic() else { return 1 };
+    let Some((screen, _)) = g.display(out) else { return 2 };
     disp_flush(base + off, n * 32);
+    // The scene is drawn straight into the buffer that is presented (no frame picture, no copy at the end). The list is in that buffer too, at its end: it is copied into the pool first
+    // (kept there for the whole scene, under the pictures each entry takes and gives back), and nothing of the CPU's is left dirty in the buffer (the list was flushed above, the
+    // service's uploads were cleaned when they were read), so the GPU's pixels are not overwritten by a cache line written back later.
+    g.images_reset();
+    let keep = g.img_base;
+    let Some((list, _)) = g.pool_bytes(n * 32) else { return 1 };
+    for i in 0..n * 8 {
+        // SAFETY: the list in display buffer `buffer` (checked above) and the pool block just taken, `n * 32` bytes each.
+        unsafe { write_volatile((list + i * 4) as *mut u32, core::ptr::read_volatile((base + off + i * 4) as *const u32)) };
+    }
+    g.img_base = g.img_used;
     let t0 = counter();
     let mut ok = true;
     let (sw, sh) = (W as i32, H as i32);
-    let fd = Dest::Image(frame);
+    let fd = Dest::Screen(screen);
+    let mut bad = false;
     let ops0 = g.ops;
     let mut kinds = [0u64; 3];
     for e in 0..n {
         let te = counter();
-        // SAFETY: inside display buffer `buffer` (checked above: `off + n * 32` bytes fit), mapped for the driver's life.
-        let word = |k: usize| unsafe { core::ptr::read_volatile((base + off + e * 32 + k * 4) as *const u32) };
+        // SAFETY: inside the list's pool block (`n * 32` bytes; `k` reaches into the next entry only when there is one).
+        let word = |k: usize| unsafe { core::ptr::read_volatile((list + e * 32 + k * 4) as *const u32) };
         let place = |v: u32| ((v & 0xFFFF) as u16 as i16 as i32, (v >> 16) as u16 as i16 as i32);
         let size = |v: u32| ((v & 0xFFFF) as i32, (v >> 16) as i32);
         g.images_reset();
@@ -1797,10 +1852,13 @@ fn draw_scene(g: Option<&mut Gpu3d>, buffer: usize, w: [u64; 3]) -> u64 {
                         continue;
                     }
                 }
-                // (a colour drawn into a picture lands with red and blue the other way round from a display buffer: given swapped, it reads 0xRRGGBB as the pictures copied in do)
+                // (a colour the pipeline draws lands with red and blue the other way round from the buffers' pixels: given swapped, it reads 0xRRGGBB as the pictures do)
                 let c = swap_rb(word(1));
                 let rgba = [((c >> 16) & 0xFF) as f32 / 255.0, ((c >> 8) & 0xFF) as f32 / 255.0, (c & 0xFF) as f32 / 255.0, 1.0];
-                let Some((va_, pa)) = g.pool_bytes(6 * 12) else { return 1 };
+                let Some((va_, pa)) = g.pool_bytes(6 * 12) else {
+                    ok = false;
+                    break;
+                };
                 let (fw, fh) = (W as f32, H as f32);
                 for (i, &(px, py)) in [(0.0, 0.0), (fw, 0.0), (fw, fh), (0.0, 0.0), (fw, fh), (0.0, fh)].iter().enumerate() {
                     for (j, wd) in a6xx::vertex_words(&a6xx::Vertex { x: px, y: py, rgba }).iter().enumerate() {
@@ -1822,7 +1880,10 @@ fn draw_scene(g: Option<&mut Gpu3d>, buffer: usize, w: [u64; 3]) -> u64 {
                 let Some((dr, (ox, oy))) = clip_place(px, py, pw, ph, sw, sh) else { continue };
                 let blend = if (word(0) >> 8) & 0xFF == 1 { a6xx::Blend::Premultiplied } else { a6xx::Blend::None };
                 let sr = ((sx + ox) as f32, (sy + oy) as f32, dr.2 as f32, dr.3 as f32);
-                ok &= g.image_draw(&pic, sr, &frame, (dr.0 as u32, dr.1 as u32, dr.2 as u32, dr.3 as u32), a6xx::Filter::Nearest, blend);
+                let (x0, y0, x1, y1) = (dr.0 as f32, dr.1 as f32, (dr.0 + dr.2) as f32, (dr.1 + dr.3) as f32);
+                let vpa = g.put_quad([(x0, y0, sr.0, sr.1), (x1, y0, sr.0 + sr.2, sr.1), (x1, y1, sr.0 + sr.2, sr.1 + sr.3), (x0, y1, sr.0, sr.1 + sr.3)]);
+                let src = g.image_source(&pic);
+                ok &= g.dest_textured(fd, dr, vpa, 6, src, a6xx::Filter::Nearest, blend);
             }
             2 => {
                 let k = word(1);
@@ -1834,22 +1895,28 @@ fn draw_scene(g: Option<&mut Gpu3d>, buffer: usize, w: [u64; 3]) -> u64 {
                 if r.2 < 8 || r.3 < 8 || look.blur < 3 {
                     continue;
                 }
-                ok &= g.scene_glass(&frame, (px, py, pw, ph), r, &look);
+                ok &= g.scene_glass(screen, (px, py, pw, ph), r, &look);
             }
-            _ => return 2,
+            _ => {
+                bad = true;
+                break;
+            }
         }
         kinds[(word(0) & 0xFF).min(2) as usize] += counter() - te;
         if !ok {
             break;
         }
     }
+    g.img_base = keep;
     g.images_reset();
     let t1 = counter();
-    ok &= g.image_to_display(out, (0, 0, W, H), &frame, (0.0, 0.0, W as f32, H as f32), a6xx::Filter::Nearest, a6xx::Blend::None);
+    if bad {
+        return 2;
+    }
     if option_env!("FAJITA_GPU_TIMING").is_some() {
         static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
         if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % 64 == 0 {
-            println!("[gpu] scene of {n}: drawing {} us (clear {}, pictures {}, glass {}; {} command lists), out to the buffer {} us", (t1 - t0) / 19, kinds[0] / 19, kinds[1] / 19, kinds[2] / 19, g.ops.wrapping_sub(ops0), (counter() - t1) / 19);
+            println!("[gpu] scene of {n}: drawing {} us (clear {}, pictures {}, glass {}; {} command lists), straight into the buffer", (t1 - t0) / 19, kinds[0] / 19, kinds[1] / 19, kinds[2] / 19, g.ops.wrapping_sub(ops0));
         }
     }
     if ok { 0 } else { 1 }
