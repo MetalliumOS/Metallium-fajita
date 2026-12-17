@@ -6,9 +6,13 @@ The port of [Metallium-OS](https://github.com/MetalliumOS/Metallium-kernel) to t
 platform layer for the phone and its drivers, the display and disk drivers, the device tree the boot loader needs, and scripts that build a
 boot image, start it **from RAM** (nothing is flashed) and read its log back afterwards.
 
-**Status: written and built, not yet run on the phone.** The image builds against the current general tree and the device-tree parser was
-checked on the host against the phone's own tree. Nothing here has been booted yet; see `PORT-PLAN.md` for what is expected to work, the risks,
-and the order of testing.
+**Status: it boots and runs on the phone** (from RAM with `fastboot boot`; nothing of the phone's own system is overwritten). Working today:
+the display (two scanned-out buffers, tear-free flips), touch (ten fingers), the volume and power keys, the USB-C port as a live log and command
+serial port, persistent encrypted data in the last gigabyte of the data partition (guarded UFS writes), the greeter and the Metallium-window-service
+desktop, and the Adreno 630 GPU: 2D fills and copies, the 3D pipeline (blends, textures, triangles, meshes), blur and glass panes, and kept pictures
+that the compositor draws parts of (the home screen's pages slide as GPU pictures). The modem is started from its signed firmware and reports READY;
+the data stack on top of it (mobile data) is not done. Audio is experimental. Not audited, and it is one developer's phone: expect rough edges.
+`PORT-PLAN.md` has the plan, the risks and the order things were tested in.
 
 Like the ROCK 3C port, the drivers were written using Linux sources as reference for register offsets and sequences, so **this whole repository is
 licensed GPL-2.0-only** (`LICENSE`). Every source file carries an SPDX header, and where each fact comes from is in `PROVENANCE-FAJITA.md`.
@@ -75,7 +79,7 @@ discards it). `FAJITA_PMIC_SURVEY=1` dumps the power chips' registers (charger, 
 ## Reading the log without a screen photo
 `FAJITA_WATCHDOG=20 FAJITA_CRASH_DUMP=<seconds>` runs the image for that long, then stops the phone in Qualcomm crash dump mode on purpose; `scripts/read-dump-log.sh` then reads the whole kernel log
 (the pstore console zone, via Sahara memory debug over USB) and restarts the phone into LineageOS. Use the phone normally during the wait. A real crash ends in the same mode, so its log is readable too.
-`FAJITA_SHOW_POINTER=1` draws the shell's mouse arrow (hidden by default: a phone has no mouse). A full-screen app window needs 4936 pages of buffers on this screen (see `SHM_MAX_PAGES` in the
+`FAJITA_SHOW_POINTER=1` draws the mouse arrow (hidden by default: a phone has no mouse). A full-screen app window needs 4936 pages of buffers on this screen (see `SHM_MAX_PAGES` in the
 general kernel and `MAX_POOL_PAGES` in the old desktop's protocol), which is why those limits are 16384 pages and the console's quota (`CONSOLE_HEAP_PAGES`) is 40000.
 
 ## Entropy
@@ -94,6 +98,8 @@ pstore zone at 0xAC440000). `FAJITA_WFE_IDLE=1` brings back the old `wfe` workar
 
 The display's scanout buffer is mapped as normal cached memory and each copied row is cleaned to memory (`gpu.rs`); as device memory a full-screen copy was far too slow.
 
+The window service's two screen buffers (`OBJ_GPU_FB`, `OBJ_GPU_FB_BACK`) are different: they are **write-combining** (normal non-cacheable memory, the kernel's `AUX_WRITE_COMBINE` flag on a DMA object, `Perm::WriteCombine`), so the CPU's stores stream out and nothing of them is in the caches: the display driver does no cache cleaning around the GPU's draws into them (it was most of the cost of a draw: about 1.3 ms of 1.5 per call), and the window service waits for its own writes to finish (`dsb sy`) before it asks the GPU to read them.
+
 
 `FAJITA_GPU3D=1` (with `ZAP_FW=<the phone's own a630_zap.elf>`): the kernel brings the Adreno 630 up at boot and leaves it on; the display driver task gets its ring and register page and proves it with a fence of its own.
 
@@ -101,9 +107,9 @@ With `FAJITA_GPU3D=1` the display driver also fills rectangles of its buffers wi
 
 The driver builds its GPU command lists with `metallium-a6xx` from the Metallium-graphics repository (checked out next to this one, or `METALLIUM_GRAPHICS=<path>`); the GPU's power, firmware and memory protection stay here.
 
-## Not done: the GPU's 3D pipeline (deliberately parked)
+## The GPU's 3D pipeline
 
-Fills and copies run on the 2D engine. Alpha blending, textured quads and triangles would need the 3D pipeline, which is not needed for the accelerated desktop (the CPU compositor blends correctly, only slower). Scoping done so far: Turnip's blitter (`tu_clear_blit.cc`, `r3d_*`) draws a rectangle as a 2-vertex RECTLIST with two tiny shaders (clear VS: 8 instructions, FS: 4 moves; both fit one 128-byte block; `Metallium-graphics/tools/ir3asm/ir3gen.c` compiles them). The remaining work is the state: `tu6_init_hw`, the shader/varying/stage registers, render-target, blend and scissor state, CCU/cache flushes (a few hundred lines from `tu_shader.cc`, `tu_pipeline.cc`, `tu_cmd_buffer.cc`), best done by compiling the real Mesa functions against a small shim rather than copying by hand. Expect many phone runs: a wrong register can hang the GPU and reset the phone without a log.
+Done (it was parked once): solid and blended fills, textured copies and blends, triangles and meshes run on the 3D pipeline (`GPU_BLEND_FILL`, `GPU_BLIT`, `GPU_TRIANGLE`, and the picture ops built on them); glass panes (`GPU_GLASS`) and kept pictures (`GPU_LAYER`: a finished picture stays on the GPU, and parts of it are drawn, blended, in one call) sit on top. The notes below are the original scoping, kept for the reasoning. Alpha blending, textured quads and triangles would need the 3D pipeline, which is not needed for the accelerated desktop (the CPU compositor blends correctly, only slower). Scoping done so far: Turnip's blitter (`tu_clear_blit.cc`, `r3d_*`) draws a rectangle as a 2-vertex RECTLIST with two tiny shaders (clear VS: 8 instructions, FS: 4 moves; both fit one 128-byte block; `Metallium-graphics/tools/ir3asm/ir3gen.c` compiles them). The remaining work is the state: `tu6_init_hw`, the shader/varying/stage registers, render-target, blend and scissor state, CCU/cache flushes (a few hundred lines from `tu_shader.cc`, `tu_pipeline.cc`, `tu_cmd_buffer.cc`), best done by compiling the real Mesa functions against a small shim rather than copying by hand. Expect many phone runs: a wrong register can hang the GPU and reset the phone without a log.
 
 ## Tear-free display: two scanned-out buffers
 
