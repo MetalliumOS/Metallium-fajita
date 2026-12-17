@@ -1,6 +1,6 @@
 # OnePlus 6T port plan
 
-Goal: Metallium-OS's console on the 6T's screen, typed into with a USB keyboard, started with `fastboot boot` (nothing flashed).
+Goal: MetalliumOS's console on the 6T's screen, typed into with a USB keyboard, started with `fastboot boot` (nothing flashed).
 
 ## Design in one paragraph
 ABL (the boot loader) enters at EL1 with the display already running a splash framebuffer. Metallium leaves the first GiB of DRAM (all firmware

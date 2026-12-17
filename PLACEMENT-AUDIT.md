@@ -43,7 +43,7 @@ Nothing in them is a stack. (The RMI4 and bq27xxx register layouts are specific 
 |---|---|
 | Metallium-audio | right: the stack (format, mixer, tone, `Output` trait); depends on no driver |
 | Metallium-networking, -entropy, -input | right: stacks and services in their own repositories |
-| Metallium-os-rock3c | right: board drivers (its `audiod.rs` is the model for the 6T's) |
+| MetalliumOS-rock3c | right: board drivers (its `audiod.rs` is the model for the 6T's) |
 | Metallium-kernel (general tree) | `uart`, `gic`, `smmu`, `pci`: interrupt controller, IOMMU, bus enumeration: kernel mechanism, right. Drivers there are user tasks (`blk`, `gpu`, `kbd`, `xhci`, virtio) |
 | Metallium-window-service / Metallium-graphics | desktop and drawing: no drivers (graphics holds the Adreno command streams, which touch no hardware) |
 

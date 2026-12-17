@@ -1,8 +1,8 @@
-# Metallium-OS drivers: OnePlus 6T (fajita)
+# MetalliumOS drivers: OnePlus 6T (fajita)
 
-> Part of [Metallium-OS](https://github.com/MetalliumOS). A board port: it is not in the top-level [Metallium-OS](https://github.com/MetalliumOS/Metallium-OS) clone, because the QEMU build does not need it.
+> Part of [MetalliumOS](https://github.com/MetalliumOS). A board port: it is not in the top-level [MetalliumOS](https://github.com/MetalliumOS/MetalliumOS) clone, because the QEMU build does not need it.
 
-The port of [Metallium-OS](https://github.com/MetalliumOS/Metallium-kernel) to the OnePlus 6T (Qualcomm SDM845, codename *fajita*): the kernel's
+The port of [MetalliumOS](https://github.com/MetalliumOS/Metallium-kernel) to the OnePlus 6T (Qualcomm SDM845, codename *fajita*): the kernel's
 platform layer for the phone and its drivers, the display and disk drivers, the device tree the boot loader needs, and scripts that build a
 boot image, start it **from RAM** (nothing is flashed) and read its log back afterwards.
 
@@ -16,7 +16,7 @@ the data stack on top of it (mobile data) is not done. Audio is experimental. No
 
 Like the ROCK 3C port, the drivers were written using Linux sources as reference for register offsets and sequences, so **this whole repository is
 licensed GPL-2.0-only** (`LICENSE`). Every source file carries an SPDX header, and where each fact comes from is in `PROVENANCE-FAJITA.md`.
-Metallium-OS itself (Apache-2.0 OR MIT) contains none of this code, and nothing from here goes back into it.
+MetalliumOS itself (Apache-2.0 OR MIT) contains none of this code, and nothing from here goes back into it.
 
 ## What is here
 
