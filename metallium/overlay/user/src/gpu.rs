@@ -410,7 +410,7 @@ const GPU_PICTURE: u64 = 48;
 /// `GPU_SCENE`: a frame drawn by the GPU from the pictures. The buffer named in the first word holds `w2` entries of 8 words (32 bytes) from byte `w1`; the frame is drawn
 /// into a picture of the screen's size, then copied into display buffer `w0 >> 16 & 0xFF` (0 or `BACK_ID`), for the client to present. Entries (first word's low byte = kind):
 /// 0 clear (`[1]` = 0xRRGGBB); 1 picture (`[0] >> 8 & 0xFF` = 1 blend premultiplied, 0 replace; `[1]` = id; `[2]` = source x | y << 16; `[3]` = place x | y << 16, each a signed
-/// 16-bit number; `[4]` = w | h << 16); 2 glass over what is drawn so far (`[1]` = blur | radius << 8 | edge << 16 | refract << 24 (signed); `[2]` = tint 0xRRGGBB | alpha << 24;
+/// 16-bit number; `[4]` = w | h << 16; with `[0]` bit 16 set it is drawn scaled, filtered, onto a rectangle of `[5]` = w | h << 16 at the place); 2 glass over what is drawn so far (`[1]` = blur | radius << 8 | edge << 16 | refract << 24 (signed); `[2]` = tint 0xRRGGBB | alpha << 24;
 /// `[3]`, `[4]` the rectangle as for a picture). Replies as `GPU_PICTURE`.
 const GPU_SCENE: u64 = 49;
 /// How many pictures (`GPU_PICTURE` ids 0 to `PICS - 2`; the last is the frame's).
@@ -1743,19 +1743,26 @@ fn scene_test(g3d: &mut Option<Gpu3d>) {
     let up = picture_op(Some(g), BACK_ID, [GPU_PICTURE | 2 << 16, 64 << 32 | 64 << 48, 0]);
     // the entries at byte 4096 * 64 of the second buffer (past the square)
     let off = 4096 * 64;
-    let entries: [[u32; 8]; 3] = [[0, 0x0000FF, 0, 0, 0, 0, 0, 0], [1 | 1 << 8, 0, 0, 100 | 100 << 16, 64 | 64 << 16, 0, 0, 0], [2, 8 | 8 << 8 | 4 << 16, 0x0000FF00 | 0x40 << 24, 132 | 80 << 16, 100 | 100 << 16, 0, 0, 0]];
+    // (then the square scaled: halved at (300, 300), and doubled, partly off the left edge, at (-16, 400))
+    let entries: [[u32; 8]; 5] = [
+        [0, 0x0000FF, 0, 0, 0, 0, 0, 0],
+        [1 | 1 << 8, 0, 0, 100 | 100 << 16, 64 | 64 << 16, 0, 0, 0],
+        [2, 8 | 8 << 8 | 4 << 16, 0x0000FF00 | 0x40 << 24, 132 | 80 << 16, 100 | 100 << 16, 0, 0, 0],
+        [1 | 1 << 8 | 1 << 16, 0, 0, 300 | 300 << 16, 64 | 64 << 16, 32 | 32 << 16, 0, 0],
+        [1 | 1 << 8 | 1 << 16, 0, 0, (-16i16 as u16 as u32) | 400 << 16, 64 | 64 << 16, 128 | 128 << 16, 0, 0],
+    ];
     for (e, ent) in entries.iter().enumerate() {
         for (k, &v) in ent.iter().enumerate() {
             put(back + off, e * 8 + k, v);
         }
     }
-    disp_clean(back + off, 3 * 32);
+    disp_clean(back + off, 5 * 32);
     let t1 = counter();
-    let drawn = draw_scene(Some(g), BACK_ID, [GPU_SCENE | 0 << 16, off as u64, 3]);
+    let drawn = draw_scene(Some(g), BACK_ID, [GPU_SCENE | 0 << 16, off as u64, 5]);
     let t2 = counter();
     disp_flush(front, W * H * 4);
     let px = |x: usize, y: usize| unsafe { core::ptr::read_volatile((front + (y * W + x) * 4) as *const u32) };
-    println!("[scene-test] picture made {made}, uploaded {up} ({} us); scene {drawn} ({} us); clear at (10,10) {:#x} (want blue), square at (110,110) {:#x} (want red), under the glass at (150,150) {:#x} (want red with a little green)", (t1 - t0) / 19, (t2 - t1) / 19, px(10, 10), px(110, 110), px(150, 150));
+    println!("[scene-test] picture made {made}, uploaded {up} ({} us); scene {drawn} ({} us); clear at (10,10) {:#x} (want blue), square at (110,110) {:#x} (want red), under the glass at (150,150) {:#x} (want red with a little green); scaled: (310,310) {:#x} (want red), (334,310) {:#x} (want blue), (50,450) {:#x} (want red), (115,450) {:#x} (want blue)", (t1 - t0) / 19, (t2 - t1) / 19, px(10, 10), px(110, 110), px(150, 150), px(310, 310), px(334, 310), px(50, 450), px(115, 450));
     let _ = picture_op(Some(g), BACK_ID, [GPU_PICTURE | 1 << 16, 0, 0]);
 }
 
@@ -1886,6 +1893,25 @@ fn draw_scene(g: Option<&mut Gpu3d>, buffer: usize, w: [u64; 3]) -> u64 {
                 let (sx, sy) = (word(2) & 0xFFFF, word(2) >> 16);
                 let (px, py) = place(word(3));
                 let (pw, ph) = size(word(4));
+                if (word(0) >> 16) & 1 == 1 {
+                    // scaled: the part (sx, sy, pw, ph) of the picture onto the rectangle at (px, py) of `word(5)`'s size, filtered (the window service's `SET_SCALE`)
+                    let (dw, dh) = size(word(5));
+                    let pw = pw.min(pic.w as i32 - sx as i32);
+                    let ph = ph.min(pic.h as i32 - sy as i32);
+                    if pw <= 0 || ph <= 0 || dw <= 0 || dh <= 0 {
+                        continue;
+                    }
+                    let Some((dr, (ox, oy))) = clip_place(px, py, dw, dh, sw, sh) else { continue };
+                    let (ku, kv) = (pw as f32 / dw as f32, ph as f32 / dh as f32);
+                    let (u0, v0) = (sx as f32 + ox as f32 * ku, sy as f32 + oy as f32 * kv);
+                    let (u1, v1) = (u0 + dr.2 as f32 * ku, v0 + dr.3 as f32 * kv);
+                    let blend = if (word(0) >> 8) & 0xFF == 1 { a6xx::Blend::Premultiplied } else { a6xx::Blend::None };
+                    let (x0, y0, x1, y1) = (dr.0 as f32, dr.1 as f32, (dr.0 + dr.2) as f32, (dr.1 + dr.3) as f32);
+                    let vpa = g.put_quad([(x0, y0, u0, v0), (x1, y0, u1, v0), (x1, y1, u1, v1), (x0, y1, u0, v1)]);
+                    let src = g.image_source(&pic);
+                    ok &= g.dest_textured(fd, dr, vpa, 6, src, a6xx::Filter::Linear, blend);
+                    continue;
+                }
                 let pw = pw.min(pic.w as i32 - sx as i32);
                 let ph = ph.min(pic.h as i32 - sy as i32);
                 let Some((dr, (ox, oy))) = clip_place(px, py, pw, ph, sw, sh) else { continue };
