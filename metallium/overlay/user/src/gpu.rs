@@ -343,8 +343,9 @@ struct Gpu3d {
     img_base: usize,
 }
 
-/// How many finished pictures the GPU keeps at once (`GPU_LAYER` slots).
-const LAYER_SLOTS: usize = 6;
+/// How many finished pictures the GPU keeps at once (`GPU_LAYER` slots; the window service uses 0 to 4 for pages that slide, 5 for an overlay such as the drawer and 6 for the
+/// picture under the sliding pages).
+const LAYER_SLOTS: usize = 7;
 
 /// A picture in the image pool: `pitch` bytes a row (a multiple of 64, what the GPU's textures and targets need), 4 bytes a pixel, in memory the GPU and this driver both reach.
 #[derive(Clone, Copy)]
@@ -995,6 +996,19 @@ impl Gpu3d {
             metallium_driver_rt::dma::flush(base + (r * W + area.0) * 4, area.2 * 4);
         }
         let t1 = counter();
+        let ok = self.mesh_area_draw(pa, area, verts, count, src, filter, blend);
+        let t2 = counter();
+        for r in area.1..area.1 + area.3 {
+            metallium_driver_rt::dma::flush(base + (r * W + area.0) * 4, area.2 * 4);
+        }
+        self.t_cache += (t1 - t0 + counter() - t2) / 19;
+        self.t_gpu += (t2 - t1) / 19;
+        self.last_use = counter();
+        ok
+    }
+
+    /// The draw of [`Self::textured_mesh_area_3d`] alone, into the display buffer at `pa`: the caller sees to the CPU's caches over the area.
+    fn mesh_area_draw(&mut self, pa: u64, area: (usize, usize, usize, usize), verts: u64, count: u32, src: a6xx::Source, filter: a6xx::Filter, blend: a6xx::Blend) -> bool {
         let mut ok = true;
         match a6xx::row_groups(pa, (W * 4) as u32, 0, H as u32) {
             Ok(groups) => {
@@ -1009,13 +1023,6 @@ impl Gpu3d {
             }
             Err(_) => ok = false,
         }
-        let t2 = counter();
-        for r in area.1..area.1 + area.3 {
-            metallium_driver_rt::dma::flush(base + (r * W + area.0) * 4, area.2 * 4);
-        }
-        self.t_cache += (t1 - t0 + counter() - t2) / 19;
-        self.t_gpu += (t2 - t1) / 19;
-        self.last_use = counter();
         ok
     }
 
@@ -1326,6 +1333,38 @@ impl Gpu3d {
         self.textured_mesh_area_3d(buffer, dr, vpa, 6, src, filter, blend)
     }
 
+    /// Two pictures onto the same rectangle of a display buffer with one cleaning of the CPU's caches around both: `under` (a picture of the whole screen, from the same place)
+    /// replacing what is there, then `img` from `(sx, sy)` blended over it (premultiplied alpha). The cleaning, not the GPU, was most of the time of each draw.
+    fn under_and_picture_to_display(&mut self, buffer: usize, dr: (usize, usize, usize, usize), under: &Image, img: &Image, (sx, sy): (usize, usize)) -> bool {
+        let Some((pa, base)) = self.display(buffer) else { return false };
+        if self.dead || dr.0 + dr.2 > W || dr.1 + dr.3 > H || dr.2 == 0 || dr.3 == 0 {
+            return false;
+        }
+        self.wake();
+        let t0 = counter();
+        for r in dr.1..dr.1 + dr.3 {
+            metallium_driver_rt::dma::flush(base + (r * W + dr.0) * 4, dr.2 * 4);
+        }
+        let t1 = counter();
+        let (x0, y0, x1, y1) = (dr.0 as f32, dr.1 as f32, (dr.0 + dr.2) as f32, (dr.1 + dr.3) as f32);
+        let quad = |u: f32, v: f32| [(x0, y0, u, v), (x1, y0, u + dr.2 as f32, v), (x1, y1, u + dr.2 as f32, v + dr.3 as f32), (x0, y1, u, v + dr.3 as f32)];
+        let vpa = self.put_quad(quad(dr.0 as f32, dr.1 as f32));
+        let src = self.image_source(under);
+        let mut ok = self.mesh_area_draw(pa, dr, vpa, 6, src, a6xx::Filter::Linear, a6xx::Blend::None);
+        // (the second quad's vertices go where the first's were: the GPU has finished the first draw when the call returns)
+        let vpa = self.put_quad(quad(sx as f32, sy as f32));
+        let src = self.image_source(img);
+        ok &= self.mesh_area_draw(pa, dr, vpa, 6, src, a6xx::Filter::Linear, a6xx::Blend::Premultiplied);
+        let t2 = counter();
+        for r in dr.1..dr.1 + dr.3 {
+            metallium_driver_rt::dma::flush(base + (r * W + dr.0) * 4, dr.2 * 4);
+        }
+        self.t_cache += (t1 - t0 + counter() - t2) / 19;
+        self.t_gpu += (t2 - t1) / 19;
+        self.last_use = counter();
+        ok
+    }
+
     /// A fence: flush the GPU's caches, then write `value` at `iova` (inside the scratch page after the ring).
     fn fence(&mut self, iova: u64, value: u32) -> bool {
         let mut c = a6xx::CmdBuf::<8>::new();
@@ -1337,15 +1376,26 @@ impl Gpu3d {
 }
 
 /// `GPU_LAYER` (`proto::gpu`): the GPU keeps finished pictures in numbered slots. Sub-op 0 keeps the rectangle `(x, y, w, h)` of the buffer in slot `slot` (replacing what it held); sub-op 1 draws the rectangle
-/// of slot `slot`'s picture whose top left is `(sx, sy)` (picture coordinates) onto the buffer at `(x, y)`, `w` x `h`. Replies as [`draw_glass`], and 3 when keeping a picture of another size made the GPU drop
+/// of slot `slot`'s picture whose top left is `(sx, sy)` (picture coordinates) onto the buffer at `(x, y)`, `w` x `h`, replacing what is there, or with bit 32 of the first word blended over it
+/// (premultiplied alpha in the picture's top byte). Replies as [`draw_glass`], and 3 when keeping a picture of another size made the GPU drop
 /// every picture it kept (the one just made stays): the client keeps them all again as it needs them.
 fn draw_layer(g: Option<&mut Gpu3d>, buffer: usize, w: [u64; 3]) -> u64 {
     let (x, y, rw, rh) = (w[1] as usize & 0xffff, (w[1] >> 16) as usize & 0xffff, (w[1] >> 32) as usize & 0xffff, (w[1] >> 48) as usize);
     let (sub, slot) = ((w[0] >> 16) & 0xFF, ((w[0] >> 24) & 0xFF) as usize);
-    if rw == 0 || rh == 0 || x + rw > W || y + rh > H || sub > 1 || slot >= LAYER_SLOTS || (sub == 0 && rw * rh > 2_700_000) {
+    if rw == 0 || rh == 0 || x + rw > W || y + rh > H || sub > 2 || slot >= LAYER_SLOTS || (sub == 0 && rw * rh > 2_700_000) {
         return 2;
     }
     let Some(g) = g else { return 1 };
+    if sub == 2 {
+        // slot `w0 >> 40 & 0xFF`'s picture (the whole screen) at the same place, then this slot's blended over it
+        let under = ((w[0] >> 40) & 0xFF) as usize;
+        let (Some(u), Some(img)) = (g.layers.get(under).copied().flatten(), g.layers[slot]) else { return 1 };
+        let (sx, sy) = (w[2] as usize & 0xffff, (w[2] >> 16) as usize & 0xffff);
+        if sx + rw > img.w as usize || sy + rh > img.h as usize || x + rw > u.w as usize || y + rh > u.h as usize {
+            return 2;
+        }
+        return if g.under_and_picture_to_display(buffer, (x, y, rw, rh), &u, &img, (sx, sy)) { 0 } else { 1 };
+    }
     if sub == 0 {
         // (the same size as before: the memory is reused; another size: the pictures are kept from the start of the pool in the order they come, so all of them go)
         let same = g.layers[slot].filter(|i| i.w as usize == rw && i.h as usize == rh);
@@ -1378,7 +1428,9 @@ fn draw_layer(g: Option<&mut Gpu3d>, buffer: usize, w: [u64; 3]) -> u64 {
             return 2;
         }
         let (c0, g0, t0) = (g.t_cache, g.t_gpu, counter());
-        let ok = g.image_to_display(buffer, (x, y, rw, rh), &img, (sx as f32, sy as f32, rw as f32, rh as f32), a6xx::Filter::Linear, a6xx::Blend::None);
+        // (bit 32: the picture has transparency, premultiplied with the alpha in its top byte, and is blended over what the buffer holds: icons over the wallpaper)
+        let blend = if w[0] >> 32 & 1 != 0 { a6xx::Blend::Premultiplied } else { a6xx::Blend::None };
+        let ok = g.image_to_display(buffer, (x, y, rw, rh), &img, (sx as f32, sy as f32, rw as f32, rh as f32), a6xx::Filter::Linear, blend);
         // (every 64 pictures drawn: where the time of one went, in microseconds)
         static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
         static SUM: [core::sync::atomic::AtomicU64; 4] = [const { core::sync::atomic::AtomicU64::new(0) }; 4];
