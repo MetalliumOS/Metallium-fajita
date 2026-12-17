@@ -47,6 +47,7 @@ def main():
     time.sleep(0.2)
     i = 0
     last = (0, 0)
+    held = False
     try:
         while i < len(a):
             c = a[i]
@@ -83,6 +84,7 @@ def main():
                 for k in range(1, steps + 1):
                     send(w, f"touch m {x1 + (x2 - x1) * k // steps} {y1 + (y2 - y1) * k // steps}"); time.sleep(ms / 1000 / steps)
                 last = (x2, y2)
+                held = True
             elif c == "move":
                 # (a finger held by `pickup` goes on to X,Y in MS ms, from where `move` last left it)
                 x2, y2, ms = int(a[i + 1]), int(a[i + 2]), int(a[i + 3]); i += 4
@@ -96,6 +98,7 @@ def main():
                 for _ in range(3):
                     # (sent three times: a byte lost on the serial line must not leave a finger on the screen; an Up with no finger down is ignored)
                     send(w, f"touch u {x} {y}"); time.sleep(0.15)
+                held = False
             elif c == "wait":
                 time.sleep(float(a[i + 1])); i += 2
             elif c == "record":
@@ -110,6 +113,10 @@ def main():
             time.sleep(gap)
         time.sleep(wait)
     finally:
+        # (a finger left down by `pickup` blocks the real one: the phone takes the real finger as a second one and home ignores it)
+        if held:
+            for _ in range(3):
+                send(w, f"touch u {last[0]} {last[1]}"); time.sleep(0.15)
         reader.terminate(); reader.wait()
     lines = open(raw, errors="replace").read().splitlines()
     for path, rows in shot.build(lines, out):
