@@ -365,11 +365,9 @@ impl Touch {
         if devstat & 0x80 != 0 {
             return Err("the chip was reset (unconfigured)");
         }
-        // Lift-off. The chip raises F12's interrupt bit with every frame while a finger is down and once more for the lift; its finger slots
-        // can keep showing the last finger afterwards, and reads on a 10 ms timer miss the lift frame easily (first touch runs on the phone:
-        // presses without releases, so taps hardly ever registered). So a finger is down only while frames keep coming: no F12 interrupt for
-        // 50 ms is a lift. Until the interrupt bit has been seen at all (in case its position were wrong), the packet is read every time and
-        // five unchanged reads in a row (50 ms) count as a lift instead.
+        // Lift-off. The chip raises F12's interrupt bit with every frame while a finger moves and once more for the lift (a frame whose finger object is
+        // gone); a finger that holds still sends no frames and stays down. Until the interrupt bit has been seen at all (in case its position were wrong),
+        // the packet is read every time and five unchanged reads in a row (50 ms) count as a lift instead.
         let bit = self.f12.irq_pos as usize;
         let irq = status.get(bit / 8).is_some_and(|b| b >> (bit % 8) & 1 != 0);
         let now = ticks();
@@ -377,7 +375,22 @@ impl Touch {
             self.last_irq = now;
             self.irq_seen = true;
         }
-        let lifted = |t: &Self| if t.irq_seen { now.saturating_sub(t.last_irq) > 5 } else { t.same >= 5 };
+        if option_env!("FAJITA_TOUCH_TRACE").is_some() && self.any_down() {
+            // (debug: what the chip says on every read while a finger is down: whether F12's interrupt bit is set, and finger object 0 (type, x, y, pressure))
+            static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 700 {
+                let mut p = [0u8; 256];
+                let (d, len) = (self.f12.data, self.pkt_size);
+                if self.read(d, &mut p[..len]).is_ok() {
+                    let o = &p[self.obj_offset..self.obj_offset + 8];
+                    println!("[touch-trace] t={} irq={} since_irq={} type={} xy={},{} z={} raw={:02x?}", now, irq as u8, now.saturating_sub(self.last_irq), o[0], u16::from_le_bytes([o[1], o[2]]), u16::from_le_bytes([o[3], o[4]]), o[5], o);
+                }
+            }
+        }
+        // (a finger that holds still sends no frames after about 60 ms, and its slot goes on showing it: only the lift frame, an F12 interrupt with the finger gone, says it
+        // lifted. Measured with FAJITA_TOUCH_TRACE: every swipe ends with that frame, and the reads come several times in 10 ms now, so it is not missed. The silence alone
+        // counts as a lift only after 4 s, in case a lift frame is lost after all: a long press needs a finger that stays.)
+        let lifted = |t: &Self| if t.irq_seen { now.saturating_sub(t.last_irq) > 400 } else { t.same >= 5 };
         if self.irq_seen && !irq {
             if self.any_down() && lifted(self) {
                 self.release_all(s);

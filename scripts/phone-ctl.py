@@ -11,6 +11,8 @@ Actions (pixels, the screen is 1080x2340):
   drag X1 Y1 X2 Y2 MS       like swipe, but slow and uneven as a finger is (reports every 8 ms, a few pixels of wobble)
   hold X Y MS                a finger down, kept there, lifted
   record on|off              switch recording on or off (it is off after boot; each recorded gesture freezes the phone for about a minute while its frames are written out; this is a toggle, so `record on` twice is off)
+  pickup X1 Y1 X2 Y2 HOLD MS a finger down at X1,Y1, held HOLD ms (a long press), moved slowly to X2,Y2 in MS ms and NOT lifted: `up X Y` lifts it (a screenshot can be taken in between)
+  up X Y                     lift a finger held by `pickup`
   wait SECS                  nothing for a while
   shot                       a screenshot now: the buffer on the screen, the composed picture and the other buffer (the screen is also dumped by itself about 1.5 s after a kept layer such as the dropdown goes away)
 
@@ -72,6 +74,17 @@ def main():
             elif c == "hold":
                 x, y, ms = int(a[i + 1]), int(a[i + 2]), int(a[i + 3]); i += 4
                 send(w, f"touch d {x} {y}"); time.sleep(ms / 1000); send(w, f"touch u {x} {y}")
+            elif c == "pickup":
+                x1, y1, x2, y2, hold, ms = (int(v) for v in a[i + 1:i + 7]); i += 7
+                steps = max(4, ms // 16)
+                send(w, f"touch d {x1} {y1}"); time.sleep(hold / 1000)
+                for k in range(1, steps + 1):
+                    send(w, f"touch m {x1 + (x2 - x1) * k // steps} {y1 + (y2 - y1) * k // steps}"); time.sleep(ms / 1000 / steps)
+            elif c == "up":
+                x, y = a[i + 1], a[i + 2]; i += 3
+                for _ in range(3):
+                    # (sent three times: a byte lost on the serial line must not leave a finger on the screen; an Up with no finger down is ignored)
+                    send(w, f"touch u {x} {y}"); time.sleep(0.15)
             elif c == "wait":
                 time.sleep(float(a[i + 1])); i += 2
             elif c == "record":
