@@ -340,6 +340,8 @@ struct Gpu3d {
     img_bytes: usize,
     img_used: usize,
     blur_us: u32,
+    /// Command lists run (for the scene timing).
+    ops: u32,
     /// The kept pictures (finished windows), at the start of the pool in the order they were made: `images_reset` leaves them.
     layers: [Option<Image>; LAYER_SLOTS],
     img_base: usize,
@@ -498,7 +500,7 @@ impl Gpu3d {
             }
         };
         println!("[gpu3d] the Adreno is up after {} ms: ring {mem_pa:#x}, write pointer {}", (counter() - start) / 19_200, g.wptr);
-        Some(Gpu3d { dead: false, last: [0; 512], last_n: 0, fb: [cmd32(G3D_INFO + 16) as u64, cmd32(G3D_INFO + 20) as u64], seq: 0, high: true, last_use: counter(), switches: 0, t_cache: 0, t_gpu: 0, staged: false, ring_pa: mem_pa, wptr: g.wptr, size: cmd32(G3D_INFO + 12), img_pa: mem_pa + cmd32(G3D_INFO + 40) as u64, img_bytes: (cmd32(G3D_INFO + 44) as usize).saturating_sub(PIC_BYTES).max(cmd32(G3D_INFO + 44) as usize / 2), img_used: 0, blur_us: 0, layers: [None; LAYER_SLOTS], img_base: 0, pics: [None; PICS], pic_end: cmd32(G3D_INFO + 44) as usize })
+        Some(Gpu3d { dead: false, last: [0; 512], last_n: 0, fb: [cmd32(G3D_INFO + 16) as u64, cmd32(G3D_INFO + 20) as u64], seq: 0, high: true, last_use: counter(), switches: 0, t_cache: 0, t_gpu: 0, staged: false, ring_pa: mem_pa, wptr: g.wptr, size: cmd32(G3D_INFO + 12), img_pa: mem_pa + cmd32(G3D_INFO + 40) as u64, img_bytes: (cmd32(G3D_INFO + 44) as usize).saturating_sub(PIC_BYTES).max(cmd32(G3D_INFO + 44) as usize / 2), img_used: 0, blur_us: 0, ops: 0, layers: [None; LAYER_SLOTS], img_base: 0, pics: [None; PICS], pic_end: cmd32(G3D_INFO + 44) as usize })
     }
 
     /// Ask the GMU for performance level `index` (`a6xx_gmu_set_freq`, legacy GMU: the DCVS words, then the out-of-band request bit 23, acknowledged in bit 31 of the interrupt
@@ -600,6 +602,7 @@ impl Gpu3d {
             return false;
         }
         let Ok(words) = c.words() else { return false };
+        self.ops = self.ops.wrapping_add(1);
         self.last[..words.len()].copy_from_slice(words);
         self.last_n = words.len();
         let w = self.submit(words);
@@ -1177,8 +1180,13 @@ impl Gpu3d {
     }
 
     fn blur_levels(&mut self, src: &Image, dst: &Image, blur: u32) -> bool {
+        self.blur_levels_at(src, dst, blur, 3.0)
+    }
+
+    /// [`Gpu3d::blur_levels`] reducing until the blur is `least` / 2 to `least` texels (3: 1.5 to 3, 9 to 36 passes; 1.5: 0.75 to 1.5, 2 to 10 passes; the 2 x 2 means and the linear enlarging smooth the rest).
+    fn blur_levels_at(&mut self, src: &Image, dst: &Image, blur: u32, least: f32) -> bool {
         let mut l = 0u32;
-        while l < 5 && (3u32 << (l + 1)) <= 2 * blur {
+        while l < 5 && least * (2u32 << l) as f32 <= 2.0 * blur as f32 {
             l += 1;
         }
         let dim = |v: u32, i: u32| ((v + (1 << i) - 1) >> i).max(1);
@@ -1248,18 +1256,66 @@ impl Gpu3d {
         ok
     }
 
-    fn glass_pane_inner(&mut self, dest: Dest, (x, y, w, h): (usize, usize, usize, usize), back: &Image, g: &GlassLook) -> bool {
-        const SEG: usize = 6;
+    fn glass_pane_inner(&mut self, dest: Dest, area: (usize, usize, usize, usize), back: &Image, g: &GlassLook) -> bool {
         let Some(blurred) = self.image_new(back.w, back.h) else { return false };
         let tb = counter();
         if !self.blur_image(back, &blurred, g.blur) {
             return false;
         }
         self.blur_us = ((counter() - tb) / 19) as u32;
-        let r = (g.radius as f32).clamp(0.0, (w.min(h) / 2) as f32);
-        let e = (g.edge as f32).clamp(1.0, (w.min(h) / 2) as f32 - 1.0);
+        self.glass_draw(dest, (area.0 as i32, area.1 as i32, area.2 as i32, area.3 as i32), area, back, &blurred, g, true)
+    }
+
+    /// A scene's glass pane over `r` of the frame picture `frame`, at half size where it can be: the backdrop is reduced by 2 straight from the frame (each texel the mean of 2 x 2 pixels), blurred
+    /// there by half the blur, both small pictures tinted, and only then is the pane drawn at full size, once (the middle from the blurred picture, the rim from the sharp one, both enlarged by the
+    /// linear filter). Against [`Gpu3d::glass_pane`]: no full-size copy, no blur back up to full size, no full-size tint pass.
+    fn scene_glass(&mut self, frame: &Image, shape: (i32, i32, i32, i32), r: (usize, usize, usize, usize), g: &GlassLook) -> bool {
+        let (hw, hh) = (r.2.div_ceil(2) as u32, r.3.div_ceil(2) as u32);
+        let mark = self.img_used;
+        let ok = (|| {
+            let back = self.image_new(hw, hh)?;
+            let blurred = self.image_new(hw, hh)?;
+            let ok = self.image_draw(frame, (r.0 as f32, r.1 as f32, r.2 as f32, r.3 as f32), &back, (0, 0, hw, hh), a6xx::Filter::Linear, a6xx::Blend::None);
+            let m = self.img_used;
+            let ok = ok && self.blur_levels_at(&back, &blurred, (g.blur / 2).max(3), 1.5);
+            self.img_used = m;
+            if !ok {
+                return None;
+            }
+            if g.tint_alpha != 0 {
+                let tint = [((g.tint >> 16 & 0xFF) as f32) / 255.0, ((g.tint >> 8 & 0xFF) as f32) / 255.0, ((g.tint & 0xFF) as f32) / 255.0, g.tint_alpha as f32 / 255.0];
+                let (va_, pa) = self.pool_bytes(6 * 12)?;
+                let (fw, fh) = (hw as f32, hh as f32);
+                for (i, &(px, py)) in [(0.0, 0.0), (fw, 0.0), (fw, fh), (0.0, 0.0), (fw, fh), (0.0, fh)].iter().enumerate() {
+                    for (j, wd) in a6xx::vertex_words(&a6xx::Vertex { x: px, y: py, rgba: tint }).iter().enumerate() {
+                        // SAFETY: inside the pool block just taken (6 vertices of 12 bytes).
+                        unsafe { write_volatile((va_ + (i * 3 + j) * 4) as *mut u32, *wd) };
+                    }
+                }
+                metallium_driver_rt::dma::clean(va_, 6 * 12);
+                let whole = (0, 0, hw as usize, hh as usize);
+                if !(self.dest_mesh(Dest::Image(back), whole, pa, 6, a6xx::Blend::Over) && self.dest_mesh(Dest::Image(blurred), whole, pa, 6, a6xx::Blend::Over)) {
+                    return None;
+                }
+            }
+            self.glass_draw(Dest::Image(*frame), shape, r, &back, &blurred, g, false).then_some(())
+        })()
+        .is_some();
+        self.img_used = mark;
+        ok
+    }
+
+    /// The pane's shape drawn into `dest` over `(x, y, w, h)`: the middle from `blurred`, the rim from `sharp` (both cover the pane, at any size: places are scaled to them), then the tint when `tint`.
+    #[allow(clippy::too_many_arguments)]
+    fn glass_draw(&mut self, dest: Dest, shape: (i32, i32, i32, i32), (x, y, w, h): (usize, usize, usize, usize), sharp: &Image, blurred: &Image, g: &GlassLook, tint_pass: bool) -> bool {
+        const SEG: usize = 6;
+        // (`shape` is the pane, which may reach off the destination; `(x, y, w, h)` the part drawn, which `sharp` and `blurred` cover)
+        let (ku, kv) = (sharp.w as f32 / w as f32, sharp.h as f32 / h as f32);
+        let (sw_, sh_) = (shape.2.max(1) as f32, shape.3.max(1) as f32);
+        let r = (g.radius as f32).clamp(0.0, sw_.min(sh_) / 2.0);
+        let e = (g.edge as f32).clamp(1.0, (sw_.min(sh_) / 2.0 - 1.0).max(1.0));
         // the outline: corners (top-left, top-right, bottom-right, bottom-left), SEG + 1 points each, as (position, outward normal)
-        let (fx, fy, fw, fh) = (x as f32, y as f32, w as f32, h as f32);
+        let (fx, fy, fw, fh) = (shape.0 as f32, shape.1 as f32, sw_, sh_);
         let contour = |inset: f32, radius: f32| -> [(f32, f32, f32, f32); 4 * (SEG + 1)] {
             let mut pts = [(0f32, 0f32, 0f32, 0f32); 4 * (SEG + 1)];
             let centres = [(fx + inset + radius, fy + inset + radius), (fx + fw - inset - radius, fy + inset + radius), (fx + fw - inset - radius, fy + fh - inset - radius), (fx + inset + radius, fy + fh - inset - radius)];
@@ -1280,9 +1336,9 @@ impl Gpu3d {
         let tv = (n + 2 * n) * 3;
         let Some((tva, tpa)) = self.pool_bytes(tv * 16) else { return false };
         let Some((cva, cpa)) = self.pool_bytes(n * 3 * 12) else { return false };
-        let (ox, oy) = (fx, fy);
+        let (ox, oy) = (x as f32, y as f32);
         let put = |at: usize, v: &mut usize, px: f32, py: f32, u: f32, vv: f32| {
-            for (j, wd) in a6xx::textured_vertex_words(px, py, u - ox + 0.0, vv - oy).iter().enumerate() {
+            for (j, wd) in a6xx::textured_vertex_words(px, py, (u - ox) * ku, (vv - oy) * kv).iter().enumerate() {
                 // SAFETY: inside the pool block taken above (`tv` vertices of 16 bytes).
                 unsafe { write_volatile((at + (*v * 4 + j) * 4) as *mut u32, *wd) };
             }
@@ -1332,9 +1388,9 @@ impl Gpu3d {
         let area = (x, y, w, h);
         // (the texture's places are relative to the pane: the picture's first texel is the pane's first pixel)
         let ok1 = self.dest_textured(dest, area, tpa, (n * 3) as u32, self.image_source(&blurred), a6xx::Filter::Linear, a6xx::Blend::None);
-        let ok2 = self.dest_textured(dest, area, tpa + (n * 3 * 16) as u64, (n * 6) as u32, self.image_source(back), a6xx::Filter::Linear, a6xx::Blend::None);
+        let ok2 = self.dest_textured(dest, area, tpa + (n * 3 * 16) as u64, (n * 6) as u32, self.image_source(sharp), a6xx::Filter::Linear, a6xx::Blend::None);
         let _ = first_rim;
-        let ok3 = g.tint_alpha == 0 || self.dest_mesh(dest, area, cpa, (n * 3) as u32, a6xx::Blend::Over);
+        let ok3 = !tint_pass || g.tint_alpha == 0 || self.dest_mesh(dest, area, cpa, (n * 3) as u32, a6xx::Blend::Over);
         ok1 && ok2 && ok3
     }
 
@@ -1722,7 +1778,10 @@ fn draw_scene(g: Option<&mut Gpu3d>, buffer: usize, w: [u64; 3]) -> u64 {
     let mut ok = true;
     let (sw, sh) = (W as i32, H as i32);
     let fd = Dest::Image(frame);
+    let ops0 = g.ops;
+    let mut kinds = [0u64; 3];
     for e in 0..n {
+        let te = counter();
         // SAFETY: inside display buffer `buffer` (checked above: `off + n * 32` bytes fit), mapped for the driver's life.
         let word = |k: usize| unsafe { core::ptr::read_volatile((base + off + e * 32 + k * 4) as *const u32) };
         let place = |v: u32| ((v & 0xFFFF) as u16 as i16 as i32, (v >> 16) as u16 as i16 as i32);
@@ -1730,6 +1789,14 @@ fn draw_scene(g: Option<&mut Gpu3d>, buffer: usize, w: [u64; 3]) -> u64 {
         g.images_reset();
         match word(0) & 0xFF {
             0 => {
+                // (no clear under a picture that replaces the whole screen: a full-screen pass saved)
+                if e + 1 < n && word(8) & 0xFFFF == 1 {
+                    let (x, y) = place(word(8 + 3));
+                    let (pw, ph) = size(word(8 + 4));
+                    if x <= 0 && y <= 0 && x + pw >= sw && y + ph >= sh && g.pics.get(word(9) as usize).copied().flatten().is_some_and(|p| x + pw.min(p.w as i32 - (word(10) & 0xFFFF) as i32) >= sw && y + ph.min(p.h as i32 - (word(10) >> 16) as i32) >= sh) {
+                        continue;
+                    }
+                }
                 // (a colour drawn into a picture lands with red and blue the other way round from a display buffer: given swapped, it reads 0xRRGGBB as the pictures copied in do)
                 let c = swap_rb(word(1));
                 let rgba = [((c >> 16) & 0xFF) as f32 / 255.0, ((c >> 8) & 0xFF) as f32 / 255.0, (c & 0xFF) as f32 / 255.0, 1.0];
@@ -1767,12 +1834,11 @@ fn draw_scene(g: Option<&mut Gpu3d>, buffer: usize, w: [u64; 3]) -> u64 {
                 if r.2 < 8 || r.3 < 8 || look.blur < 3 {
                     continue;
                 }
-                let Some(back) = g.image_new(r.2 as u32, r.3 as u32) else { return 1 };
-                ok &= g.image_draw(&frame, (r.0 as f32, r.1 as f32, r.2 as f32, r.3 as f32), &back, (0, 0, r.2 as u32, r.3 as u32), a6xx::Filter::Nearest, a6xx::Blend::None);
-                ok &= g.glass_pane(fd, r, &back, &look);
+                ok &= g.scene_glass(&frame, (px, py, pw, ph), r, &look);
             }
             _ => return 2,
         }
+        kinds[(word(0) & 0xFF).min(2) as usize] += counter() - te;
         if !ok {
             break;
         }
@@ -1783,7 +1849,7 @@ fn draw_scene(g: Option<&mut Gpu3d>, buffer: usize, w: [u64; 3]) -> u64 {
     if option_env!("FAJITA_GPU_TIMING").is_some() {
         static N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
         if N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % 64 == 0 {
-            println!("[gpu] scene of {n}: drawing {} us, out to the buffer {} us", (t1 - t0) / 19, (counter() - t1) / 19);
+            println!("[gpu] scene of {n}: drawing {} us (clear {}, pictures {}, glass {}; {} command lists), out to the buffer {} us", (t1 - t0) / 19, kinds[0] / 19, kinds[1] / 19, kinds[2] / 19, g.ops.wrapping_sub(ops0), (counter() - t1) / 19);
         }
     }
     if ok { 0 } else { 1 }
