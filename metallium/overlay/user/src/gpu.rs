@@ -375,7 +375,7 @@ fn disp_clean(a: usize, len: usize) {
 
 /// How many finished pictures the GPU keeps at once (`GPU_LAYER` slots; the window service uses 0 to 4 for pages that slide, 5 for an overlay such as the drawer and 6 for the
 /// picture under the sliding pages).
-const LAYER_SLOTS: usize = 7;
+const LAYER_SLOTS: usize = 8;
 
 /// A picture in the image pool: `pitch` bytes a row (a multiple of 64, what the GPU's textures and targets need), 4 bytes a pixel, in memory the GPU and this driver both reach.
 #[derive(Clone, Copy)]
