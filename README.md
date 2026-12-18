@@ -101,7 +101,9 @@ The display's scanout buffer is mapped as normal cached memory and each copied r
 The window service's two screen buffers (`OBJ_GPU_FB`, `OBJ_GPU_FB_BACK`) are different: they are **write-combining** (normal non-cacheable memory, the kernel's `AUX_WRITE_COMBINE` flag on a DMA object, `Perm::WriteCombine`), so the CPU's stores stream out and nothing of them is in the caches: the display driver does no cache cleaning around the GPU's draws into them (it was most of the cost of a draw: about 1.3 ms of 1.5 per call), and the window service waits for its own writes to finish (`dsb sy`) before it asks the GPU to read them.
 
 
-`FAJITA_GPU3D=1` (with `ZAP_FW=<the phone's own a630_zap.elf>`): the kernel brings the Adreno 630 up at boot and leaves it on; the display driver task gets its ring and register page and proves it with a fence of its own.
+**The GPU compositor is the default.** `scripts/build-metallium.sh` turns `FAJITA_GPU3D` on by itself whenever the three firmware files can be found: the GMU firmware and the CP microcode (`GMU_FW=`, `SQE_FW=`, or the system's `/usr/lib/firmware/qcom/a630_gmu.bin[.zst]` and `a630_sqe.fw[.zst]`) and the phone's own zap shader (`ZAP_FW=`, or `local-firmware/a630_zap.elf`, a folder git ignores). They are proprietary and are never committed. Without them the build says so and uses the CPU compositor; `FAJITA_GPU3D=0` turns the GPU off, `FAJITA_GPU3D=1` insists on it.
+
+`FAJITA_GPU3D` (with `ZAP_FW=<the phone's own a630_zap.elf>`): the kernel brings the Adreno 630 up at boot and leaves it on; the display driver task gets its ring and register page and proves it with a fence of its own.
 
 With `FAJITA_GPU3D=1` the display driver also fills rectangles of its buffers with the GPU's 2D engine (`GPU_FILL`, op 41); `FAJITA_GPU2D=<n>` (debug) sends only part of the fill's command list.
 

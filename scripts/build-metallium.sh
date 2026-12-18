@@ -39,6 +39,22 @@ assemble() { # assemble <kernel|user>
 assemble kernel
 assemble user
 
+# The GPU compositor (FAJITA_GPU3D) is the default: it is on whenever its three firmware files can be found (GMU_FW or the system's copy, SQE_FW or the system's
+# copy, and the phone's own zap shader as ZAP_FW or local-firmware/a630_zap.elf, which git ignores). Without them the build goes on with the CPU compositor and
+# says so. FAJITA_GPU3D=0 turns it off; FAJITA_GPU3D=1 insists on it (and fails with no firmware). The tasks test whether the variable is set at all, so off means unset.
+if [ -z "${ZAP_FW:-}" ] && [ -f "$HERE/local-firmware/a630_zap.elf" ]; then ZAP_FW="$HERE/local-firmware/a630_zap.elf"; fi
+if [ -z "${FAJITA_GPU3D+x}" ]; then
+    if { [ -n "${GMU_FW:-}" ] || [ -f /usr/lib/firmware/qcom/a630_gmu.bin.zst ] || [ -f /usr/lib/firmware/qcom/a630_gmu.bin ]; } &&
+       { [ -n "${SQE_FW:-}" ] || [ -f /usr/lib/firmware/qcom/a630_sqe.fw.zst ] || [ -f /usr/lib/firmware/qcom/a630_sqe.fw ]; } &&
+       [ -n "${ZAP_FW:-}" ]; then
+        export FAJITA_GPU3D=1
+    else
+        echo "note: no GPU firmware found (GMU_FW, SQE_FW, ZAP_FW or local-firmware/a630_zap.elf): building with the CPU compositor" >&2
+    fi
+fi
+if [ "${FAJITA_GPU3D:-}" = 0 ]; then unset FAJITA_GPU3D; fi
+if [ -n "${FAJITA_GPU3D:-}" ]; then echo "GPU compositor: on" >&2; fi
+
 # The GPU's GMU firmware (linux-firmware's a630_gmu.bin, proprietary: never committed here). A build with FAJITA_GPU3D=1 needs it
 # (GMU_FW=<file> or the system's /usr/lib/firmware/qcom/a630_gmu.bin[.zst]); any other build gets an empty file, which the probe refuses.
 GMU_BIN="$OUT/a630_gmu.bin" # (not compiled into any task: it goes into the firmware archive, below)
