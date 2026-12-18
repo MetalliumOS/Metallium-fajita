@@ -804,7 +804,7 @@ pub const IPA_GSI_PA: usize = 0x01E0_4000;
 /// lays out the GSI rings, the immediate-command payloads, the routing/filter tables and the receive buffers in it and learns its address with `cap_info`.
 static IPA_DMA_UP: AtomicBool = AtomicBool::new(false);
 pub const OBJ_IPA_DMA: u16 = PLATFORM_EXT_FIRST + 50;
-pub const IPA_DMA_PAGES: usize = 32;
+pub const IPA_DMA_PAGES: usize = 64;
 /// The storage controller task's windows (role 27, `FAJITA_UFS`): the clock controller's UFS page (0x77: the UFS clocks' and power domain's status words), the host controller (3 pages at
 /// 0x01D8_4000) and its PHY (one page at 0x01D8_7000). Read-only recon first: the boot loader has the controller running when it hands over, and a read of a gated block hangs the bus.
 pub const OBJ_UFS_GCC: u16 = PLATFORM_EXT_FIRST + 43;

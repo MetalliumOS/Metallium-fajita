@@ -53,10 +53,10 @@ const SLOT_IPA: u64 = 20;
 const SLOT_GSI: u64 = 21;
 const IPA_VA: usize = 0xB900_0000;
 const GSI_VA: usize = 0xBA00_0000;
-/// The IPA's DMA memory (FAJITA_IPA_SETUP builds; kernel object OBJ_IPA_DMA, 32 pages, mapped write-combining): see `ipa_setup`.
+/// The IPA's DMA memory (FAJITA_IPA_SETUP builds; kernel object OBJ_IPA_DMA, 64 pages, mapped write-combining): see `ipa_setup`.
 const SLOT_IPA_DMA: u64 = 22;
 const IPA_DMA_VA: usize = 0xBB00_0000;
-const IPA_DMA_BYTES: usize = 0x2_0000;
+const IPA_DMA_BYTES: usize = 0x4_0000;
 const WINDOWS: [(usize, usize); 9] = [
     (MBA_VA, MBA_BYTES as usize),
     (REGION_VA, REGION_BYTES as usize),
@@ -849,6 +849,9 @@ fn glink_probe(w: &Windows) {
                 }
             }
             println!("[modemd] glink: done; slave-kernel {:#x}, data messages dropped {}", slave(), s.data.dropped);
+            if option_env!("FAJITA_IPA_SETUP").is_some() {
+                ipa_watch("10 s later");
+            }
         }
         Err(e) => println!("[modemd] glink: {e}"),
     }
@@ -1046,6 +1049,11 @@ const D_ZERO: usize = 0x6000; // 8 KiB of zeros
 const D_RXBUF: usize = 0x8000; // receive buffers
 const RX_BUF: usize = 0x2000;
 const RX_BUFS: usize = 12;
+const D_MTX_RING: usize = 0x2_0000; // AP -> modem (QMAP) TX ring
+const D_MTX_EVT: usize = 0x2_1000;
+const D_MRX_RING: usize = 0x2_2000; // modem -> AP (QMAP) RX ring
+const D_MRX_EVT: usize = 0x2_3000;
+const D_MRXBUF: usize = 0x2_8000; // its receive buffers, RX_BUFS of RX_BUF (0x2_4000..0x2_8000 is kept for transmit buffers)
 const GSI_RING_N: u32 = 256;
 /// v3.5.1's channels: AP command TX (channel 4, endpoint 5, event ring 0) and AP LAN RX (channel 5, endpoint 9, event ring 1; the exception endpoint).
 const CH_CMD: u32 = 4;
@@ -1054,6 +1062,13 @@ const EV_CMD: u32 = 0;
 const CH_LAN: u32 = 5;
 const EP_LAN: usize = 9;
 const EV_LAN: u32 = 1;
+/// The modem data path: AP_MODEM_TX (channel 3, endpoint 2, event ring 2; TLV FIFO 16) and AP_MODEM_RX (channel 6, endpoint 10, event ring 3; TLV 8).
+const CH_MTX: u32 = 3;
+const EP_MTX: usize = 2;
+const EV_MTX: u32 = 2;
+const CH_MRX: u32 = 6;
+const EP_MRX: usize = 10;
+const EV_MRX: u32 = 3;
 /// Endpoints that filter (Linux `filter_support`: AP_MODEM_TX 2, MODEM_LAN_TX 3, MODEM_AP_TX 6); the table's bitmap holds it shifted left by one before v5.0.
 const IPA_FILTERED: u64 = 1 << 2 | 1 << 3 | 1 << 6;
 
@@ -1212,6 +1227,49 @@ fn dsb_st() {
     unsafe { core::arch::asm!("dsb st", options(nostack, preserves_flags)) };
 }
 
+/// The GSI state again, after `ipa_setup` (its mapping stays).
+fn gsi_open() -> Option<Gsi> {
+    let (ipa, gsi) = ipa_windows()?;
+    let _ = ipa;
+    let (st, pa, _, _) = cap_info(SLOT_IPA_DMA);
+    if st < 0 {
+        return None;
+    }
+    Some(Gsi { gsi, dma: va(IPA_DMA_VA), pa, cmd_index: 0, cmd_evt: 0, payload: 0 })
+}
+
+/// Start the modem data path (Linux `ipa_modem_start`: enable AP_MODEM_TX and AP_MODEM_RX once the modem is up): both channels started, the RX ring given
+/// its buffers.
+fn ipa_modem_start() -> Result<(), &'static str> {
+    let g = gsi_open().ok_or("no GSI state")?;
+    if g.ch_state(CH_MTX) != 1 || g.ch_state(CH_MRX) != 1 {
+        return Err("modem channels not allocated");
+    }
+    g.channel_start(CH_MTX)?;
+    g.channel_start(CH_MRX)?;
+    for k in 0..RX_BUFS {
+        let tre = D_MRX_RING + k * 16;
+        g.d64(tre, g.pa + (D_MRXBUF + k * RX_BUF) as u64);
+        g.d32(tre + 8, RX_BUF as u32);
+        g.d32(tre + 12, 2 << 16 | 1 << 9);
+    }
+    dsb_st();
+    g.gw(0x1E000 + 8 * CH_MRX as usize, g.pa as u32 + D_MRX_RING as u32 + RX_BUFS as u32 * 16);
+    Ok(())
+}
+
+/// What the four rings have seen: each event ring's read pointer as an entry count, each channel's state; the GSI error log and the IPA's interrupt status.
+fn ipa_watch(when: &str) {
+    let Some(g) = gsi_open() else { return };
+    let Some((ipa, _)) = ipa_windows() else { return };
+    let events = |ev: u32, ring: usize| (g.g(0x1D010 + 0x80 * ev as usize).wrapping_sub(g.pa as u32 + ring as u32)) / 16;
+    println!(
+        "[modemd] ipa {when}: events cmd {} lan {} modem-tx {} modem-rx {}; channels {} {} {} {}; GSI error log {:#x}; IPA IRQ {:#x}",
+        events(EV_CMD, D_CMD_EVT), events(EV_LAN, D_RX_EVT), events(EV_MTX, D_MTX_EVT), events(EV_MRX, D_MRX_EVT),
+        g.ch_state(CH_CMD), g.ch_state(CH_LAN), g.ch_state(CH_MTX), g.ch_state(CH_MRX), g.g(0x1F200), rd(ipa, 0x3008)
+    );
+}
+
 /// IPA endpoint registers (stride 0x70).
 fn ep(off: usize, n: usize) -> usize {
     off + 0x70 * n
@@ -1250,7 +1308,11 @@ fn ipa_setup() -> Result<(), &'static str> {
     g.channel_setup(CH_CMD, EV_CMD, D_CMD_RING, true, true, 20)?;
     g.evt_ring_setup(EV_LAN, D_RX_EVT)?;
     g.channel_setup(CH_LAN, EV_LAN, D_RX_RING, false, false, 8)?;
-    println!("[modemd] gsi: channels {CH_CMD} and {CH_LAN} allocated (states {} {}), event rings {} {}", g.ch_state(CH_CMD), g.ch_state(CH_LAN), g.ev_state(EV_CMD), g.ev_state(EV_LAN));
+    g.evt_ring_setup(EV_MTX, D_MTX_EVT)?;
+    g.channel_setup(CH_MTX, EV_MTX, D_MTX_RING, true, false, 16)?;
+    g.evt_ring_setup(EV_MRX, D_MRX_EVT)?;
+    g.channel_setup(CH_MRX, EV_MRX, D_MRX_RING, false, false, 8)?;
+    println!("[modemd] gsi: channels {CH_CMD} {CH_LAN} {CH_MTX} {CH_MRX} allocated (states {} {} {} {}), event rings {} {} {} {}", g.ch_state(CH_CMD), g.ch_state(CH_LAN), g.ch_state(CH_MTX), g.ch_state(CH_MRX), g.ev_state(EV_CMD), g.ev_state(EV_LAN), g.ev_state(EV_MTX), g.ev_state(EV_MRX));
     // ipa_endpoint_program: command TX (endpoint 5): no delay, DMA mode to the LAN endpoint, source group UL_DL, sequencer DMA
     let ctrl = rd(ipa, ep(0x800, EP_CMD));
     wr(ipa, ep(0x800, EP_CMD), ctrl & !(1 << 1));
@@ -1262,6 +1324,22 @@ fn ipa_setup() -> Result<(), &'static str> {
     wr(ipa, ep(0x800, EP_LAN), ctrl & !1);
     for (off, v) in [(0x808, 0), (0x810, 0), (0x814, 2 << 10), (0x818, 0), (0x824, 1 | 4 << 2 | 6 << 5 | 1 << 10), (0x82C, 0), (0x838, 1), (0x840, 1)] {
         wr(ipa, ep(off, EP_LAN), v);
+    }
+    // AP_MODEM_TX (endpoint 2): no delay; checksum offload UL with its header 1 word in; QMAP header 8 bytes (MAP header + UL checksum header), metadata at 0,
+    // big endian; basic mode, no aggregation; source group UL_DL; sequencer 2-pass skipping the last microcontroller step, replication DMA parser; status to the
+    // modem's endpoint 12
+    let ctrl = rd(ipa, ep(0x800, EP_MTX));
+    wr(ipa, ep(0x800, EP_MTX), ctrl & !(1 << 1));
+    for (off, v) in [(0x808, 1 << 1 | 1 << 3), (0x80C, 0), (0x810, 8 | 1 << 6), (0x814, 1), (0x820, 0), (0x824, 0), (0x834, 0), (0x838, 1), (0x83C, 0x04 | 0x08 << 8), (0x840, 1 | 12 << 1)] {
+        wr(ipa, ep(off, EP_MTX), v);
+    }
+    // AP_MODEM_RX (endpoint 10): not suspended; checksum offload DL; QMAP header 4 bytes with the mux id (offset 1) as metadata and the length at offset 2, big
+    // endian, length includes padding; metadata mask 0xFF (big endian); aggregation generic (6 KiB, 500 us, closed at end of frame); no HOL blocking;
+    // destination group UL_DL_DPL; no status
+    let ctrl = rd(ipa, ep(0x800, EP_MRX));
+    wr(ipa, ep(0x800, EP_MRX), ctrl & !1);
+    for (off, v) in [(0x808, 2 << 1), (0x810, 4 | 1 << 6 | 1 << 7 | 1 << 19 | 2 << 20), (0x814, 1 | 1 << 1 | 1 << 3), (0x818, 0xFF00_0000), (0x824, 1 | 4 << 2 | 6 << 5 | 1 << 10 | 1 << 21), (0x82C, 0), (0x838, 1), (0x840, 0)] {
+        wr(ipa, ep(off, EP_MRX), v);
     }
     // enable the command endpoint: start its channel
     g.channel_start(CH_CMD)?;
@@ -1515,6 +1593,13 @@ fn qrtr_probe(s: &mut metallium_qcom::Session, slave: &dyn Fn() -> u32) {
     }
     let served = node.release() > 1;
     println!("[modemd] ipa: handshake {}: INIT_DRIVER ok {}, microcontroller up {}, indication asked {} sent {}, {} requests", if ipa.complete() { "complete" } else { "not complete" }, ipa.modem_ready, ipa.uc_ready, ipa.indication_requested, ipa.indication_sent, ipa.requests);
+    if option_env!("FAJITA_IPA_SETUP").is_some() && ipa.complete() {
+        match ipa_modem_start() {
+            Ok(()) => println!("[modemd] ipa: modem data path started"),
+            Err(e) => println!("[modemd] ipa: modem data path not started: {e}"),
+        }
+        ipa_watch("after the modem data path start");
+    }
     if served {
         println!("[modemd] rmtfs: {} requests, {} transfers, {} refused", server.requests, server.moves, server.refused);
         for f in server.files.iter() {
