@@ -24,7 +24,12 @@ pub const FW_MODEM_HEAD: u64 = 3;
 pub const FW_GMU: u64 = 6;
 pub const FW_SQE: u64 = 7;
 pub const FW_TFA: u64 = 8;
-const MAX_ID: usize = 8;
+// 9 is the IPA's firmware (read by the kernel); 10 and 11 are left out: a client maps image `id` at 0xB000_0000 + id * 16 MiB, and modemd's GSI and IPA DMA windows are there
+/// The modem's WLAN domain image (`wlanmdsp.mbn`), which modemd hands to the modem over TFTP.
+pub const FW_WLAN_DSP: u64 = 12;
+/// The WLAN chip's board data (`bdwlan.bin`), which modemd hands to the WLAN firmware.
+pub const FW_WLAN_BDF: u64 = 13;
+const MAX_ID: usize = 13;
 
 const SVC_EP: u64 = 0;
 const SLOT_ARCHIVE: u64 = 1;
@@ -39,7 +44,7 @@ const SYS_SHM_CREATE: u64 = 37;
 /// Who may have which image.
 fn allowed(role: u64, id: u64) -> bool {
     match role {
-        ROLE_MODEM => matches!(id, FW_MBA | FW_MODEM_META | FW_MODEM_HEAD),
+        ROLE_MODEM => matches!(id, FW_MBA | FW_MODEM_META | FW_MODEM_HEAD | FW_WLAN_DSP | FW_WLAN_BDF),
         ROLE_GPU => matches!(id, FW_GMU | FW_SQE),
         ROLE_AUDIO => id == FW_TFA,
         _ => false,

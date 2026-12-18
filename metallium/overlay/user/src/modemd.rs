@@ -55,6 +55,12 @@ const IPA_VA: usize = 0xB900_0000;
 const GSI_VA: usize = 0xBA00_0000;
 /// The IPA's DMA memory (FAJITA_IPA_SETUP builds; kernel object OBJ_IPA_DMA, 64 pages, mapped write-combining): see `ipa_setup`.
 const SLOT_IPA_DMA: u64 = 22;
+/// The WLAN firmware's memory (FAJITA_WLAN builds; platform.rs `OBJ_WLAN_MSA`): never mapped here, only handed to the modem's side.
+const SLOT_WLAN_MSA: u64 = 23;
+const WLAN_MSA_PA: u64 = 0x8DF0_0000;
+const WLAN_MSA_BYTES: u64 = 0x10_0000;
+const VMID_WLAN: u64 = 0x18;
+const VMID_WLAN_CE: u64 = 0x19;
 const IPA_DMA_VA: usize = 0xBB00_0000;
 const IPA_DMA_BYTES: usize = 0x4_0000;
 const WINDOWS: [(usize, usize); 9] = [
@@ -1550,6 +1556,110 @@ fn ipa_data_format(s: &mut metallium_qcom::Session, node: &mut metallium_qcom::q
     false
 }
 
+/// The WLAN firmware service is up: bring the WCN3990 up to "firmware ready" as ath10k does (`ath10k_qmi_event_server_arrive`, `_msa_ready`, `_bdf_dnld_send_sync`): its supplies and
+/// clock on (ath10k powers the chip at probe, before any of this), IND_REGISTER, HOST_CAP (8-bit form), MSA_INFO with the 1 MiB carve-out, 20 ms, the regions the firmware names
+/// handed to the modem, the WLAN firmware and (when not secure) its copy engines, MSA_READY, CAP, the board data in 6 KiB pieces, CAL_REPORT with nothing, then up to 10 s for the
+/// FW_READY indication. The copy engines' configuration and mission mode (WLAN_CFG, WLAN_MODE: they need the host's rings) are the next step.
+fn wlfw_probe(s: &mut metallium_qcom::Session, node: &mut metallium_qcom::qrtr::Node) {
+    use metallium_qcom::{qmi::Message, wlfw};
+    let mut req = alloc::vec![0u8; 6400];
+    match powerd::ask(SLOT_POWERD, OP_WLAN_POWER, 1) {
+        Ok(_) => println!("[modemd] wlan: the WCN3990's supplies and clock are on"),
+        Err(e) => {
+            println!("[modemd] wlan: power refused ({e}): stopping here");
+            return;
+        }
+    }
+    // one request, its answer parsed: (result, the answer's bytes)
+    let mut ask = |s: &mut metallium_qcom::Session, node: &mut metallium_qcom::qrtr::Node, req: &[u8], what: &str| -> Option<alloc::vec::Vec<u8>> {
+        match qmi_ask(s, node, wlfw::SERVICE, req, 10_000) {
+            Ok(r) => {
+                let res = Message::parse(&r).map(|m| m.result());
+                println!("[modemd] wlfw: {what}: {res:?}");
+                Some(r)
+            }
+            Err(e) => {
+                println!("[modemd] wlfw: {what}: {e}");
+                None
+            }
+        }
+    };
+    let txn = node.next_txn();
+    let n = wlfw::ind_register(&mut req, txn).unwrap_or(0);
+    let Some(r) = ask(s, node, &req[..n], "IND_REGISTER") else { return };
+    let status = Message::parse(&r).and_then(|m| wlfw::fw_status(&m));
+    println!("[modemd] wlfw: firmware status {status:?}");
+    if status.is_some_and(|st| st & wlfw::FW_READY != 0) {
+        println!("[modemd] wlfw: the firmware is ready already");
+        return;
+    }
+    let txn = node.next_txn();
+    let n = wlfw::host_cap_8bit(&mut req, txn).unwrap_or(0);
+    ask(s, node, &req[..n], "HOST_CAP");
+    let txn = node.next_txn();
+    let n = wlfw::msa_info(&mut req, txn, WLAN_MSA_PA, WLAN_MSA_BYTES as u32).unwrap_or(0);
+    let Some(r) = ask(s, node, &req[..n], "MSA_INFO") else { return };
+    let Some(m) = Message::parse(&r) else { return };
+    let regions: alloc::vec::Vec<(u64, u32, bool)> = wlfw::msa_regions(&m).collect();
+    println!("[modemd] wlfw: MSA regions {regions:x?}");
+    sleep_us(20_000);
+    for &(addr, size, secure) in &regions {
+        if addr < WLAN_MSA_PA || addr + size as u64 > WLAN_MSA_PA + WLAN_MSA_BYTES {
+            println!("[modemd] wlfw: region {addr:#x}+{size:#x} lies outside the carve-out: stopping");
+            return;
+        }
+        let mut dests = alloc::vec![(VMID_MSS_MSA, PERM_RW), (VMID_WLAN, PERM_RW)];
+        if !secure {
+            dests.push((VMID_WLAN_CE, PERM_RW));
+        }
+        let r = mem_assign(SLOT_WLAN_MSA, addr - WLAN_MSA_PA, size as u64, &[VMID_HLOS], &dests);
+        println!("[modemd] wlfw: region {addr:#x}+{size:#x} (secure {secure}) to the modem, the WLAN firmware{}: {r}", if secure { "" } else { " and its copy engines" });
+        if r != 0 {
+            return;
+        }
+    }
+    let txn = node.next_txn();
+    let n = wlfw::empty(&mut req, txn, wlfw::msg::MSA_READY).unwrap_or(0);
+    ask(s, node, &req[..n], "MSA_READY");
+    let txn = node.next_txn();
+    let n = wlfw::empty(&mut req, txn, wlfw::msg::CAP).unwrap_or(0);
+    if let Some(r) = ask(s, node, &req[..n], "CAP") {
+        if let Some(m) = Message::parse(&r) {
+            let (chip, board, soc) = wlfw::cap_info(&m);
+            let (ver, ts, id) = wlfw::fw_version(&m);
+            println!("[modemd] wlfw: chip (id, family) {chip:x?}, board {board:x?}, SoC {soc:x?}, firmware {ver:x?} built {ts:?}, build id {id:?}");
+        }
+    }
+    let bdf = fwd::open(SLOT_FWD, fwd::FW_WLAN_BDF, 29);
+    if bdf.is_empty() {
+        println!("[modemd] wlfw: no board data: stopping before the download");
+        return;
+    }
+    let pieces = bdf.len().div_ceil(wlfw::BDF_CHUNK);
+    for (seg, chunk) in bdf.chunks(wlfw::BDF_CHUNK).enumerate() {
+        let txn = node.next_txn();
+        let end = seg + 1 == pieces;
+        let n = wlfw::bdf_download(&mut req, txn, bdf.len() as u32, seg as u32, chunk, end).unwrap_or(0);
+        let r = ask(s, node, &req[..n], "BDF_DOWNLOAD");
+        // (the last piece starts a CRC check that some released board files fail; ath10k goes on whatever the last piece's answer says)
+        if r.as_deref().and_then(Message::parse).is_none_or(|m| m.result().is_err() && !end) {
+            println!("[modemd] wlfw: board data refused at piece {seg} of {pieces}");
+            return;
+        }
+    }
+    println!("[modemd] wlfw: board data sent ({} bytes, {pieces} pieces)", bdf.len());
+    let txn = node.next_txn();
+    let n = wlfw::cal_report_none(&mut req, txn).unwrap_or(0);
+    ask(s, node, &req[..n], "CAL_REPORT");
+    // the FW_READY indication (message 0x21, from the WLAN firmware's server)
+    let w = node.lookup(wlfw::SERVICE).map(|w| (w.node, w.port));
+    let t0 = ticks_us();
+    let ready = node.run(s, 10_000, |n| {
+        n.unsolicited.as_ref().is_some_and(|u| Some(u.from) == w && Message::parse(&u.buf[..u.len]).is_some_and(|m| m.msg == wlfw::msg::FW_READY_IND))
+    });
+    println!("[modemd] wlfw: firmware ready indication {}", if ready { alloc::format!("after {} ms", (ticks_us() - t0) / 1000) } else { "not within 10 s".into() });
+}
+
 /// One QMI request to `service`, answered within `ms`: the answer's bytes (copied), or why not.
 fn qmi_ask(s: &mut metallium_qcom::Session, node: &mut metallium_qcom::qrtr::Node, service: u32, req: &[u8], ms: u64) -> Result<alloc::vec::Vec<u8>, &'static str> {
     let d = node.lookup(service).ok_or("no server")?;
@@ -1736,8 +1846,22 @@ fn qrtr_probe(s: &mut metallium_qcom::Session, slave: &dyn Fn() -> u32) {
     let mut server = rmtfs::Rmtfs { files: &mut files, backing: &mut store, buf: core::ptr::null_mut(), buf_len: (RMTFS_BYTES - 2 * RMTFS_GUARD) as usize, buf_pa: RMTFS_PA + RMTFS_GUARD, requests: 0, refused: 0, moves: 0 };
     // the IPA handshake's server (ours, instance 1): the modem registers for INIT_COMPLETE and reports its microcontroller there
     let mut ipa = ipa_qmi::HostServer::new();
+    // FAJITA_WLAN builds: what the modem needs from us before it starts its WLAN domain (and with it the WLAN firmware service, 0x45): the service-registry locator
+    // (pd-mapper's job) with the domains of the phone's own modemr.jsn / modemuw.jsn, and the file server (tqftpserv's job) with the WLAN domain's image
+    const DOMAINS: [metallium_qcom::servreg::Domain; 4] =
+        [("tms/servreg", "msm/modem/root_pd", 180), ("kernel/elf_loader", "msm/modem/wlan_pd", 180), ("tms/servreg", "msm/modem/wlan_pd", 180), ("wlan/fw", "msm/modem/wlan_pd", 180)];
+    let wlan = option_env!("FAJITA_WLAN").is_some();
+    let wlan_files: [(&str, &[u8]); 1] = [("wlanmdsp.mbn", if wlan { fwd::open(SLOT_FWD, fwd::FW_WLAN_DSP, 30) } else { &[] })];
+    let mut locator = metallium_qcom::servreg::Locator::new(&DOMAINS);
+    let mut tftp = metallium_qcom::tftp::Tftp::new(&wlan_files);
     let mut node = Node::new();
     node.host(&mut ipa);
+    if wlan {
+        println!("[modemd] wlan: serving the locator ({} domains) and wlanmdsp.mbn ({} bytes) over TFTP", DOMAINS.len(), wlan_files[0].1.len());
+        node.host(&mut locator);
+        node.host(&mut tftp);
+    }
+    let mut wlfw_seen = false;
     if region && have_store {
         println!("[modemd] rmtfs: serving {} files, shared buffer {:#x} ({} KiB)", server.files.len(), server.buf_pa, server.buf_len / 1024);
         node.host(&mut server);
@@ -1769,6 +1893,13 @@ fn qrtr_probe(s: &mut metallium_qcom::Session, slave: &dyn Fn() -> u32) {
             seen = node.n_servers;
             quiet_since = now;
         }
+        if wlan && !wlfw_seen {
+            if let Some(w) = node.lookup(metallium_qcom::wlfw::SERVICE) {
+                wlfw_seen = true;
+                println!("[modemd] wlan: the WLAN firmware service is up at {} ms ({}:{:#x}, instance word {:#x})", (now - t0) / 1000, w.node, w.port, w.instance);
+                wlfw_probe(s, &mut node);
+            }
+        }
         if slave() & 1 != 0 {
             println!("[modemd] qrtr: the modem is fatal at {} ms", (now - t0) / 1000);
             break;
@@ -1790,6 +1921,11 @@ fn qrtr_probe(s: &mut metallium_qcom::Session, slave: &dyn Fn() -> u32) {
             let (req, moves) = node.stats_of(rmtfs::PORT).unwrap_or((0, 0));
             let (ipa_req, _) = node.stats_of(ipa_qmi::PORT).unwrap_or((0, 0));
             println!("[modemd] qrtr: {} s: {} servers, rmtfs {req} requests, {moves} transfers; IPA server {ipa_req} requests", secs * 10, node.n_servers);
+            if wlan {
+                let (lreq, _) = node.stats_of(metallium_qcom::servreg::PORT).unwrap_or((0, 0));
+                let (treq, tdone) = node.stats_of(metallium_qcom::tftp::PORT).unwrap_or((0, 0));
+                println!("[modemd] wlan: {} s: locator {lreq} requests, TFTP {treq} requests, {tdone} done, WLAN firmware service {}", secs * 10, if wlfw_seen { "up" } else { "not yet" });
+            }
         }
         if asked && now - quiet_since > 20_000_000 {
             break;

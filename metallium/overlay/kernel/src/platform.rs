@@ -145,7 +145,8 @@ pub fn ram_hole(i: usize) -> Option<(usize, usize)> {
     // (FAJITA_MODEM_RMTFS: the modem's remote-filesystem memory, which the 6T's board file for Linux hard-codes because "this address is where the modem firmware expects it to be"
     //  (sdm845-oneplus-common.dtsi: rmtfs-region@f5b00000, 0x202000 bytes, owned by the modem's side). The boot loader's tree has no fixed entry for it.)
     let rmtfs = option_env!("FAJITA_MODEM_RMTFS").into_iter().filter_map(|_| inside((RMTFS_PA as u64, RMTFS_PA as u64 + RMTFS_BYTES as u64)));
-    gaps.chain(reserved).chain(loaded).chain(rmtfs).nth(i)
+    let msa = option_env!("FAJITA_WLAN").into_iter().filter_map(|_| inside((WLAN_MSA_PA as u64, WLAN_MSA_PA as u64 + WLAN_MSA_BYTES as u64)));
+    gaps.chain(reserved).chain(loaded).chain(rmtfs).chain(msa).nth(i)
 }
 
 /// (The general platform's hook: the tree is read here, with the MMU off, each time the kernel is entered.)
@@ -453,17 +454,18 @@ pub fn coproc_start(role: u8, id: u64) -> i64 {
     r
 }
 
-/// `MEM_ASSIGN`: the secure monitor's memory-assignment call (`qcom_scm_assign_mem`) for a range the syscall has already checked against the caller's capability. Only the two environments
-/// the modem's loader moves memory between are allowed: the apps (VMID 3) and the modem's boot memory (VMID 0xF), with read-write or read-write-execute permission; either list may name
-/// both (the range is shared while the apps fill it and the modem's loader checks it).
-pub fn mem_assign(pa: u64, len: u64, srcs: [u32; 2], dests: [(u32, u32); 2]) -> i64 {
-    let known = |v: u32| v == scm::VMID_HLOS || v == scm::VMID_MSS_MSA;
+/// `MEM_ASSIGN`: the secure monitor's memory-assignment call (`qcom_scm_assign_mem`) for a range the syscall has already checked against the caller's capability. Only the environments
+/// the modem's loader and its WLAN firmware use are allowed: the apps (VMID 3), the modem's boot memory (VMID 0xF), the WLAN firmware (0x18) and its copy engines (0x19), with read-write or
+/// read-write-execute permission; each list may name several (the range is shared while the apps fill it and the modem's loader checks it; the WLAN firmware's memory goes to the
+/// modem, the WLAN firmware and its copy engines at once, as ath10k gives it).
+pub fn mem_assign(pa: u64, len: u64, srcs: [u32; 2], dests: [(u32, u32); 3]) -> i64 {
+    let known = |v: u32| v == scm::VMID_HLOS || v == scm::VMID_MSS_MSA || v == scm::VMID_WLAN || v == scm::VMID_WLAN_CE;
     let ns = if srcs[1] == 0 { 1 } else { 2 };
-    let nd = if dests[1].0 == 0 { 1 } else { 2 };
+    let nd = if dests[1].0 == 0 { 1 } else if dests[2].0 == 0 { 2 } else { 3 };
     let ok = srcs[..ns].iter().all(|&v| known(v))
         && dests[..nd].iter().all(|&(v, p)| known(v) && (p == scm::PERM_RW || p == scm::PERM_RWX))
         && (ns == 1 || srcs[0] != srcs[1])
-        && (nd == 1 || dests[0].0 != dests[1].0);
+        && (0..nd).all(|i| (i + 1..nd).all(|j| dests[i].0 != dests[j].0));
     if !ok {
         return crate::syscall::E_PERM;
     }
@@ -804,6 +806,11 @@ pub const IPA_GSI_PA: usize = 0x01E0_4000;
 /// lays out the GSI rings, the immediate-command payloads, the routing/filter tables and the receive buffers in it and learns its address with `cap_info`.
 static IPA_DMA_UP: AtomicBool = AtomicBool::new(false);
 pub const OBJ_IPA_DMA: u16 = PLATFORM_EXT_FIRST + 50;
+/// The WLAN firmware's memory (FAJITA_WLAN builds, modem task only): `wlan_msa_mem` of sdm845.dtsi, 1 MiB at 0x8DF0_0000, kept out of the allocator (`ram_hole`); the modem task
+/// tells the WLAN firmware where it is and hands it to the modem, the WLAN firmware and its copy engines (`MEM_ASSIGN`), as ath10k does.
+pub const OBJ_WLAN_MSA: u16 = PLATFORM_EXT_FIRST + 51;
+pub const WLAN_MSA_PA: usize = 0x8DF0_0000;
+pub const WLAN_MSA_BYTES: usize = 0x10_0000;
 pub const IPA_DMA_PAGES: usize = 64;
 /// The storage controller task's windows (role 27, `FAJITA_UFS`): the clock controller's UFS page (0x77: the UFS clocks' and power domain's status words), the host controller (3 pages at
 /// 0x01D8_4000) and its PHY (one page at 0x01D8_7000). Read-only recon first: the boot loader has the controller running when it hands over, and a read of a gated block hangs the bus.
@@ -1028,6 +1035,9 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
                     grant(22, Kind::Memory, OBJ_IPA_DMA, R_MAP | R_WRITE | R_INFO); // its rings, tables and buffers
                 }
             }
+            if option_env!("FAJITA_WLAN").is_some() {
+                grant(23, Kind::Memory, OBJ_WLAN_MSA, R_MAP | R_WRITE | R_INFO); // the WLAN firmware's memory (given away, never mapped)
+            }
         }
     }
     if role == 20 {
@@ -1149,6 +1159,9 @@ pub fn probe_devices() {
         set(OBJ_MSS_MUTEX, ObjKind::Mmio, audio::MUTEX_PAGE, 1, 0);
         set(OBJ_MSS_RMTFS, ObjKind::Mmio, RMTFS_PA, RMTFS_BYTES / 4096, 0);
         set(OBJ_MSS_QMP, ObjKind::Mmio, 0x0C30_0000, 1, 0);
+        if option_env!("FAJITA_WLAN").is_some() {
+            set(OBJ_WLAN_MSA, ObjKind::Mmio, WLAN_MSA_PA, WLAN_MSA_BYTES / 4096, 0);
+        }
         if option_env!("FAJITA_IPA_START").is_some() {
             set(OBJ_IPA_REGS, ObjKind::Mmio, IPA_REGS_PA, 9, 0);
             set(OBJ_IPA_GSI, ObjKind::Mmio, IPA_GSI_PA, 0x2C, 0);

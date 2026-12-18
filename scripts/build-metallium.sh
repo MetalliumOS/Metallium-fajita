@@ -303,11 +303,20 @@ if [ -z "${DISK:-}" ]; then
     ( cd "$GENERAL" && python3 tools/mkdisk.py "$DISK" )
 fi
 [ -f "$DISK" ] || { echo "no disk image at $DISK" >&2; exit 1; }
-# the firmware archive after the disk (scripts/mkfwarchive.py; numbers as in user/src/fwd.rs: 1 the MBA, 2 the modem's metadata, 3 the start of the modem image, 6 and 7 the GPU's GMU firmware and CP microcode, 8 the amplifier's container, 4 the audio DSP's firmware, 5 the GPU's zap shader: the last two are read by the kernel, which hands them to the secure monitor). The disk file itself is not touched.
+# the firmware archive after the disk (scripts/mkfwarchive.py; numbers as in user/src/fwd.rs: 1 the MBA, 2 the modem's metadata, 3 the start of the modem image, 6 and 7 the GPU's GMU firmware and CP microcode, 8 the amplifier's container, 12 the modem's WLAN domain image, 13 the WLAN chip's board data, 4 the audio DSP's firmware, 5 the GPU's zap shader: the last two are read by the kernel, which hands them to the secure monitor). The disk file itself is not touched.
 RAMDISK="$OUT/ramdisk.img"
+# the modem's WLAN domain image, which modemd serves to the modem over TFTP (FAJITA_WLAN=1 FAJITA_WLAN_FW=<directory with the phone's own wlanmdsp.mbn>; never committed): image 12
+WLAN_DSP=""
+WLAN_BDF=""
+if [ -n "${FAJITA_WLAN:-}" ]; then
+    [ -f "${FAJITA_WLAN_FW:-}/wlanmdsp.mbn" ] || { echo "FAJITA_WLAN=1 needs FAJITA_WLAN_FW=<directory with wlanmdsp.mbn>" >&2; exit 1; }
+    WLAN_DSP="$FAJITA_WLAN_FW/wlanmdsp.mbn"
+    # and the WLAN chip's board data (the phone's own bdwlan.bin, beside it): image 13
+    [ -f "$FAJITA_WLAN_FW/bdwlan.bin" ] && WLAN_BDF="$FAJITA_WLAN_FW/bdwlan.bin"
+fi
 # (the images are packed with the project's own Zstandard encoder, which the kernel's allocation-free decoder reads: tools/fwzstd)
 ( cd "$HERE/tools/fwzstd" && cargo build --release --offline -q ) || { echo "cannot build tools/fwzstd" >&2; exit 1; }
-FWZSTD="$HERE/tools/fwzstd/target/release/fwzstd" python3 "$HERE/scripts/mkfwarchive.py" "$DISK" "$RAMDISK" "1=${FAJITA_MBA:-}" "2=${FAJITA_MODEM_META:-}" "3=${FAJITA_MODEM_HEAD:-}" "6=$GMU_BIN" "7=$SQE_BIN" "8=$TFA_BIN" "4=$ADSP_BIN" "5=$ZAP_BIN" "9=$IPA_BIN"
+FWZSTD="$HERE/tools/fwzstd/target/release/fwzstd" python3 "$HERE/scripts/mkfwarchive.py" "$DISK" "$RAMDISK" "1=${FAJITA_MBA:-}" "2=${FAJITA_MODEM_META:-}" "3=${FAJITA_MODEM_HEAD:-}" "6=$GMU_BIN" "7=$SQE_BIN" "8=$TFA_BIN" "4=$ADSP_BIN" "5=$ZAP_BIN" "9=$IPA_BIN" "12=$WLAN_DSP" "13=$WLAN_BDF"
 
 # boot image header version 0 (kernel + appended tree + ramdisk), 4 KiB pages, the offsets LineageOS uses for this phone. The OS version and
 # patch level only matter to the keymaster; they are set to the installed LineageOS's so ABL has nothing to complain about.
