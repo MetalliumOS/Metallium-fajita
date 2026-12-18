@@ -186,6 +186,12 @@ pub fn ipa_coproc_start(id: u64) -> i64 {
     if id != 3 || option_env!("FAJITA_IPA_START").is_none() {
         return crate::syscall::E_NOSYS;
     }
+    if option_env!("FAJITA_IPA_SMMU").is_some() {
+        if let Err(e) = super::ipa_smmu_setup() {
+            crate::kprintln!("[ipa] SMMU not set up: {e}");
+        }
+    }
+    super::ipa_smmu_report();
     match ipa_start() {
         Ok(()) => 0,
         Err(e) => {

@@ -588,6 +588,107 @@ pub fn init_devices() {
 
 static USB_READY: AtomicBool = AtomicBool::new(false);
 
+/// FAJITA_IPA_SMMU builds: let the packet-processing block's streams (0x720 and 0x722) through the apps SMMU untranslated, as Linux's Qualcomm SMMU driver does for
+/// streams that bypass it (`arm-smmu-qcom.c` `qcom_smmu_cfg_probe` / `qcom_smmu_write_s2cr`), touching nothing in use. Found on the 6T (2026-12-18):
+/// - the hypervisor turns an S2CR BYPASS into FAULT (Linux's "bypass quirk"); the firmware's own bypass bank is the last one (44: CBAR stage 1 with stage-2
+///   bypass, translation off), which its USB entry (stream 0x740) already translates through;
+/// - it refuses a valid SMR with a mask (`valid | mask 2 | 0x720` read back 0) but takes one stream per entry with mask 0, as Linux's device tree lists them.
+/// So each stream gets a free entry: S2CR first (translate through the bypass bank, or BYPASS where that holds), the SMR (valid, mask 0) last, so the stream
+/// never matches a half-written entry; then a global TLB sync. Untranslated means the IPA reaches all memory by physical address, as Lineage runs it
+/// (`s1_bypass` in its log): debug builds only for now.
+pub(crate) fn ipa_smmu_setup() -> Result<(), &'static str> {
+    const SMMU: usize = 0x1500_0000;
+    const SMR_VALID: u32 = 1 << 31;
+    const S2CR_BYPASS: u32 = 1 << 16;
+    const S2CR_TYPE: u32 = 3 << 16;
+    let (r, w) = (usb::r, usb::w);
+    let smr = |i: usize| SMMU + 0x800 + 4 * i;
+    let s2cr = |i: usize| SMMU + 0xC00 + 4 * i;
+    let id1 = r(SMMU + 0x24);
+    let groups = ((r(SMMU + 0x20) & 0xFF) as usize).min(128);
+    let n_cb = (id1 & 0xFF) as usize;
+    let pgshift = if id1 & 1 << 31 != 0 { 16 } else { 12 };
+    let numpage = 1usize << (((id1 >> 28) & 7) + 1);
+    let gr1 = SMMU + (1 << pgshift);
+    let cb = |n: usize| SMMU + ((numpage + n) << pgshift);
+    let matches = |i: usize, sid: u32| {
+        let v = r(smr(i));
+        let mask = v >> 16 & 0x7FFF;
+        v & SMR_VALID != 0 && (v & 0x7FFF) & !mask == sid & !mask
+    };
+    let mut route: Option<u32> = None; // the S2CR value that lets a stream through untranslated
+    for sid in [0x720u32, 0x722] {
+        if let Some(i) = (0..groups).find(|&i| matches(i, sid)) {
+            kprintln!("[ipa] SMMU: stream {sid:#x}: entry {i} already (S2CR {:#x})", r(s2cr(i)));
+            continue;
+        }
+        let Some(i) = (0..groups).find(|&i| r(smr(i)) & SMR_VALID == 0) else { return Err("no free stream-match entry") };
+        let value = match route {
+            Some(v) => v,
+            None => {
+                w(s2cr(i), S2CR_BYPASS | 0xFF);
+                let back = r(s2cr(i));
+                let v = if back & S2CR_TYPE == S2CR_BYPASS {
+                    back
+                } else {
+                    // the bypass quirk: the last context bank, with translation off; shared if it is already that (the firmware's), else only if unused
+                    let last = n_cb.checked_sub(1).ok_or("no context banks")?;
+                    let used = (0..groups).any(|j| r(smr(j)) & SMR_VALID != 0 && r(s2cr(j)) & S2CR_TYPE == 0 && (r(s2cr(j)) & 0xFF) as usize == last);
+                    let (cbar, sctlr) = (r(gr1 + 4 * last), r(cb(last)));
+                    let bypass_bank = (cbar >> 16) & 3 == 1 && sctlr & 1 == 0;
+                    kprintln!("[ipa] SMMU: BYPASS reads back as {back:#x}; context bank {last}: CBAR {cbar:#x}, SCTLR {sctlr:#x}, in use {used}");
+                    if used && !bypass_bank {
+                        w(s2cr(i), back);
+                        return Err("the last context bank is in use");
+                    }
+                    if !used {
+                        w(cb(last), 0); // SCTLR: translation off
+                        w(gr1 + 4 * last, 1 << 16); // CBAR: stage 1 translation, stage 2 bypass
+                    }
+                    last as u32 // S2CR: translate (type 0) through that bank
+                };
+                route = Some(v);
+                v
+            }
+        };
+        w(s2cr(i), value);
+        w(smr(i), SMR_VALID | sid);
+        kprintln!("[ipa] SMMU: stream {sid:#x}: entry {i}: SMR {:#x}, S2CR {:#x}", r(smr(i)), r(s2cr(i)));
+    }
+    // global TLB sync (sTLBGSYNC 0x70; sTLBGSTATUS 0x74 bit 0 while active)
+    w(SMMU + 0x70, 0);
+    if !usb::wait(|| r(SMMU + 0x74) & 1 == 0) {
+        return Err("TLB sync did not finish");
+    }
+    Ok(())
+}
+
+/// Whether the apps SMMU has stream-match entries for the packet-processing block's streams (0x720, 0x722: `iommus` of the IPA node). Reads only: a DMA from a stream
+/// no entry covers is an unidentified-stream fault, which on this phone ends in the firmware's crash-dump mode (the USB controller, 2026-11-24), so the IPA's own DMA
+/// waits for this answer. Printed when the modem task starts the IPA's firmware (the boot log before the USB console is up is not kept).
+pub(crate) fn ipa_smmu_report() {
+    const SMMU: usize = 0x1500_0000;
+    let n = (usb::r(SMMU + 0x20) & 0xFF) as usize;
+    for sid in [0x720u32, 0x722] {
+        let mut any = false;
+        for i in 0..n {
+            let smr = usb::r(SMMU + 0x800 + 4 * i);
+            if smr & 1 << 31 == 0 {
+                continue;
+            }
+            let (id, mask) = (smr & 0x7FFF, smr >> 16 & 0x7FFF);
+            if id & !mask == sid & !mask {
+                let s2cr = usb::r(SMMU + 0xC00 + 4 * i);
+                kprintln!("[ipa] SMMU stream-match {i}: SMR {smr:#x} covers stream {sid:#x}; S2CR {s2cr:#x} (type {}, context bank {})", s2cr >> 16 & 3, s2cr & 0xFF);
+                any = true;
+            }
+        }
+        if !any {
+            kprintln!("[ipa] SMMU: none of {n} stream-match entries covers stream {sid:#x} (sCR0 {:#x}): the IPA's DMA would fault", usb::r(SMMU));
+        }
+    }
+}
+
 /// Debug builds (FAJITA_WATCHDOG): the watchdog's bark is taken here and turned into a clean restart.
 static WATCHDOG_ARMED: AtomicBool = AtomicBool::new(false);
 
@@ -693,6 +794,12 @@ pub const OBJ_MSS_MUTEX: u16 = PLATFORM_EXT_FIRST + 40;
 pub const OBJ_MSS_RMTFS: u16 = PLATFORM_EXT_FIRST + 41;
 /// The always-on processor's message RAM (`aoss_qmp`, one page at 0x0C30_0000): where the modem task tells it the modem image is loaded (QMP, as `qcom_q6v5_prepare` does).
 pub const OBJ_MSS_QMP: u16 = PLATFORM_EXT_FIRST + 42;
+/// The packet-processing block (FAJITA_IPA_START builds, modem task only): its registers and its own memory (`ipa-reg` 0x01E4_0000 + 0x7000 and `ipa-shared` 0x01E4_7000 +
+/// 0x2000 of sdm845.dtsi, one window), and its DMA engine's registers (`gsi`, 0x01E0_4000 + 0x2C000).
+pub const OBJ_IPA_REGS: u16 = PLATFORM_EXT_FIRST + 48;
+pub const OBJ_IPA_GSI: u16 = PLATFORM_EXT_FIRST + 49;
+pub const IPA_REGS_PA: usize = 0x01E4_0000;
+pub const IPA_GSI_PA: usize = 0x01E0_4000;
 /// The storage controller task's windows (role 27, `FAJITA_UFS`): the clock controller's UFS page (0x77: the UFS clocks' and power domain's status words), the host controller (3 pages at
 /// 0x01D8_4000) and its PHY (one page at 0x01D8_7000). Read-only recon first: the boot loader has the controller running when it hands over, and a read of a gated block hangs the bus.
 pub const OBJ_UFS_GCC: u16 = PLATFORM_EXT_FIRST + 43;
@@ -909,6 +1016,10 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
             grant(17, Kind::Memory, OBJ_MSS_MUTEX, R_MAP | R_WRITE | R_INFO); // the shared memory's hardware lock
             grant(18, Kind::Memory, OBJ_MSS_RMTFS, R_MAP | R_WRITE | R_INFO); // the modem's remote-filesystem memory
             grant(19, Kind::Memory, OBJ_MSS_QMP, R_MAP | R_WRITE | R_INFO); // the always-on processor's message RAM
+            if option_env!("FAJITA_IPA_START").is_some() {
+                grant(20, Kind::Memory, OBJ_IPA_REGS, R_MAP | R_WRITE | R_INFO); // the packet-processing block's registers and memory
+                grant(21, Kind::Memory, OBJ_IPA_GSI, R_MAP | R_WRITE | R_INFO); // its DMA engine's registers
+            }
         }
     }
     if role == 20 {
@@ -1030,6 +1141,10 @@ pub fn probe_devices() {
         set(OBJ_MSS_MUTEX, ObjKind::Mmio, audio::MUTEX_PAGE, 1, 0);
         set(OBJ_MSS_RMTFS, ObjKind::Mmio, RMTFS_PA, RMTFS_BYTES / 4096, 0);
         set(OBJ_MSS_QMP, ObjKind::Mmio, 0x0C30_0000, 1, 0);
+        if option_env!("FAJITA_IPA_START").is_some() {
+            set(OBJ_IPA_REGS, ObjKind::Mmio, IPA_REGS_PA, 9, 0);
+            set(OBJ_IPA_GSI, ObjKind::Mmio, IPA_GSI_PA, 0x2C, 0);
+        }
         match mem::alloc_contig(STAGE_PAGES, mem::OWNER_KERNEL) {
             Some(pa) => {
                 set(OBJ_MSS_STAGE, ObjKind::Dma, pa, STAGE_PAGES, 0);

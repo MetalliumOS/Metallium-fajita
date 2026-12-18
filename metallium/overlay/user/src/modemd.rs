@@ -48,13 +48,20 @@ const RMTFS_BYTES: u64 = 0x20_2000;
 const RMTFS_VA: usize = 0xAE00_0000;
 /// This task's handles in the big window (handle, bytes): `va()` resolves an address against the nearest handle below it, so no two ranges may overlap (checked
 /// when the program is built).
-const WINDOWS: [(usize, usize); 6] = [
+/// The packet-processing block's registers + its own memory (FAJITA_IPA_START builds; kernel objects OBJ_IPA_REGS / OBJ_IPA_GSI).
+const SLOT_IPA: u64 = 20;
+const SLOT_GSI: u64 = 21;
+const IPA_VA: usize = 0xB900_0000;
+const GSI_VA: usize = 0xBA00_0000;
+const WINDOWS: [(usize, usize); 8] = [
     (MBA_VA, MBA_BYTES as usize),
     (REGION_VA, REGION_BYTES as usize),
     (STAGE_VA, 0x3C0_1000), // (the kernel's `STAGE_PAGES` with FAJITA_MODEM_LOAD)
     (SMEM_VA, SMEM_BYTES),
     (RMTFS_VA, RMTFS_BYTES as usize),
     (RADIO_VA, 0x1_0000),
+    (IPA_VA, 0x9000),
+    (GSI_VA, 0x2_C000),
 ];
 const _: () = {
     let mut i = 0;
@@ -952,6 +959,76 @@ impl metallium_qcom::rmtfs::Backing for RadioStore {
 }
 
 /// Two read-only DMS requests (firmware revision, operating mode) to see QMI work end to end.
+/// The IPA's and the GSI's register windows (mapped once).
+fn ipa_windows() -> Option<(usize, usize)> {
+    static MAPPED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if !MAPPED.load(core::sync::atomic::Ordering::Relaxed) {
+        let (a, b) = (mem_map(SLOT_IPA, IPA_VA, true), mem_map(SLOT_GSI, GSI_VA, true));
+        if a != 0 || b != 0 {
+            println!("[modemd] ipa: registers not mapped ({a}, {b})");
+            return None;
+        }
+        MAPPED.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
+    Some((va(IPA_VA), va(GSI_VA)))
+}
+
+/// The IPA's register-only set-up for v3.5.1 (FAJITA_IPA_HW), as Linux's `ipa_hardware_config` and `ipa_resource_config` do it before the firmware and the modem start
+/// (values from Linux `data/ipa_data-v3.5.1.c`, offsets from `reg/ipa_reg-v3.5.1.c`):
+/// - BCR (0x1D0): the backward-compatibility bits CMDQ_L_LACK_ONE_ENTRY, TX_NOT_USING_BRESP, SUSPEND_L2_IRQ, HOLB_DROP_L2_IRQ, DUAL_TX (bits 0, 1, 3, 4, 5);
+/// - COUNTER_CFG (0x1F0): the aggregation timer's granularity, 500 us of the 32 kHz clock (16 ticks, written as 15, bits 8:4);
+/// - IDLE_INDICATION_CFG (0x220): enter-idle debounce 256, no constant non-idle;
+/// - the resource groups' limits (SRC_RSRC_GRP_01/23 at 0x400 + 0x20 t, DST_RSRC_GRP_01/23 at 0x500 + 0x20 t: X min 5:0, X max 13:8, Y min 21:16, Y max 29:24).
+/// QSB_MAX_WRITES/READS already read Linux's values (0x48, 0xC8) and are left alone. Every write is read back.
+fn ipa_hw_config() {
+    let Some((ipa, _)) = ipa_windows() else { return };
+    let set = |off: usize, v: u32, what: &str| {
+        let before = rd(ipa, off);
+        wr(ipa, off, v);
+        println!("[modemd] ipa hw: {what} ({off:#x}): {before:#x} -> {v:#x}, reads {:#x}", rd(ipa, off));
+    };
+    set(0x1D0, 1 << 0 | 1 << 1 | 1 << 3 | 1 << 4 | 1 << 5, "BCR");
+    set(0x1F0, 15 << 4, "COUNTER_CFG");
+    set(0x220, 256, "IDLE_INDICATION_CFG");
+    // (min, max) per group: source groups LWA_DL, UL_DL, MHI_DMA, UC_RX_Q; destination groups LWA_DL, UL_DL_DPL, unused 2
+    const SRC: [[(u32, u32); 4]; 5] = [
+        [(1, 63), (1, 63), (0, 0), (1, 63)],   // packet contexts
+        [(10, 10), (10, 10), (0, 0), (8, 8)],  // descriptor lists
+        [(12, 12), (14, 14), (0, 0), (8, 8)],  // descriptor buffers
+        [(0, 63), (0, 63), (0, 63), (0, 63)],  // HPS DMARs
+        [(14, 14), (20, 20), (0, 0), (14, 14)], // ack entries
+    ];
+    const DST: [[(u32, u32); 4]; 2] = [
+        [(4, 4), (4, 4), (3, 3), (0, 0)],  // data sectors
+        [(2, 63), (1, 63), (1, 2), (0, 0)], // DPS DMARs
+    ];
+    let pair = |x: (u32, u32), y: (u32, u32)| x.0 | x.1 << 8 | y.0 << 16 | y.1 << 24;
+    for (t, g) in SRC.iter().enumerate() {
+        set(0x400 + 0x20 * t, pair(g[0], g[1]), "source groups 0/1");
+        set(0x404 + 0x20 * t, pair(g[2], g[3]), "source groups 2/3");
+    }
+    for (t, g) in DST.iter().enumerate() {
+        set(0x500 + 0x20 * t, pair(g[0], g[1]), "destination groups 0/1");
+        set(0x504 + 0x20 * t, pair(g[2], g[3]), "destination groups 2/3");
+    }
+}
+
+/// The packet-processing block's registers, read only (the IPA clock is on: FAJITA_IPA_START). IPA: COMP_CFG 0x3C, SHARED_MEM_SIZE 0x54 (base and size of its own memory, in
+/// 8-byte units: INIT_DRIVER assumes base 0), QSB_MAX_WRITES/READS 0x74/0x78, BCR 0x1D0 (Linux `reg/ipa_reg-v3.1.c`), and 0x30/0x34 (the hardware version words of Qualcomm's
+/// downstream driver). GSI, the apps' execution environment (EE 0) only: STATUS 0x1F000 (bit 0: its firmware runs), 0x1F040 (HW_PARAM_2 in the downstream driver: channels and
+/// event rings per EE), ERROR_LOG 0x1F200, and the first channels' context word 0 (0x1C000 + 0x80 n: state in bits 23:20, 0 = not allocated).
+fn ipa_regs_probe(when: &str) {
+    let Some((ipa, gsi)) = ipa_windows() else { return };
+    let smem = rd(ipa, 0x54);
+    println!("[modemd] ipa: {when}: version words {:#x} {:#x}; COMP_CFG {:#x}; SHARED_MEM_SIZE {smem:#x} (base {:#x}, {} bytes); QSB writes {:#x} reads {:#x}; BCR {:#x}",
+        rd(ipa, 0x30), rd(ipa, 0x34), rd(ipa, 0x3C), 8 * (smem >> 16), 8 * (smem & 0xFFFF), rd(ipa, 0x74), rd(ipa, 0x78), rd(ipa, 0x1D0));
+    let mut ch = [0u32; 8];
+    for (n, c) in ch.iter_mut().enumerate() {
+        *c = rd(gsi, 0x1_C000 + 0x80 * n);
+    }
+    println!("[modemd] gsi: {when}: STATUS {:#x}; HW_PARAM_2? {:#x}; ERROR_LOG {:#x}; EE 0 channel words {:x?}", rd(gsi, 0x1_F000), rd(gsi, 0x1_F040), rd(gsi, 0x1_F200), ch);
+}
+
 /// INIT_DRIVER to the modem's IPA server `m` (our microcontroller flag: first boot, so the modem loads it); on success our server learns that the modem's IPA driver is ready.
 fn ipa_init_driver(s: &mut metallium_qcom::Session, node: &mut metallium_qcom::qrtr::Node, m: metallium_qcom::qrtr::Server, at_ms: u64) {
     use metallium_qcom::{ipa_qmi, qmi::Message};
@@ -1117,6 +1194,9 @@ fn qrtr_probe(s: &mut metallium_qcom::Session, slave: &dyn Fn() -> u32) {
     if asked {
         // the operating mode again, at the end (it said 5, "shutting down", at 8.6 s on 2026-12-18)
         dms_mode(s, &mut node);
+    }
+    if option_env!("FAJITA_IPA_START").is_some() {
+        ipa_regs_probe("after the IPA handshake");
     }
     let served = node.release() > 1;
     println!("[modemd] ipa: handshake {}: INIT_DRIVER ok {}, microcontroller up {}, indication asked {} sent {}, {} requests", if ipa.complete() { "complete" } else { "not complete" }, ipa.modem_ready, ipa.uc_ready, ipa.indication_requested, ipa.indication_sent, ipa.requests);
@@ -1562,11 +1642,15 @@ pub fn modemd() -> ! {
             println!("[modemd] IPA clock: {:?}", ask(SLOT_POWERD, OP_IPA_CLOCK, 1));
             sleep_us(500_000);
         }
+        if option_env!("FAJITA_IPA_HW").is_some() && mode != "fw" {
+            ipa_hw_config();
+        }
         if mode != "clock" {
             println!("[modemd] IPA firmware start ...");
             sleep_us(500_000);
             println!("[modemd] IPA firmware start: {}", coproc_start(3));
             sleep_us(500_000);
+            ipa_regs_probe("after the IPA firmware started");
         }
     }
     if option_env!("FAJITA_MODEM_RMTFS").is_some() {
