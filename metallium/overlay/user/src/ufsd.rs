@@ -285,7 +285,46 @@ static NBLK: AtomicU64 = AtomicU64::new(0);
 
 /// The block of logical unit 0 where partition `name` ends, and its first: from the partition table's entries.
 fn find_partition(name: &str) -> Option<(u64, u64)> {
-    read_blocks(0, 1, 1, 4096).ok()?;
+    find_partition_on(0, name)
+}
+
+/// The modem's radio partitions (logical unit, name), which its remote-filesystem server (modemd's rmtfs) serves to the modem: `/boot/modem_fs1`, `_fs2`, `_fsg`, `_fsc` and OnePlus'
+/// `/oem/nvbk/dynamic` and `/static`. They are only ever read here (the user's rule, 2026-12-18: what the modem writes stays in RAM); no write range is ever allowed for them.
+pub const RADIO_PARTS: [(u8, &str); 6] = [(5, "modemst1"), (5, "modemst2"), (5, "fsg"), (5, "fsc"), (0, "oem_dycnvbk"), (0, "oem_stanvbk")];
+
+/// Radio partition `i`: its first block and its size in bytes (4 KiB blocks, checked on its logical unit).
+pub fn radio_partition(i: usize) -> Option<(u64, usize)> {
+    let (lun, name) = *RADIO_PARTS.get(i)?;
+    scsi(lun, &[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0], 8).ok()?;
+    let (last_lba, bs) = (be32(0) as u64, be32(4));
+    let (first, last) = find_partition_on(lun, name)?;
+    if bs != 4096 || last < first || last > last_lba || last > u32::MAX as u64 || (last - first + 1) > 4096 {
+        println!("[ufsd] radio partition {name}: not as expected (block size {bs}, blocks {first}..={last})");
+        return None;
+    }
+    Some((first, ((last - first + 1) * 4096) as usize))
+}
+
+/// Read `n` (at most 16) 4 KiB blocks of radio partition `i` (first block `first` of the partition table, `nblk` blocks long) from its block `at` into `dst`. Reads only.
+pub fn read_radio_blocks(i: usize, first: u64, nblk: u64, at: u64, n: usize, dst: *mut u8) -> bool {
+    let Some(&(lun, _)) = RADIO_PARTS.get(i) else { return false };
+    if n == 0 || n > 16 || at.checked_add(n as u64).is_none_or(|e| e > nblk) {
+        return false;
+    }
+    let lba = first + at;
+    if lba + n as u64 > u32::MAX as u64 || !with_retry(|| read_blocks(lun, lba as u32, n as u16, 4096)) {
+        return false;
+    }
+    for k in 0..n * 4096 {
+        // SAFETY: the caller's buffer holds `n` blocks.
+        unsafe { *dst.add(k) = dma_r8(DATA + k) };
+    }
+    true
+}
+
+/// The first and last block of partition `name` on logical unit `lun`, from its partition table's entries.
+fn find_partition_on(lun: u8, name: &str) -> Option<(u64, u64)> {
+    read_blocks(lun, 1, 1, 4096).ok()?;
     if (0..8).map(|i| data8(i)).collect::<alloc::vec::Vec<u8>>() != b"EFI PART" {
         return None;
     }
@@ -293,7 +332,7 @@ fn find_partition(name: &str) -> Option<(u64, u64)> {
     if size == 0 || size > 512 || n == 0 || n > 256 || (n * size + 4095) / 4096 * 4096 > DATA_MAX {
         return None;
     }
-    read_blocks(0, entries_lba as u32, ((n * size + 4095) / 4096) as u16, 4096).ok()?;
+    read_blocks(lun, entries_lba as u32, ((n * size + 4095) / 4096) as u16, 4096).ok()?;
     for i in 0..n {
         let at = i * size;
         let got: alloc::string::String = (0..36).map(|k| data8(at + 56 + 2 * k) as u16 | (data8(at + 57 + 2 * k) as u16) << 8).take_while(|&c| c != 0).map(|c| char::from_u32(c as u32).unwrap_or('?')).collect();

@@ -19,6 +19,19 @@ fn buf_for(sender: u64) -> Option<usize> {
     }
 }
 
+/// From the modem task (role 25) only, board requests for its remote-filesystem server (modemd's rmtfs), reads only:
+/// - `[BLK_RADIO_WINDOW, 0, slot]`: a 64 KiB window shared with the caller (read-only for it) is put in its capability slot `slot`; reply `[status, bytes, 0]`.
+/// - `[BLK_RADIO_READ, i, block << 8 | n]`: `n` (1..=16) 4 KiB blocks of radio partition `i` (`ufsd::RADIO_PARTS`) from its block `block` into the window; reply
+///   `[status, bytes, partition bytes]` (with `n` 0 only the partition's size is answered).
+/// Status: 0 done, 1 not allowed, 2 no flash or the partition is not readable, 3 a bad request, 4 the grant was refused, 5 no memory.
+const BLK_RADIO_WINDOW: u64 = 0xF0A6_0002;
+const BLK_RADIO_READ: u64 = 0xF0A6_0003;
+const ROLE_MODEM: u64 = 25;
+const RADIO_VA: usize = 0xB000_0000; // the window as this driver maps it
+const RADIO_WINDOW_PAGES: u64 = 16;
+const SYS_CAP_GRANT: u64 = 5;
+const SYS_SHM_CREATE: u64 = 37;
+
 /// From the kernel only (its messages carry `KERNEL_SENDER`; a task's carry its own number): mark both boot slots unbootable, so the next start ends in fastboot.
 const BLK_BOOTLOADER: u64 = 0xB007_0001;
 const KERNEL_SENDER: u64 = 0xFFFF;
@@ -58,6 +71,9 @@ pub fn blk_driver() -> ! {
     }
 
     let mut srv: [Option<Server>; 3] = [None, None, None];
+    // the radio partitions (first block, blocks) once looked up, and the window shared with the modem task
+    let mut radio: [Option<(u64, u64)>; 6] = [None; 6];
+    let mut window: Option<u64> = None;
     let instance = fresh_instance();
     // the copy of one request (always succeeds: RAM)
     let io = |write: bool, sector: u64, nsec: u64, mine: *mut u8| -> bool {
@@ -193,6 +209,60 @@ pub fn blk_driver() -> ! {
             }
             BLK_INFO => {
                 reply([sectors, 0, 0]);
+            }
+            BLK_RADIO_WINDOW | BLK_RADIO_READ => {
+                if sysinfo_at(3, m.sender)[5] != ROLE_MODEM {
+                    reply([1, 0, 0]);
+                    continue;
+                }
+                if flash_sectors.is_none() {
+                    reply([2, 0, 0]);
+                    continue;
+                }
+                if window.is_none() {
+                    let shm = svc(SYS_SHM_CREATE, RADIO_WINDOW_PAGES, 0, 0, 0, 0)[0] as i64;
+                    let mapped = if shm < 0 { -1 } else { mem_map(shm as u64, RADIO_VA, true) as i64 };
+                    if shm < 0 || mapped != 0 {
+                        println!("[blk] radio window: shared memory {shm}, map {mapped}");
+                        reply([5, 0, 0]);
+                        continue;
+                    }
+                    window = Some(shm as u64);
+                }
+                let shm = window.unwrap_or(0);
+                if m.w[0] == BLK_RADIO_WINDOW {
+                    let slot = m.w[2];
+                    if slot >= 32 || slot == 15 {
+                        reply([3, 0, 0]);
+                    } else if svc(SYS_CAP_GRANT, shm, m.sender, R_MAP, slot + 1, 0)[0] as i64 >= 0 {
+                        reply([0, RADIO_WINDOW_PAGES * 4096, 0]);
+                    } else {
+                        reply([4, 0, 0]);
+                    }
+                    continue;
+                }
+                let (i, block, n) = (m.w[1] as usize, m.w[2] >> 8, (m.w[2] & 0xFF) as usize);
+                if i >= radio.len() || n > 16 {
+                    reply([3, 0, 0]);
+                    continue;
+                }
+                if radio[i].is_none() {
+                    radio[i] = crate::ufsd::radio_partition(i).map(|(first, len)| (first, len as u64 / 4096));
+                    if let Some((first, nblk)) = radio[i] {
+                        println!("[blk] radio partition {}: blocks {first}+{nblk}, served read-only to the modem", crate::ufsd::RADIO_PARTS[i].1);
+                    }
+                }
+                let Some((first, nblk)) = radio[i] else {
+                    reply([2, 0, 0]);
+                    continue;
+                };
+                if n == 0 {
+                    reply([0, 0, nblk * 4096]);
+                } else if crate::ufsd::read_radio_blocks(i, first, nblk, block, n, va(RADIO_VA) as *mut u8) {
+                    reply([0, n as u64 * 4096, nblk * 4096]);
+                } else {
+                    reply([2, 0, nblk * 4096]);
+                }
             }
             _ => {
                 reply([1, 0, 0]); // (no fault-injection tools on this driver)

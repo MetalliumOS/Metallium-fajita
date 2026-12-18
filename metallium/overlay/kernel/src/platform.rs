@@ -891,6 +891,9 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
             grant(9, Kind::Endpoint, crate::ipc::EP_FWD, R_SEND); // the firmware store: the modem boot image and its metadata
         }
         grant(0, Kind::Endpoint, crate::ipc::EP_POWERD, R_SEND); // the power service: the clocks and rails
+        if option_env!("FAJITA_UFS").is_some() {
+            grant(12, Kind::Endpoint, crate::ipc::EP_BLK, R_SEND); // the block driver: RAM copies of the radio partitions for the modem's files (blk.rs BLK_RADIO, read only)
+        }
         grant(1, Kind::Memory, OBJ_MSS_Q6, R_MAP | R_WRITE | R_INFO);
         grant(2, Kind::Memory, OBJ_MSS_RMB, R_MAP | R_WRITE | R_INFO);
         grant(3, Kind::Memory, OBJ_MSS_AOSS, R_MAP | R_WRITE | R_INFO);
@@ -936,7 +939,9 @@ pub fn spawn_extra_tasks() {
     crate::task::spawn(24, "powerd", metallium_sched::Class::Interactive, true);
     // the modem's task (FAJITA_MODEM=1 at build time): until it has a purpose in every image it starts only where asked
     if option_env!("FAJITA_MODEM").is_some() {
-        crate::task::spawn(25, "modemd", metallium_sched::Class::Interactive, true);
+        let tid = crate::task::spawn(25, "modemd", metallium_sched::Class::Interactive, true);
+        // the modem's remote-filesystem server keeps what the modem writes to its files in RAM (up to 12 MiB, never written to the flash): more than the 2 MiB a task may hold by default
+        crate::task::set_limits(tid, 4096, crate::task::info(tid).budget);
     }
     if option_env!("FAJITA_UFS_SURVEY").is_some() {
         crate::task::spawn(27, "ufsd", metallium_sched::Class::Interactive, false);

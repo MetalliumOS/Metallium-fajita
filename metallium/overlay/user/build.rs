@@ -21,6 +21,7 @@ fn main() {
         "FAJITA_MODEM_HEAD",
         "FAJITA_MODEM_SMP2P",
         "FAJITA_MODEM_GLINKPRE",
+        "FAJITA_MODEM_GLINK",
         "FAJITA_MODEM_QMP",
         "FAJITA_MODEM_PAYLOAD",
         "FAJITA_MODEM_EXP",

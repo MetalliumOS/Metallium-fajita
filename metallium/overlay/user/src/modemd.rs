@@ -43,8 +43,43 @@ const SLOT_RMTFS: u64 = 18;
 const SLOT_QMP: u64 = 19;
 const QMP_VA: usize = 0x8028_0000;
 const RMTFS_BYTES: u64 = 0x20_2000;
-/// Where the shared remote-filesystem memory is mapped for the payload test (`FAJITA_MODEM_PAYLOAD`: the marker the modem writes).
-const RMTFS_VA: usize = 0xAD00_0000;
+/// The handle the shared remote-filesystem memory is mapped under (its own: `mem_map` with a handle already in use rebinds it, and under `SMEM_VA` every later
+/// `va(SMEM_VA + ..)`, GLINK's FIFOs included, read the rmtfs memory instead: the modem went silent after the first file read, 2026-12-18).
+const RMTFS_VA: usize = 0xAE00_0000;
+/// This task's handles in the big window (handle, bytes): `va()` resolves an address against the nearest handle below it, so no two ranges may overlap (checked
+/// when the program is built).
+const WINDOWS: [(usize, usize); 6] = [
+    (MBA_VA, MBA_BYTES as usize),
+    (REGION_VA, REGION_BYTES as usize),
+    (STAGE_VA, 0x3C0_1000), // (the kernel's `STAGE_PAGES` with FAJITA_MODEM_LOAD)
+    (SMEM_VA, SMEM_BYTES),
+    (RMTFS_VA, RMTFS_BYTES as usize),
+    (RADIO_VA, 0x1_0000),
+];
+const _: () = {
+    let mut i = 0;
+    while i < WINDOWS.len() {
+        let mut j = i + 1;
+        while j < WINDOWS.len() {
+            let ((a, la), (b, lb)) = (WINDOWS[i], WINDOWS[j]);
+            assert!(a + la <= b || b + lb <= a, "two of modemd's mapping windows overlap");
+            j += 1;
+        }
+        i += 1;
+    }
+};
+const RMTFS_PA: u64 = 0xF5B0_0000;
+const RMTFS_GUARD: u64 = 0x1000;
+/// The block driver (FAJITA_UFS builds): the radio partitions, read through a 64 KiB window (blk.rs `BLK_RADIO_WINDOW`, `BLK_RADIO_READ`; reads only).
+const SLOT_BLK: u64 = 12;
+const BLK_RADIO_WINDOW: u64 = 0xF0A6_0002;
+const BLK_RADIO_READ: u64 = 0xF0A6_0003;
+const RADIO_VA: usize = 0xB800_0000;
+/// The most the modem's writes may hold in RAM (they are never written to the flash: the user's rule).
+const OVERLAY_MAX: usize = 12 << 20;
+/// The modem's file paths, in the order of the block driver's radio partitions (`ufsd::RADIO_PARTS`: modemst1, modemst2, fsg, fsc, oem_dycnvbk, oem_stanvbk).
+const RADIO_PATHS: [&str; 6] = ["/boot/modem_fs1", "/boot/modem_fs2", "/boot/modem_fsg", "/boot/modem_fsc", "/oem/nvbk/dynamic", "/oem/nvbk/static"];
+
 const MBOX_VA: usize = 0x8026_0000;
 const MUTEX_VA: usize = 0x8027_0000;
 const RMB_CODE_START: usize = 0x14;
@@ -528,7 +563,10 @@ fn smp2p_handshake(early: bool) -> bool {
         Some(o) => o,
         None => {
             let (free, cached) = (rd(base, part + 12) as usize, rd(base, part + 16) as usize);
-            let size = 20 + 16 * 20;
+            // the item's size is rounded up to 8 bytes with the difference in padding_data, as every SMEM allocator does (Linux `qcom_smem_alloc_private`: ALIGN(size, 8)):
+            // an unrounded 340 left every later item in the partition, the modem's GLINK descriptor and FIFO among them, off 8-byte alignment
+            let want = 20 + 16 * 20;
+            let size = (want + 7) & !7;
             if free + 16 + size > cached {
                 wr(mutex, 0, 0);
                 println!("[modemd] smp2p: the partition is full");
@@ -536,7 +574,7 @@ fn smp2p_handshake(early: bool) -> bool {
             }
             wr(base, part + free, 0xA5A5 | 428 << 16);
             wr(base, part + free + 4, size as u32);
-            wr(base, part + free + 8, 0);
+            wr(base, part + free + 8, (size - want) as u32); // padding_data (low half), padding_hdr 0
             wr(base, part + free + 12, 0);
             wr(base, part + 12, (free + 16 + size) as u32); // after the header: the modem may read the list without the lock
             part + free + 16
@@ -771,48 +809,323 @@ fn glink_probe(w: &Windows) {
             }
         }
     }
-    match metallium_qcom::open_link(15_000, 0) {
+    match metallium_qcom::open_link(15_000, 0, "IPCRTR") {
         Ok(mut s) => {
-            // 30 s: pump the link, print every change in the modem's SMP2P entries, and resend the GLINK kick at 5 s and the SMP2P kick at 10 s
             let base = smem_base().unwrap_or(0);
             let item = smem_find(base, 0xB9000, 435);
-            let mut last = [u32::MAX; 16];
+            let slave = || item.map_or(0, |it| rd(base, it + 20 + 20 + 16));
+            // the channels the modem opens, up to the IPCRTR channel with its intents
+            s.run_until(3_000, |s| s.data.open);
+            println!("[modemd] glink: channels mirrored {:?}; IPCRTR {:?}, open {}; slave-kernel {:#x}", &s.lcid_of[..8], s.data.ids, s.data.open, slave());
+            if s.data.open {
+                qrtr_probe(&mut s, &slave);
+            }
+            // keep the link served for a while: anything the modem says now is logged, and a fatal bit shows (from READY: a fatal seen during the probe is reported here)
             let t0 = ticks_us();
-            let (mut kicked5, mut kicked10) = (false, false);
-            while ticks_us() - t0 < 30_000_000 {
+            let mut last = 0x2;
+            while ticks_us() - t0 < 10_000_000 {
                 s.run_until(200, |_| false);
-                if let Some(item) = item {
-                    let valid = (rd(base, item + 12) >> 16) as usize;
-                    for i in 0..valid.min(16) {
-                        let v = rd(base, item + 20 + 20 * i + 16);
-                        if last[i] != v {
-                            last[i] = v;
-                            println!("[modemd] glink: at {} ms the modem's SMP2P entry {i} is {v:#x}", (ticks_us() - t0) / 1000);
-                            if i == 1 && v & 1 != 0 {
-                                crash_reason();
-                                rmb_dump(w);
-                            }
-                        }
+                let v = slave();
+                if v != last {
+                    last = v;
+                    println!("[modemd] glink: at {} ms (clock {} ms) slave-kernel is {v:#x}", (ticks_us() - t0) / 1000, ticks_us() / 1000);
+                    if v & 1 != 0 {
+                        crash_reason();
+                        rmb_dump(w);
+                        break;
                     }
                 }
-                if !kicked5 && ticks_us() - t0 > 5_000_000 {
-                    kicked5 = true;
-                    qcom_write32(0x1799_000C, 1 << 12);
-                    println!("[modemd] glink: kicked bit 12 again");
-                }
-                if !kicked10 && ticks_us() - t0 > 10_000_000 {
-                    kicked10 = true;
-                    qcom_write32(0x1799_000C, 1 << 14);
-                    println!("[modemd] glink: kicked bit 14");
-                }
             }
-            println!("[modemd] glink: the link is up; our channel ids {:?}, theirs mirrored {:?}", s.next_lcid, &s.lcid_of[..8]);
-            if let (Some(d), Some(r)) = (metallium_qcom::find_item(478), metallium_qcom::find_item(480)) {
-                let (rdw, tx) = (|a: u64| qcom_read32(a), metallium_qcom::find_item(479).unwrap_or(0));
-                println!("[modemd] glink: descriptor {:#x} {:#x} {:#x} {:#x} | the modem's FIFO starts {:#x} {:#x} {:#x} {:#x} | ours {:#x} {:#x}", rdw(d), rdw(d + 4), rdw(d + 8), rdw(d + 12), rdw(r), rdw(r + 4), rdw(r + 8), rdw(r + 12), rdw(tx), rdw(tx + 4));
-            }
+            println!("[modemd] glink: done; slave-kernel {:#x}, data messages dropped {}", slave(), s.data.dropped);
         }
         Err(e) => println!("[modemd] glink: {e}"),
+    }
+}
+
+/// The modem's files: the radio partitions read through the block driver's window, with what the modem writes kept in RAM on top (by 512-byte sector), never written to the flash.
+struct RadioStore {
+    window: *const u8,
+    sizes: [usize; 6],
+    overlay: alloc::collections::BTreeMap<(u8, u32), alloc::boxed::Box<[u8; 512]>>,
+    overlay_bytes: usize,
+    reads: u32,
+}
+
+impl RadioStore {
+    /// The window and the partitions' sizes; None when the block driver offers no radio partitions (no flash in this build).
+    fn open() -> Option<RadioStore> {
+        let mut slot = 31u64;
+        loop {
+            let (st, r) = call(SLOT_BLK, [BLK_RADIO_WINDOW, 0, slot]);
+            if st == 0 && r[0] == 0 {
+                break;
+            }
+            if st != 0 || r[0] != 4 || slot <= 20 {
+                println!("[modemd] rmtfs: no window from the block driver ({st}, {})", r[0]);
+                return None;
+            }
+            slot -= 1; // that slot is in use
+        }
+        if mem_map(slot, RADIO_VA, false) != 0 {
+            println!("[modemd] rmtfs: cannot map the window");
+            return None;
+        }
+        let mut sizes = [0usize; 6];
+        for (i, size) in sizes.iter_mut().enumerate() {
+            let (st, r) = call(SLOT_BLK, [BLK_RADIO_READ, i as u64, 0]);
+            if st == 0 && r[0] == 0 {
+                *size = r[2] as usize;
+            }
+            println!("[modemd] rmtfs: {}: {} KiB", RADIO_PATHS[i], *size / 1024);
+        }
+        Some(RadioStore { window: va(RADIO_VA) as *const u8, sizes, overlay: alloc::collections::BTreeMap::new(), overlay_bytes: 0, reads: 0 })
+    }
+}
+
+impl metallium_qcom::rmtfs::Backing for RadioStore {
+    fn shared(&mut self) -> Option<*mut u8> {
+        // mapped only when the modem first moves data (its first and last page are never touched)
+        if option_env!("FAJITA_MODEM_RMTFS").is_none() || mem_map(SLOT_RMTFS, RMTFS_VA, true) != 0 {
+            println!("[modemd] rmtfs: cannot map the shared region");
+            return None;
+        }
+        println!("[modemd] rmtfs: the shared region mapped");
+        Some((va(RMTFS_VA) + RMTFS_GUARD as usize) as *mut u8)
+    }
+
+    fn len(&self, file: usize) -> usize {
+        self.sizes.get(file).copied().unwrap_or(0)
+    }
+
+    fn read(&mut self, file: usize, offset: usize, dst: &mut [u8]) -> bool {
+        if offset.checked_add(dst.len()).is_none_or(|e| e > self.len(file)) {
+            return false;
+        }
+        let mut done = 0;
+        while done < dst.len() {
+            let pos = offset + done;
+            let (blk, inb) = (pos / 4096, pos % 4096);
+            let span = (dst.len() - done).min(16 * 4096 - inb);
+            let n = (inb + span).div_ceil(4096);
+            let (st, r) = call(SLOT_BLK, [BLK_RADIO_READ, file as u64, (blk as u64) << 8 | n as u64]);
+            if st != 0 || r[0] != 0 {
+                println!("[modemd] rmtfs: {} block {blk}+{n}: the block driver answered {st}, {}", RADIO_PATHS[file], r[0]);
+                return false;
+            }
+            self.reads += 1;
+            // SAFETY: the window maps 64 KiB, read-only; `inb + span <= 16 * 4096`.
+            let w = unsafe { core::slice::from_raw_parts(self.window.add(inb), span) };
+            if self.reads <= 4 {
+                println!("[modemd] rmtfs: at {} ms read {} byte {pos}+{span}: {:02x?}", ticks_us() / 1000, RADIO_PATHS[file], &w[..span.min(32)]);
+            }
+            dst[done..done + span].copy_from_slice(w);
+            done += span;
+        }
+        // what the modem wrote earlier in this run, on top
+        let (first, last) = ((offset / 512) as u32, ((offset + dst.len()) / 512) as u32);
+        for (&(_, sec), data) in self.overlay.range((file as u8, first)..(file as u8, last)) {
+            let at = sec as usize * 512 - offset;
+            dst[at..at + 512].copy_from_slice(&data[..]);
+        }
+        true
+    }
+
+    fn write(&mut self, file: usize, offset: usize, src: &[u8]) -> bool {
+        if offset % 512 != 0 || src.len() % 512 != 0 || offset.checked_add(src.len()).is_none_or(|e| e > self.len(file)) {
+            return false;
+        }
+        for (k, piece) in src.chunks(512).enumerate() {
+            let key = (file as u8, (offset / 512 + k) as u32);
+            if !self.overlay.contains_key(&key) {
+                if self.overlay_bytes + 512 > OVERLAY_MAX {
+                    println!("[modemd] rmtfs: the modem's writes passed {} MiB in RAM: refused", OVERLAY_MAX >> 20);
+                    return false;
+                }
+                self.overlay_bytes += 512;
+            }
+            let mut b = alloc::boxed::Box::new([0u8; 512]);
+            b.copy_from_slice(piece);
+            self.overlay.insert(key, b);
+        }
+        true
+    }
+}
+
+/// Two read-only DMS requests (firmware revision, operating mode) to see QMI work end to end.
+/// INIT_DRIVER to the modem's IPA server `m` (our microcontroller flag: first boot, so the modem loads it); on success our server learns that the modem's IPA driver is ready.
+fn ipa_init_driver(s: &mut metallium_qcom::Session, node: &mut metallium_qcom::qrtr::Node, m: metallium_qcom::qrtr::Server, at_ms: u64) {
+    use metallium_qcom::{ipa_qmi, qmi::Message};
+    let (mut req, mut rsp) = ([0u8; 256], [0u8; 256]);
+    let txn = node.next_txn();
+    let Some(n) = ipa_qmi::init_driver_request(&mut req, txn, false) else { return };
+    println!("[modemd] ipa: at {at_ms} ms the modem's IPA server is at {}:{:#x}: INIT_DRIVER ({n} bytes)", m.node, m.port);
+    // (Linux waits up to a minute for the answer)
+    match node.call(s, m, &req[..n], &mut rsp, 60_000) {
+        Ok(l) => {
+            let Some(r) = Message::parse(&rsp[..l]) else {
+                println!("[modemd] ipa: INIT_DRIVER: an answer that does not parse");
+                return;
+            };
+            let a = ipa_qmi::init_driver_answer(&r);
+            println!("[modemd] ipa: INIT_DRIVER answered {:?}: {a:?}", r.result());
+            if r.result().is_ok() {
+                node.note(ipa_qmi::PORT, ipa_qmi::NOTE_MODEM_READY, m.node, m.port);
+            }
+        }
+        Err(e) => println!("[modemd] ipa: INIT_DRIVER: {e}"),
+    }
+}
+
+/// Print the modem's SMP2P entries (item 435) that appeared or changed since the last call (`seen`: the values, entry by entry; an `ipa` entry would be its
+/// clock query to us).
+fn modem_entries_changed(seen: &mut [u32; 16], at_ms: u64) {
+    let Some(base) = smem_base() else { return };
+    let Some(item) = smem_find(base, 0xB9000, 435) else { return };
+    let valid = ((rd(base, item + 12) >> 16) as usize).min(16);
+    for e in 0..valid {
+        let at = item + 20 + 20 * e;
+        let v = rd(base, at + 16) | 0x8000_0000; // (the top bit marks "seen": no entry value uses it)
+        if seen[e] != v {
+            seen[e] = v;
+            let mut name = [0u8; 16];
+            for k in 0..16 {
+                name[k] = rd8(base, at + k);
+            }
+            let len = name.iter().position(|&b| b == 0).unwrap_or(16);
+            println!("[modemd] smp2p: at {at_ms} ms the modem's entry {e} \"{}\" = {:#x}", core::str::from_utf8(&name[..len]).unwrap_or("?"), v & 0x7FFF_FFFF);
+        }
+    }
+}
+
+/// GET_OPERATING_MODE once more.
+fn dms_mode(s: &mut metallium_qcom::Session, node: &mut metallium_qcom::qrtr::Node) {
+    use metallium_qcom::{dms, qmi::Message};
+    let Some(d) = node.lookup(dms::SERVICE) else { return };
+    let (mut req, mut rsp) = ([0u8; 32], [0u8; 128]);
+    let txn = node.next_txn();
+    let Some(n) = dms::request(&mut req, txn, dms::msg::GET_OPERATING_MODE) else { return };
+    match node.call(s, d, &req[..n], &mut rsp, 3_000) {
+        Ok(l) => {
+            let Some(r) = Message::parse(&rsp[..l]) else { return };
+            let m = dms::operating_mode(&r);
+            let (reason, restricted) = dms::operating_mode_details(&r);
+            println!("[modemd] dms: operating mode at the end {:?}, offline reason {reason:?}, hardware restricted {restricted:?}, result {:?}", m.map(|v| (v, dms::mode_name(v))), r.result());
+        }
+        Err(e) => println!("[modemd] dms: operating mode at the end: {e}"),
+    }
+}
+
+fn dms_probe(s: &mut metallium_qcom::Session, node: &mut metallium_qcom::qrtr::Node) {
+    use metallium_qcom::{dms, qmi::Message};
+    let Some(d) = node.lookup(dms::SERVICE) else {
+        println!("[modemd] qrtr: no DMS server");
+        return;
+    };
+    let (mut req, mut rsp) = ([0u8; 64], [0u8; 512]);
+    for m in [dms::msg::GET_REVISION, dms::msg::GET_OPERATING_MODE] {
+        let txn = node.next_txn();
+        let Some(n) = dms::request(&mut req, txn, m) else { continue };
+        match node.call(s, d, &req[..n], &mut rsp, 3_000) {
+            Ok(l) => {
+                let Some(r) = Message::parse(&rsp[..l]) else { continue };
+                match (m, r.result()) {
+                    (_, Err(e)) => println!("[modemd] dms {m:#x}: QMI error {e:#x}"),
+                    (dms::msg::GET_REVISION, Ok(())) => println!("[modemd] dms: firmware revision {:?}", dms::revision(&r)),
+                    (_, Ok(())) => println!("[modemd] dms: operating mode {:?}", dms::operating_mode(&r).map(|v| (v, dms::mode_name(v)))),
+                }
+            }
+            Err(e) => println!("[modemd] dms {m:#x}: {e}"),
+        }
+    }
+}
+
+/// QRTR on the IPCRTR channel: hello, the modem's services, and two read-only DMS requests (firmware revision, operating mode) to see QMI work end to end.
+fn qrtr_probe(s: &mut metallium_qcom::Session, slave: &dyn Fn() -> u32) {
+    use metallium_qcom::{dms, ipa_qmi, qrtr::Node, rmtfs};
+    // the remote-filesystem server: the six files (the radio partitions through the block driver; writes kept in RAM) and the shared region's inside (mapped once; never its guard pages)
+    let mut files: [rmtfs::File; 6] = RADIO_PATHS.map(rmtfs::File::new);
+    let store = if option_env!("FAJITA_UFS").is_some() { RadioStore::open() } else { None };
+    let have_store = store.is_some();
+    let mut store = store.unwrap_or(RadioStore { window: core::ptr::null(), sizes: [0; 6], overlay: alloc::collections::BTreeMap::new(), overlay_bytes: 0, reads: 0 });
+    let region = option_env!("FAJITA_MODEM_RMTFS").is_some();
+    let mut server = rmtfs::Rmtfs { files: &mut files, backing: &mut store, buf: core::ptr::null_mut(), buf_len: (RMTFS_BYTES - 2 * RMTFS_GUARD) as usize, buf_pa: RMTFS_PA + RMTFS_GUARD, requests: 0, refused: 0, moves: 0 };
+    // the IPA handshake's server (ours, instance 1): the modem registers for INIT_COMPLETE and reports its microcontroller there
+    let mut ipa = ipa_qmi::HostServer::new();
+    let mut node = Node::new();
+    node.host(&mut ipa);
+    if region && have_store {
+        println!("[modemd] rmtfs: serving {} files, shared buffer {:#x} ({} KiB)", server.files.len(), server.buf_pa, server.buf_len / 1024);
+        node.host(&mut server);
+    } else {
+        println!("[modemd] rmtfs: not served (region mapped {region}, partitions {have_store})");
+    }
+    if let Err(e) = node.start(s) {
+        println!("[modemd] qrtr: hello not sent: {e}");
+        return;
+    }
+    // the modem reads its files and brings its services up whenever it is ready (the first read came 30 s in, 2026-12-18): the server answers for up to 180 s, stopping only
+    // when the modem is fatal; DMS is asked once it is there and the list has been quiet for 3 s
+    let t0 = ticks_us();
+    let (mut seen, mut quiet_since, mut asked, mut reported) = (0usize, t0, false, 0u32);
+    let mut init_sent = false;
+    let mut entries = [0u32; 16];
+    while ticks_us() - t0 < 180_000_000 {
+        node.run(s, 1_000, |_| false);
+        let now = ticks_us();
+        modem_entries_changed(&mut entries, (now - t0) / 1000);
+        // INIT_DRIVER as soon as the modem's IPA server is there (as Linux's `ipa_client_new_server`), once
+        if !init_sent {
+            if let Some(m) = node.servers[..node.n_servers].iter().copied().find(|x| x.service == ipa_qmi::SERVICE && x.instance >> 8 == ipa_qmi::MODEM_INSTANCE) {
+                init_sent = true;
+                ipa_init_driver(s, &mut node, m, (now - t0) / 1000);
+            }
+        }
+        if node.n_servers != seen {
+            seen = node.n_servers;
+            quiet_since = now;
+        }
+        if slave() & 1 != 0 {
+            println!("[modemd] qrtr: the modem is fatal at {} ms", (now - t0) / 1000);
+            break;
+        }
+        if !asked && node.lookup(dms::SERVICE).is_some() && now - quiet_since > 3_000_000 {
+            asked = true;
+            println!("[modemd] qrtr: at {} ms, {} servers:", (now - t0) / 1000, node.n_servers);
+            for sv in &node.servers[..node.n_servers] {
+                println!("[modemd] qrtr:   service {:#x} v{} instance {} at {}:{:#x}", sv.service, sv.instance & 0xFF, sv.instance >> 8, sv.node, sv.port);
+            }
+            dms_probe(s, &mut node);
+        }
+        let secs = ((now - t0) / 10_000_000) as u32;
+        if secs != reported {
+            reported = secs;
+            let (req, moves) = node.stats_of(rmtfs::PORT).unwrap_or((0, 0));
+            let (ipa_req, _) = node.stats_of(ipa_qmi::PORT).unwrap_or((0, 0));
+            println!("[modemd] qrtr: {} s: {} servers, rmtfs {req} requests, {moves} transfers; IPA server {ipa_req} requests", secs * 10, node.n_servers);
+        }
+        if asked && now - quiet_since > 20_000_000 {
+            break;
+        }
+    }
+    if !asked {
+        println!("[modemd] qrtr: remote node {:?}, {} servers", node.remote, node.n_servers);
+        for sv in &node.servers[..node.n_servers] {
+            println!("[modemd] qrtr:   service {:#x} v{} instance {} at {}:{:#x}", sv.service, sv.instance & 0xFF, sv.instance >> 8, sv.node, sv.port);
+        }
+        println!("[modemd] qrtr: no DMS server");
+    }
+    if asked {
+        // the operating mode again, at the end (it said 5, "shutting down", at 8.6 s on 2026-12-18)
+        dms_mode(s, &mut node);
+    }
+    let served = node.release() > 1;
+    println!("[modemd] ipa: handshake {}: INIT_DRIVER ok {}, microcontroller up {}, indication asked {} sent {}, {} requests", if ipa.complete() { "complete" } else { "not complete" }, ipa.modem_ready, ipa.uc_ready, ipa.indication_requested, ipa.indication_sent, ipa.requests);
+    if served {
+        println!("[modemd] rmtfs: {} requests, {} transfers, {} refused", server.requests, server.moves, server.refused);
+        for f in server.files.iter() {
+            println!("[modemd] rmtfs:   {}: opened {}, {} sectors read, {} written (kept in RAM)", f.path, f.opened, f.sectors_read, f.sectors_written);
+        }
+        println!("[modemd] rmtfs: {} window reads, {} KiB of writes held in RAM", store.reads, store.overlay_bytes / 1024);
     }
 }
 
@@ -861,7 +1174,7 @@ fn partition_dump(base: usize) {
             println!("[modemd]   (bad item header {h:#x})");
             break;
         }
-        at += 16 + sz + (pad & 0xFFFF);
+        at += 16 + sz + (pad >> 16); // the size already holds the data padding; the header padding is the high half
         n += 1;
     }
     if let Some(d) = smem_find(base, part, 478) {
@@ -907,7 +1220,8 @@ fn smem_watch(w: &Windows, seconds: u64) -> bool {
                 println!("[modemd] smem: the modem published item 435 at {item:#x} after {} ms; magic {:#x}, version/features {:#x}, pids {:#x}, entries {:#x}", (ticks_us() - t0) / 1000, rd(base, item), rd(base, item + 4), rd(base, item + 8), rd(base, item + 12));
             }
             if ssr {
-                if option_env!("FAJITA_MODEM_GLINKPRE").is_some() && made >= 4 && kicks < 40 {
+                // (not with FAJITA_MODEM_GLINK: Lineage sends nothing on the edge until the modem is up; an early bit-12 interrupt made the modem raise fatal, 2026-12-18)
+                if option_env!("FAJITA_MODEM_GLINKPRE").is_some() && option_env!("FAJITA_MODEM_GLINK").is_none() && made >= 4 && kicks < 40 {
                     // the apps' GLINK edge is up (items 478/479 exist): signal it to the modem, as Linux's driver does when it registers the edge
                     wr(va(MBOX_VA), 0xC, 1 << 12);
                     kicks += 1;
@@ -951,14 +1265,15 @@ fn smem_watch(w: &Windows, seconds: u64) -> bool {
                 break;
             }
             extra += 1;
-            if extra > 15_000 {
+            // FAJITA_MODEM_GLINK: on to the GLINK link half a second after READY (Lineage's modem sends its GLINK VERSION within milliseconds of READY)
+            if extra > if option_env!("FAJITA_MODEM_GLINK").is_some() { 500 } else { 15_000 } {
                 break;
             }
         }
         sleep_us(if ssr { 1_000 } else { 100_000 });
     }
     w.mailbox("after watching the shared memory");
-    if option_env!("FAJITA_MODEM_GLINKPRE").is_some() {
+    if option_env!("FAJITA_MODEM_GLINKPRE").is_some() || option_env!("FAJITA_MODEM_GLINK").is_some() {
         partition_dump(base);
     }
     println!("[modemd] smem: {} ({} s watched)", if ready { "the modem reports READY" } else if announced { "the modem published its table but is not ready" } else { "the modem published nothing" }, (ticks_us() - t0) / 1_000_000);
@@ -1033,10 +1348,108 @@ fn full_load(w: &Windows) {
     if st == 4 {
         let shaken = option_env!("FAJITA_MODEM_SMP2P").is_some() && smp2p_handshake(false);
         let ready = smem_watch(w, 60);
-        if shaken && ready {
+        if ready && option_env!("FAJITA_MODEM_GLINK") == Some("bisect") {
+            glink_bisect();
+        } else if ready && (shaken || option_env!("FAJITA_MODEM_GLINK").is_some()) {
             glink_probe(w);
         }
     }
+}
+
+/// FAJITA_MODEM_GLINK=bisect: which of our GLINK steps makes the modem raise its fatal bit. Each step is followed by 3 s of watching (every millisecond: the modem's
+/// `slave-kernel` entry, the four descriptor words, the first words of the modem's FIFO): 0 nothing at all, 1 our FIFO (item 479) allocated, 2 a VERSION written into it
+/// and our head moved (no interrupt), 3 the modem's GLINK interrupt (mailbox bit 12). Stops at the first fatal.
+fn glink_bisect() {
+    let Some(base) = smem_base() else { return };
+    if !aux_map() {
+        return;
+    }
+    let part = 0xB9000usize;
+    let Some(item) = smem_find(base, part, 435) else {
+        println!("[modemd] bisect: no modem SMP2P item");
+        return;
+    };
+    let slave = || {
+        let valid = (rd(base, item + 12) >> 16) as usize;
+        (0..valid.min(16)).map(|i| rd(base, item + 20 + 20 * i + 16)).nth(1).unwrap_or(0)
+    };
+    let snapshot = |what: &str| {
+        let d = smem_find(base, part, 478);
+        let f = smem_find(base, part, 480);
+        let dw = d.map(|d| [rd(base, d), rd(base, d + 4), rd(base, d + 8), rd(base, d + 12)]);
+        let fw = f.map(|f| [rd(base, f), rd(base, f + 4), rd(base, f + 8), rd(base, f + 12)]);
+        println!("[modemd] bisect {what}: slave-kernel {:#x}, descriptor {dw:x?}, modem FIFO {fw:x?}, our FIFO {:?}", slave(), smem_find(base, part, 479).map(|a| a + 0x8600_0000));
+    };
+    // watch for 3 s; true if the fatal bit came up
+    let watch = |step: &str| -> bool {
+        let t0 = ticks_us();
+        let mut last = (slave(), smem_find(base, part, 478).map(|d| rd(base, d) ^ rd(base, d + 12) << 16));
+        while ticks_us() - t0 < 3_000_000 {
+            let now = (slave(), smem_find(base, part, 478).map(|d| rd(base, d) ^ rd(base, d + 12) << 16));
+            if now != last {
+                last = now;
+                snapshot(&alloc::format!("{step}, change at {} ms", (ticks_us() - t0) / 1000));
+            }
+            if now.0 & 1 != 0 {
+                println!("[modemd] bisect: FATAL {} ms after step \"{step}\"", (ticks_us() - t0) / 1000);
+                return true;
+            }
+            sleep_us(1_000);
+        }
+        snapshot(&alloc::format!("{step}, after 3 s"));
+        false
+    };
+    snapshot("start");
+    if watch("0 nothing") {
+        return;
+    }
+    // 1: our FIFO, as glink_prealloc allocates (under the shared-memory lock)
+    let mutex = va(MUTEX_VA);
+    let mut locked = false;
+    for _ in 0..1_000_000 {
+        wr(mutex, 0, 1);
+        if rd(mutex, 0) == 1 {
+            locked = true;
+            break;
+        }
+    }
+    if !locked {
+        println!("[modemd] bisect: could not take the shared memory's lock");
+        return;
+    }
+    let (free, cached) = (rd(base, part + 12) as usize, rd(base, part + 16) as usize);
+    let fifo = part + free + 16;
+    if smem_find(base, part, 479).is_none() && free + 16 + 0x4000 <= cached {
+        wr(base, part + free, 0xA5A5 | 479 << 16);
+        wr(base, part + free + 4, 0x4000);
+        wr(base, part + free + 8, 0);
+        wr(base, part + free + 12, 0);
+        for i in 0..0x4000 / 4 {
+            wr(base, fifo + 4 * i, 0);
+        }
+        wr(base, part + 12, (free + 16 + 0x4000) as u32);
+    }
+    wr(mutex, 0, 0);
+    if watch("1 our FIFO allocated") {
+        return;
+    }
+    // 2: VERSION 1, features 1 (intent reuse), and our head moved past it; no interrupt
+    let (Some(fifo), Some(d)) = (smem_find(base, part, 479), smem_find(base, part, 478)) else {
+        println!("[modemd] bisect: no FIFO or no descriptor");
+        return;
+    };
+    wr(base, fifo, 1 << 16);
+    wr(base, fifo + 4, 1);
+    wr(base, d + 4, 8);
+    if watch("2 VERSION written, no interrupt") {
+        return;
+    }
+    // 3: the interrupt
+    wr(va(MBOX_VA), 0xC, 1 << 12);
+    if watch("3 GLINK interrupt (bit 12)") {
+        return;
+    }
+    println!("[modemd] bisect: no fatal after all steps");
 }
 
 /// The bytes of a string of hex digits (an odd digit count drops the last).
@@ -1135,7 +1548,7 @@ pub fn modemd() -> ! {
     if option_env!("FAJITA_MODEM_LOAD").is_some() {
         deliver();
     }
-    println!("[modemd] flags: early {:?} glinkpre {:?} ipa {:?} rmtfs {:?}", option_env!("FAJITA_MODEM_EARLY"), option_env!("FAJITA_MODEM_GLINKPRE"), option_env!("FAJITA_IPA_START"), option_env!("FAJITA_MODEM_RMTFS"));
+    println!("[modemd] flags: early {:?} ssr {:?} glink {:?} glinkpre {:?} ipa {:?} rmtfs {:?}", option_env!("FAJITA_MODEM_EARLY"), option_env!("FAJITA_MODEM_SSR"), option_env!("FAJITA_MODEM_GLINK"), option_env!("FAJITA_MODEM_GLINKPRE"), option_env!("FAJITA_IPA_START"), option_env!("FAJITA_MODEM_RMTFS"));
     if option_env!("FAJITA_MODEM_EARLY").is_some() {
         smp2p_handshake(true);
     }
@@ -1157,6 +1570,8 @@ pub fn modemd() -> ! {
         }
     }
     if option_env!("FAJITA_MODEM_RMTFS").is_some() {
+        // the whole region (sharing only the inside, as Linux's rmtfs_mem does with `qcom,use-guard-pages`, left the modem without its services and fatal after ~40 s, 2026-12-18);
+        // this side still never touches the first and the last page (an access from the apps to the first one stopped the phone, 2026-12-15)
         let r = mem_assign(SLOT_RMTFS, 0, RMTFS_BYTES, &[VMID_HLOS], &[(VMID_HLOS, PERM_RW), (VMID_MSS_MSA, PERM_RW)]);
         println!("[modemd] the modem's remote-filesystem memory shared with the modem: {r}");
     }
