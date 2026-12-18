@@ -1468,6 +1468,84 @@ fn modem_entries_changed(seen: &mut [u32; 16], at_ms: u64) {
 }
 
 /// GET_OPERATING_MODE once more.
+/// The IPA data path's QMI set-up, in ModemManager's order for the `ipa` driver: DPM OPEN_PORT (the hardware data port: EMBEDDED interface 1, the modem's RX
+/// endpoint = our AP->modem TX endpoint 2, its TX endpoint = our modem->AP RX endpoint 10), WDA GET_DATA_FORMAT (again with the endpoint info if the modem
+/// says an argument is missing), then SET_DATA_FORMAT: raw IP, QMAPv4 both ways (the v3.5.1 IPA does MAPv4 checksum offload), plain QMAP if that is refused.
+/// Neither turns the radio on.
+fn ipa_data_format(s: &mut metallium_qcom::Session, node: &mut metallium_qcom::qrtr::Node) {
+    use metallium_qcom::{dpm, qmi::Message, wda};
+    let (mut req, mut rsp) = ([0u8; 128], [0u8; 512]);
+    let ep = (wda::ENDPOINT_EMBEDDED, wda::IPA_INTERFACE);
+    match node.lookup(dpm::SERVICE) {
+        Some(d) => {
+            let txn = node.next_txn();
+            let port = dpm::HwPort { endpoint_type: ep.0, interface: ep.1, rx_endpoint: EP_MTX as u32, tx_endpoint: EP_MRX as u32 };
+            if let Some(n) = dpm::open_port(&mut req, txn, port) {
+                match node.call(s, d, &req[..n], &mut rsp, 5_000) {
+                    Ok(l) => println!("[modemd] dpm: OPEN_PORT {port:?}: {:?}", Message::parse(&rsp[..l]).map(|m| m.result())),
+                    Err(e) => println!("[modemd] dpm: OPEN_PORT: {e}"),
+                }
+            }
+        }
+        None => println!("[modemd] dpm: no DPM server"),
+    }
+    let Some(w) = node.lookup(wda::SERVICE) else {
+        println!("[modemd] wda: no WDA server");
+        return;
+    };
+    let mut use_ep: Option<(u32, u32)> = None;
+    for attempt in 0..2 {
+        let txn = node.next_txn();
+        let Some(n) = wda::get_data_format(&mut req, txn, use_ep) else { return };
+        match node.call(s, w, &req[..n], &mut rsp, 5_000) {
+            Ok(l) => {
+                let Some(m) = Message::parse(&rsp[..l]) else { return };
+                match m.result() {
+                    Ok(()) => {
+                        println!("[modemd] wda: format now (endpoint info {}): {:?}", use_ep.is_some(), wda::format(&m));
+                        break;
+                    }
+                    // ModemManager retries with the endpoint info on "missing argument"; over QRTR this modem says "invalid argument" (0x30, 2026-12-18)
+                    Err(e @ (wda::ERR_MISSING_ARGUMENT | wda::ERR_INVALID_ARGUMENT)) if attempt == 0 => {
+                        println!("[modemd] wda: GET_DATA_FORMAT without the endpoint info: QMI error {e:#x}; again with it");
+                        use_ep = Some(ep);
+                    }
+                    Err(e) => {
+                        println!("[modemd] wda: GET_DATA_FORMAT: QMI error {e:#x}");
+                        break;
+                    }
+                }
+            }
+            Err(e) => {
+                println!("[modemd] wda: GET_DATA_FORMAT: {e}");
+                return;
+            }
+        }
+    }
+    // (without the endpoint info SET answered "invalid operation", 0x46: it is always sent now)
+    for agg in [wda::AGG_QMAPV4, wda::AGG_QMAP] {
+        let txn = node.next_txn();
+        let Some(n) = wda::set_data_format(&mut req, txn, wda::LINK_RAW_IP, agg, Some(ep)) else { return };
+        match node.call(s, w, &req[..n], &mut rsp, 5_000) {
+            Ok(l) => {
+                let Some(m) = Message::parse(&rsp[..l]) else { return };
+                match m.result() {
+                    Ok(()) => {
+                        let f = wda::format(&m);
+                        println!("[modemd] wda: SET_DATA_FORMAT raw IP + {} accepted: {f:?} (uplink {}, downlink {})", wda::agg_name(agg), f.ul_agg.map_or("?", wda::agg_name), f.dl_agg.map_or("?", wda::agg_name));
+                        return;
+                    }
+                    Err(e) => println!("[modemd] wda: SET_DATA_FORMAT raw IP + {}: QMI error {e:#x}", wda::agg_name(agg)),
+                }
+            }
+            Err(e) => {
+                println!("[modemd] wda: SET_DATA_FORMAT: {e}");
+                return;
+            }
+        }
+    }
+}
+
 fn dms_mode(s: &mut metallium_qcom::Session, node: &mut metallium_qcom::qrtr::Node) {
     use metallium_qcom::{dms, qmi::Message};
     let Some(d) = node.lookup(dms::SERVICE) else { return };
@@ -1565,6 +1643,9 @@ fn qrtr_probe(s: &mut metallium_qcom::Session, slave: &dyn Fn() -> u32) {
                 println!("[modemd] qrtr:   service {:#x} v{} instance {} at {}:{:#x}", sv.service, sv.instance & 0xFF, sv.instance >> 8, sv.node, sv.port);
             }
             dms_probe(s, &mut node);
+            if option_env!("FAJITA_IPA_SETUP").is_some() {
+                ipa_data_format(s, &mut node);
+            }
         }
         let secs = ((now - t0) / 10_000_000) as u32;
         if secs != reported {
