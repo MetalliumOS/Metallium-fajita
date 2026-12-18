@@ -1242,6 +1242,9 @@ fn gsi_open() -> Option<Gsi> {
 /// its buffers.
 fn ipa_modem_start() -> Result<(), &'static str> {
     let g = gsi_open().ok_or("no GSI state")?;
+    if g.ch_state(CH_MTX) == 2 && g.ch_state(CH_MRX) == 2 {
+        return Ok(()); // (already started, by the data call)
+    }
     if g.ch_state(CH_MTX) != 1 || g.ch_state(CH_MRX) != 1 {
         return Err("modem channels not allocated");
     }
@@ -1472,7 +1475,7 @@ fn modem_entries_changed(seen: &mut [u32; 16], at_ms: u64) {
 /// endpoint = our AP->modem TX endpoint 2, its TX endpoint = our modem->AP RX endpoint 10), WDA GET_DATA_FORMAT (again with the endpoint info if the modem
 /// says an argument is missing), then SET_DATA_FORMAT: raw IP, QMAPv4 both ways (the v3.5.1 IPA does MAPv4 checksum offload), plain QMAP if that is refused.
 /// Neither turns the radio on.
-fn ipa_data_format(s: &mut metallium_qcom::Session, node: &mut metallium_qcom::qrtr::Node) {
+fn ipa_data_format(s: &mut metallium_qcom::Session, node: &mut metallium_qcom::qrtr::Node) -> bool {
     use metallium_qcom::{dpm, qmi::Message, wda};
     let (mut req, mut rsp) = ([0u8; 128], [0u8; 512]);
     let ep = (wda::ENDPOINT_EMBEDDED, wda::IPA_INTERFACE);
@@ -1491,15 +1494,15 @@ fn ipa_data_format(s: &mut metallium_qcom::Session, node: &mut metallium_qcom::q
     }
     let Some(w) = node.lookup(wda::SERVICE) else {
         println!("[modemd] wda: no WDA server");
-        return;
+        return false;
     };
     let mut use_ep: Option<(u32, u32)> = None;
     for attempt in 0..2 {
         let txn = node.next_txn();
-        let Some(n) = wda::get_data_format(&mut req, txn, use_ep) else { return };
+        let Some(n) = wda::get_data_format(&mut req, txn, use_ep) else { return false };
         match node.call(s, w, &req[..n], &mut rsp, 5_000) {
             Ok(l) => {
-                let Some(m) = Message::parse(&rsp[..l]) else { return };
+                let Some(m) = Message::parse(&rsp[..l]) else { return false };
                 match m.result() {
                     Ok(()) => {
                         println!("[modemd] wda: format now (endpoint info {}): {:?}", use_ep.is_some(), wda::format(&m));
@@ -1518,31 +1521,165 @@ fn ipa_data_format(s: &mut metallium_qcom::Session, node: &mut metallium_qcom::q
             }
             Err(e) => {
                 println!("[modemd] wda: GET_DATA_FORMAT: {e}");
-                return;
+                return false;
             }
         }
     }
     // (without the endpoint info SET answered "invalid operation", 0x46: it is always sent now)
     for agg in [wda::AGG_QMAPV4, wda::AGG_QMAP] {
         let txn = node.next_txn();
-        let Some(n) = wda::set_data_format(&mut req, txn, wda::LINK_RAW_IP, agg, Some(ep)) else { return };
+        let Some(n) = wda::set_data_format(&mut req, txn, wda::LINK_RAW_IP, agg, Some(ep)) else { return false };
         match node.call(s, w, &req[..n], &mut rsp, 5_000) {
             Ok(l) => {
-                let Some(m) = Message::parse(&rsp[..l]) else { return };
+                let Some(m) = Message::parse(&rsp[..l]) else { return false };
                 match m.result() {
                     Ok(()) => {
                         let f = wda::format(&m);
                         println!("[modemd] wda: SET_DATA_FORMAT raw IP + {} accepted: {f:?} (uplink {}, downlink {})", wda::agg_name(agg), f.ul_agg.map_or("?", wda::agg_name), f.dl_agg.map_or("?", wda::agg_name));
-                        return;
+                        return true;
                     }
                     Err(e) => println!("[modemd] wda: SET_DATA_FORMAT raw IP + {}: QMI error {e:#x}", wda::agg_name(agg)),
                 }
             }
             Err(e) => {
                 println!("[modemd] wda: SET_DATA_FORMAT: {e}");
-                return;
+                return false;
             }
         }
+    }
+    false
+}
+
+/// One QMI request to `service`, answered within `ms`: the answer's bytes (copied), or why not.
+fn qmi_ask(s: &mut metallium_qcom::Session, node: &mut metallium_qcom::qrtr::Node, service: u32, req: &[u8], ms: u64) -> Result<alloc::vec::Vec<u8>, &'static str> {
+    let d = node.lookup(service).ok_or("no server")?;
+    let mut rsp = [0u8; 1024];
+    match node.call(s, d, req, &mut rsp, ms) {
+        Ok(l) => Ok(rsp[..l].to_vec()),
+        Err(_) => Err("no answer"),
+    }
+}
+
+/// FAJITA_WDS builds: a data call, as ModemManager brings one up (the user agreed to the radio being turned on, 2026-12-18). The SIM must be present and ready
+/// (no PIN is tried; nothing identifying is logged); the modem is set online and must register (up to 90 s); then WDS: bind the mux data port (EMBEDDED/1,
+/// mux id 1), IPv4, start the network on the modem's default profile, read the address settings, keep the call ~15 s while the IPA's rings are watched,
+/// stop it, and set the modem back to low power (radio off).
+fn wds_connect(s: &mut metallium_qcom::Session, node: &mut metallium_qcom::qrtr::Node) {
+    use metallium_qcom::{dms, qmi::Message, wds};
+    let mut req = [0u8; 128];
+    fn parse(r: &[u8]) -> Option<(Result<(), u16>, metallium_qcom::qmi::Message<'_>)> {
+        Message::parse(r).map(|m| (m.result(), m))
+    }
+    // the SIM
+    let txn = node.next_txn();
+    let n = wds::request(&mut req, txn, wds::msg::GET_CARD_STATUS).unwrap_or(0);
+    let card = match qmi_ask(s, node, wds::UIM, &req[..n], 5_000) {
+        Ok(r) => match Message::parse(&r) {
+            Some(m) => {
+                let c = wds::card(&m);
+                println!("[modemd] uim: card status {:?}: {c:?} (card state 1 = present; application state 7 = ready)", m.result());
+                c
+            }
+            None => None,
+        },
+        Err(e) => {
+            println!("[modemd] uim: {e}");
+            None
+        }
+    };
+    if !matches!(card, Some(wds::Card { state: 1, app: Some((_, 7, _)), .. })) {
+        println!("[modemd] wds: no ready SIM: no data call (the radio stays off)");
+        return;
+    }
+    // online
+    let txn = node.next_txn();
+    let n = dms::set_operating_mode(&mut req, txn, 0).unwrap_or(0);
+    match qmi_ask(s, node, dms::SERVICE, &req[..n], 10_000) {
+        Ok(r) => println!("[modemd] dms: set online: {:?}", parse(&r).map(|x| x.0)),
+        Err(e) => println!("[modemd] dms: set online: {e}"),
+    }
+    // registration
+    let t0 = ticks_us();
+    let mut last = None;
+    let mut registered = false;
+    while ticks_us() - t0 < 90_000_000 {
+        let txn = node.next_txn();
+        let n = wds::request(&mut req, txn, wds::msg::GET_SERVING_SYSTEM).unwrap_or(0);
+        if let Ok(r) = qmi_ask(s, node, wds::NAS, &req[..n], 5_000) {
+            if let Some(sv) = Message::parse(&r).and_then(|m| wds::serving(&m)) {
+                if last != Some(sv) {
+                    println!("[modemd] nas: at {} ms: registration {} (1 = registered), PS attach {}, network {}, radio {:?}, PLMN {:?}", (ticks_us() - t0) / 1000, sv.registration, sv.ps_attach, sv.network, sv.radio, sv.plmn);
+                    last = Some(sv);
+                }
+                if sv.registration == 1 && sv.ps_attach == 1 {
+                    registered = true;
+                    break;
+                }
+            }
+        }
+        node.run(s, 2_000, |_| false);
+    }
+    let mut handle = None;
+    if registered {
+        if let Err(e) = ipa_modem_start() {
+            println!("[modemd] ipa: modem data path not started: {e}");
+        }
+        let ep = (metallium_qcom::wda::ENDPOINT_EMBEDDED, metallium_qcom::wda::IPA_INTERFACE);
+        let txn = node.next_txn();
+        let n = wds::bind_mux_data_port(&mut req, txn, ep, 1).unwrap_or(0);
+        match qmi_ask(s, node, wds::SERVICE, &req[..n], 5_000) {
+            Ok(r) => println!("[modemd] wds: bind mux data port (mux 1): {:?}", parse(&r).map(|x| x.0)),
+            Err(e) => println!("[modemd] wds: bind mux data port: {e}"),
+        }
+        let txn = node.next_txn();
+        let n = wds::set_ip_family(&mut req, txn, wds::IP_FAMILY_IPV4).unwrap_or(0);
+        match qmi_ask(s, node, wds::SERVICE, &req[..n], 5_000) {
+            Ok(r) => println!("[modemd] wds: IPv4: {:?}", parse(&r).map(|x| x.0)),
+            Err(e) => println!("[modemd] wds: IPv4: {e}"),
+        }
+        let txn = node.next_txn();
+        let n = wds::start_network(&mut req, txn, None, wds::IP_FAMILY_IPV4).unwrap_or(0);
+        match qmi_ask(s, node, wds::SERVICE, &req[..n], 60_000) {
+            Ok(r) => {
+                if let Some((res, m)) = parse(&r) {
+                    let (h, reason, verbose) = wds::start_answer(&m);
+                    println!("[modemd] wds: start network: {res:?}, handle {}, end reason {reason:?}, verbose {verbose:?}", h.is_some());
+                    handle = h.filter(|_| res.is_ok());
+                }
+            }
+            Err(e) => println!("[modemd] wds: start network: {e}"),
+        }
+        if handle.is_some() {
+            let txn = node.next_txn();
+            let n = wds::get_current_settings(&mut req, txn).unwrap_or(0);
+            if let Ok(r) = qmi_ask(s, node, wds::SERVICE, &req[..n], 5_000) {
+                if let Some((res, m)) = parse(&r) {
+                    let st = wds::settings(&m);
+                    let ip = |v: Option<u32>| v.map(|a| alloc::format!("{}", wds::Ipv4(a))).unwrap_or_default();
+                    println!("[modemd] wds: settings {res:?}: address {} gateway {} mask {} dns {} {} mtu {:?} family {:?}", ip(st.address), ip(st.gateway), ip(st.mask), ip(st.dns1), ip(st.dns2), st.mtu, st.family);
+                }
+            }
+            ipa_watch("with the call up");
+            node.run(s, 15_000, |_| false);
+            ipa_watch("15 s into the call");
+        }
+    } else {
+        println!("[modemd] nas: not registered within 90 s");
+    }
+    // tidy up: the call down, the radio off
+    if let Some(h) = handle {
+        let txn = node.next_txn();
+        let n = wds::stop_network(&mut req, txn, h).unwrap_or(0);
+        match qmi_ask(s, node, wds::SERVICE, &req[..n], 10_000) {
+            Ok(r) => println!("[modemd] wds: stop network: {:?}", parse(&r).map(|x| x.0)),
+            Err(e) => println!("[modemd] wds: stop network: {e}"),
+        }
+    }
+    let txn = node.next_txn();
+    let n = dms::set_operating_mode(&mut req, txn, 1).unwrap_or(0);
+    match qmi_ask(s, node, dms::SERVICE, &req[..n], 10_000) {
+        Ok(r) => println!("[modemd] dms: back to low power (radio off): {:?}", parse(&r).map(|x| x.0)),
+        Err(e) => println!("[modemd] dms: low power: {e}"),
     }
 }
 
@@ -1643,8 +1780,8 @@ fn qrtr_probe(s: &mut metallium_qcom::Session, slave: &dyn Fn() -> u32) {
                 println!("[modemd] qrtr:   service {:#x} v{} instance {} at {}:{:#x}", sv.service, sv.instance & 0xFF, sv.instance >> 8, sv.node, sv.port);
             }
             dms_probe(s, &mut node);
-            if option_env!("FAJITA_IPA_SETUP").is_some() {
-                ipa_data_format(s, &mut node);
+            if option_env!("FAJITA_IPA_SETUP").is_some() && ipa_data_format(s, &mut node) && option_env!("FAJITA_WDS").is_some() {
+                wds_connect(s, &mut node);
             }
         }
         let secs = ((now - t0) / 10_000_000) as u32;
