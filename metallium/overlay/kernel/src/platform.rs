@@ -800,6 +800,11 @@ pub const OBJ_IPA_REGS: u16 = PLATFORM_EXT_FIRST + 48;
 pub const OBJ_IPA_GSI: u16 = PLATFORM_EXT_FIRST + 49;
 pub const IPA_REGS_PA: usize = 0x01E4_0000;
 pub const IPA_GSI_PA: usize = 0x01E0_4000;
+/// The packet-processing block's DMA memory (FAJITA_IPA_SETUP builds): kernel-owned contiguous RAM, zeroed, mapped write-combining (normal, not cached) by modemd, which
+/// lays out the GSI rings, the immediate-command payloads, the routing/filter tables and the receive buffers in it and learns its address with `cap_info`.
+static IPA_DMA_UP: AtomicBool = AtomicBool::new(false);
+pub const OBJ_IPA_DMA: u16 = PLATFORM_EXT_FIRST + 50;
+pub const IPA_DMA_PAGES: usize = 32;
 /// The storage controller task's windows (role 27, `FAJITA_UFS`): the clock controller's UFS page (0x77: the UFS clocks' and power domain's status words), the host controller (3 pages at
 /// 0x01D8_4000) and its PHY (one page at 0x01D8_7000). Read-only recon first: the boot loader has the controller running when it hands over, and a read of a gated block hangs the bus.
 pub const OBJ_UFS_GCC: u16 = PLATFORM_EXT_FIRST + 43;
@@ -1019,6 +1024,9 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
             if option_env!("FAJITA_IPA_START").is_some() {
                 grant(20, Kind::Memory, OBJ_IPA_REGS, R_MAP | R_WRITE | R_INFO); // the packet-processing block's registers and memory
                 grant(21, Kind::Memory, OBJ_IPA_GSI, R_MAP | R_WRITE | R_INFO); // its DMA engine's registers
+                if IPA_DMA_UP.load(Relaxed) {
+                    grant(22, Kind::Memory, OBJ_IPA_DMA, R_MAP | R_WRITE | R_INFO); // its rings, tables and buffers
+                }
             }
         }
     }
@@ -1144,6 +1152,19 @@ pub fn probe_devices() {
         if option_env!("FAJITA_IPA_START").is_some() {
             set(OBJ_IPA_REGS, ObjKind::Mmio, IPA_REGS_PA, 9, 0);
             set(OBJ_IPA_GSI, ObjKind::Mmio, IPA_GSI_PA, 0x2C, 0);
+            if option_env!("FAJITA_IPA_SETUP").is_some() {
+                match mem::alloc_contig(IPA_DMA_PAGES, mem::OWNER_KERNEL) {
+                    Some(pa) => {
+                        // SAFETY: kernel-owned memory just allocated, in the direct map; zeroed and written back so the device and the uncached mapping read zeros.
+                        unsafe { core::ptr::write_bytes(crate::frame::phys::va(pa) as *mut u8, 0, IPA_DMA_PAGES * mem::PAGE) };
+                        crate::cache::clean(pa, IPA_DMA_PAGES * mem::PAGE);
+                        set(OBJ_IPA_DMA, ObjKind::Dma, pa, IPA_DMA_PAGES, crate::obj::AUX_WRITE_COMBINE);
+                        IPA_DMA_UP.store(true, Relaxed);
+                        kprintln!("[ipa] DMA memory: {} KiB at {pa:#x}", IPA_DMA_PAGES * mem::PAGE >> 10);
+                    }
+                    None => kprintln!("[ipa] no contiguous memory for the IPA's rings"),
+                }
+            }
         }
         match mem::alloc_contig(STAGE_PAGES, mem::OWNER_KERNEL) {
             Some(pa) => {

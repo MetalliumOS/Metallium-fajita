@@ -53,7 +53,11 @@ const SLOT_IPA: u64 = 20;
 const SLOT_GSI: u64 = 21;
 const IPA_VA: usize = 0xB900_0000;
 const GSI_VA: usize = 0xBA00_0000;
-const WINDOWS: [(usize, usize); 8] = [
+/// The IPA's DMA memory (FAJITA_IPA_SETUP builds; kernel object OBJ_IPA_DMA, 32 pages, mapped write-combining): see `ipa_setup`.
+const SLOT_IPA_DMA: u64 = 22;
+const IPA_DMA_VA: usize = 0xBB00_0000;
+const IPA_DMA_BYTES: usize = 0x2_0000;
+const WINDOWS: [(usize, usize); 9] = [
     (MBA_VA, MBA_BYTES as usize),
     (REGION_VA, REGION_BYTES as usize),
     (STAGE_VA, 0x3C0_1000), // (the kernel's `STAGE_PAGES` with FAJITA_MODEM_LOAD)
@@ -62,6 +66,7 @@ const WINDOWS: [(usize, usize); 8] = [
     (RADIO_VA, 0x1_0000),
     (IPA_VA, 0x9000),
     (GSI_VA, 0x2_C000),
+    (IPA_DMA_VA, IPA_DMA_BYTES),
 ];
 const _: () = {
     let mut i = 0;
@@ -1011,6 +1016,316 @@ fn ipa_hw_config() {
         set(0x500 + 0x20 * t, pair(g[0], g[1]), "destination groups 0/1");
         set(0x504 + 0x20 * t, pair(g[2], g[3]), "destination groups 2/3");
     }
+    // the canary words before the regions of the IPA's memory (Linux `ipa_mem_config`: 0xdeadbeef, `canary_count` of them just below each region's offset)
+    const CANARIES: [(usize, usize); 13] = [
+        (0x288, 2), (0x308, 2), (0x388, 2), (0x408, 2), (0x488, 2), (0x508, 2), (0x588, 2), (0x608, 2), // filter and route tables
+        (0x688, 2), (0x7D0, 2), (0x1C00, 1), (0x9D0, 0), (0xBD8, 0), // modem header, modem processing context, microcontroller event ring
+    ];
+    for (off, n) in CANARIES {
+        for k in 1..=n {
+            wr(ipa, IPA_SRAM + off - 4 * k, 0xDEAD_BEEF);
+        }
+    }
+    println!("[modemd] ipa hw: canaries written; word before the v4 route table reads {:#x}", rd(ipa, IPA_SRAM + 0x508 - 4));
+}
+
+/// The IPA's own memory (8 KiB, `ipa-shared` at 0x01E4_7000) inside the register window; SHARED_MEM_SIZE gave its base inside it as 0.
+const IPA_SRAM: usize = 0x7000;
+
+// ---- GSI and IPA set-up (FAJITA_IPA_SETUP): Linux `ipa_setup` for the AP's command and LAN-receive endpoints, polled (no interrupt) ----
+// Sources: Linux drivers/net/ipa gsi.c, gsi_trans.c, reg/gsi_reg-v3.5.1.c, ipa_cmd.c, ipa_mem.c, ipa_table.c, ipa_endpoint.c, data/ipa_data-v3.5.1.c.
+
+/// Layout of the DMA memory (offsets): one ring or table per page; each ring holds `GSI_RING_N` 16-byte elements, aligned to its size.
+const D_CMD_RING: usize = 0x0000;
+const D_CMD_EVT: usize = 0x1000;
+const D_RX_RING: usize = 0x2000;
+const D_RX_EVT: usize = 0x3000;
+const D_PAYLOAD: usize = 0x4000; // immediate-command payloads, 32 bytes each
+const D_TABLE: usize = 0x5000; // the zero rule, the filter bitmap, then the table entries
+const D_ZERO: usize = 0x6000; // 8 KiB of zeros
+const D_RXBUF: usize = 0x8000; // receive buffers
+const RX_BUF: usize = 0x2000;
+const RX_BUFS: usize = 12;
+const GSI_RING_N: u32 = 256;
+/// v3.5.1's channels: AP command TX (channel 4, endpoint 5, event ring 0) and AP LAN RX (channel 5, endpoint 9, event ring 1; the exception endpoint).
+const CH_CMD: u32 = 4;
+const EP_CMD: usize = 5;
+const EV_CMD: u32 = 0;
+const CH_LAN: u32 = 5;
+const EP_LAN: usize = 9;
+const EV_LAN: u32 = 1;
+/// Endpoints that filter (Linux `filter_support`: AP_MODEM_TX 2, MODEM_LAN_TX 3, MODEM_AP_TX 6); the table's bitmap holds it shifted left by one before v5.0.
+const IPA_FILTERED: u64 = 1 << 2 | 1 << 3 | 1 << 6;
+
+struct Gsi {
+    gsi: usize,
+    dma: usize,
+    pa: u64,
+    cmd_index: u32,
+    cmd_evt: u32,
+    payload: usize,
+}
+
+impl Gsi {
+    fn g(&self, off: usize) -> u32 {
+        rd(self.gsi, off)
+    }
+    fn gw(&self, off: usize, v: u32) {
+        wr(self.gsi, off, v)
+    }
+    fn d32(&self, off: usize, v: u32) {
+        wr(self.dma, off, v)
+    }
+    fn d64(&self, off: usize, v: u64) {
+        wr(self.dma, off, v as u32);
+        wr(self.dma, off + 4, (v >> 32) as u32);
+    }
+    fn ch_state(&self, ch: u32) -> u32 {
+        self.g(0x1C000 + 0x80 * ch as usize) >> 20 & 0xF
+    }
+    fn ev_state(&self, ev: u32) -> u32 {
+        self.g(0x1D000 + 0x80 * ev as usize) >> 20 & 0xF
+    }
+    /// Poll `done` for up to 50 ms (Linux's GSI_CMD_TIMEOUT), every 100 us.
+    fn wait(&self, mut done: impl FnMut(&Self) -> bool) -> bool {
+        let t0 = ticks_us();
+        loop {
+            if done(self) {
+                return true;
+            }
+            if ticks_us() - t0 > 50_000 {
+                return false;
+            }
+            sleep_us(100);
+        }
+    }
+    /// Event ring: ALLOCATE, then program it (Linux `gsi_evt_ring_alloc_command` + `gsi_evt_ring_program`).
+    fn evt_ring_setup(&self, ev: u32, ring: usize) -> Result<(), &'static str> {
+        if self.ev_state(ev) != 0 {
+            return Err("event ring not free before ALLOCATE");
+        }
+        self.gw(0x1F0A4, !0); // CNTXT_SRC_EV_CH_IRQ_CLR
+        self.gw(0x1F010, ev); // EV_CH_CMD: EV_CHID, opcode 0 (ALLOCATE)
+        if !self.wait(|g| g.ev_state(ev) == 1) {
+            return Err("event ring ALLOCATE timed out");
+        }
+        let at = self.pa + ring as u64;
+        let e = 0x1D000 + 0x80 * ev as usize;
+        self.gw(e, 2 | 1 << 16 | 16 << 24); // GPI type, interrupt type IRQ (not MSI), EE 0, element size 16
+        self.gw(e + 0x4, GSI_RING_N * 16); // R_LENGTH
+        self.gw(e + 0x8, at as u32);
+        self.gw(e + 0xC, (at >> 32) as u32);
+        self.gw(e + 0x20, 32 | 1 << 16); // CNTXT_8: moderation 1 ms (32 ticks), MODC 1
+        for o in [0x24, 0x28, 0x2C, 0x30, 0x34] {
+            self.gw(e + o, 0); // no MSI, no read-pointer updates
+        }
+        self.evt_doorbell(ev, ring, 0);
+        Ok(())
+    }
+    /// Tell the hardware the last event processed: the one before `index` (Linux `gsi_evt_ring_doorbell`).
+    fn evt_doorbell(&self, ev: u32, ring: usize, index: u32) {
+        let at = self.pa as u32 + ring as u32 + (index.wrapping_sub(1) % GSI_RING_N) * 16;
+        self.gw(0x1E100 + 8 * ev as usize, at);
+    }
+    /// Channel: ALLOCATE, then program it (Linux `gsi_channel_alloc_command` + `gsi_channel_program(channel, true)`); `tlv` is its TLV FIFO size.
+    fn channel_setup(&self, ch: u32, ev: u32, ring: usize, toward_ipa: bool, command: bool, tlv: u32) -> Result<(), &'static str> {
+        if self.ch_state(ch) != 0 {
+            return Err("channel not free before ALLOCATE");
+        }
+        self.gw(0x1F0A0, !0); // CNTXT_SRC_CH_IRQ_CLR
+        self.gw(0x1F008, ch); // CH_CMD: CH_CHID, opcode 0 (ALLOCATE)
+        if !self.wait(|g| g.ch_state(ch) == 1) {
+            return Err("channel ALLOCATE timed out");
+        }
+        let at = self.pa + ring as u64;
+        let c = 0x1C000 + 0x80 * ch as usize;
+        self.gw(c, 2 | (toward_ipa as u32) << 3 | ev << 14 | 16 << 24); // GPI, direction, event ring index, element size 16
+        self.gw(c + 0x4, GSI_RING_N * 16); // R_LENGTH
+        self.gw(c + 0x8, at as u32);
+        self.gw(c + 0xC, (at >> 32) as u32);
+        // QOS: the command channel gets the lowest round-robin weight (the field's max), and before v4.0 the doorbell engine
+        self.gw(c + 0x5C, if command { 0xF } else { 0 } | 1 << 9);
+        // GPI scratch: max_outstanding_tre = tlv * 16 (bytes 10-11), outstanding_threshold = 2 elements (bytes 14-15)
+        self.gw(c + 0x60, 0);
+        self.gw(c + 0x64, 0);
+        self.gw(c + 0x68, (tlv * 16) << 16);
+        let w = self.g(c + 0x6C);
+        self.gw(c + 0x6C, 32 << 16 | (w & 0xFFFF));
+        Ok(())
+    }
+    fn channel_start(&self, ch: u32) -> Result<(), &'static str> {
+        self.gw(0x1F0A0, !0);
+        self.gw(0x1F008, ch | 1 << 24); // START
+        if !self.wait(|g| g.ch_state(ch) == 2) {
+            return Err("channel START timed out");
+        }
+        Ok(())
+    }
+    /// A payload slot: its offset in the DMA memory (the slots are reused round-robin; a transaction finishes before the next is built).
+    fn payload(&mut self) -> usize {
+        let at = D_PAYLOAD + (self.payload % 128) * 32;
+        self.payload += 1;
+        for k in (0..32).step_by(4) {
+            self.d32(at + k, 0);
+        }
+        at
+    }
+    /// Queue immediate commands (opcode, payload offset) as one transaction on the command channel, ring the doorbell and wait for its
+    /// completion event (Linux `__gsi_trans_commit` + `gsi_trans_commit_wait`): TREs of type IMMD_CMD (3), chained, the last with IEOT and BEI.
+    fn commands(&mut self, cmds: &[(u16, usize)]) -> Result<(), &'static str> {
+        for (i, &(op, at)) in cmds.iter().enumerate() {
+            let tre = D_CMD_RING + ((self.cmd_index + i as u32) % GSI_RING_N) as usize * 16;
+            let last = i + 1 == cmds.len();
+            self.d64(tre, self.pa + at as u64);
+            self.d32(tre + 8, op as u32); // len_opcode (16 bits) + reserved
+            self.d32(tre + 12, 3 << 16 | if last { 1 << 9 | 1 << 10 } else { 1 });
+        }
+        self.cmd_index += cmds.len() as u32;
+        dsb_st();
+        let last_tre = self.pa as u32 + D_CMD_RING as u32 + ((self.cmd_index - 1) % GSI_RING_N) * 16;
+        // completion: the event ring's read pointer (EV_CH_E_CNTXT_4: where the hardware writes its next event) moves on
+        let rp = 0x1D010 + 0x80 * EV_CMD as usize;
+        let rp0 = self.g(rp);
+        self.gw(0x1E000 + 8 * CH_CMD as usize, self.pa as u32 + D_CMD_RING as u32 + (self.cmd_index % GSI_RING_N) * 16);
+        let done = self.wait(|g| g.g(rp) != rp0);
+        let base = self.pa as u32 + D_CMD_EVT as u32;
+        println!("[modemd] gsi: event read pointer {rp0:#x} -> {:#x} (ring at {base:#x}); channel state {}, error log {:#x}", self.g(rp), self.ch_state(CH_CMD), self.g(0x1F200));
+        if !done {
+            return Err("command transaction: no completion event");
+        }
+        let next = if rp0 >= base && rp0 < base + GSI_RING_N * 16 { (rp0 - base) / 16 } else { self.cmd_evt };
+        let e = D_CMD_EVT + (next % GSI_RING_N) as usize * 16;
+        let (ptr, w2, w3) = (rd(self.dma, e), rd(self.dma, e + 8), rd(self.dma, e + 12));
+        self.cmd_evt = next + 1;
+        self.evt_doorbell(EV_CMD, D_CMD_EVT, self.cmd_evt);
+        println!("[modemd] gsi: {} command(s) done: event for TRE {ptr:#x} (last {last_tre:#x}), code {}, type {:#x}, channel {}", cmds.len(), w2 >> 24, w3 >> 16 & 0xFF, w3 >> 24);
+        if ptr != last_tre {
+            return Err("completion event names another TRE");
+        }
+        Ok(())
+    }
+}
+
+/// Make the ring and payload writes (write-combining memory) visible before the doorbell write that sends the hardware to read them.
+fn dsb_st() {
+    // SAFETY: a barrier only: no operands, no memory or register effects beyond ordering.
+    unsafe { core::arch::asm!("dsb st", options(nostack, preserves_flags)) };
+}
+
+/// IPA endpoint registers (stride 0x70).
+fn ep(off: usize, n: usize) -> usize {
+    off + 0x70 * n
+}
+
+/// Linux `ipa_setup` (after the IPA's firmware runs, before the modem's INIT_DRIVER): GSI set-up, the AP command TX and LAN RX endpoints, the IPA's memory
+/// (header region, processing contexts, the modem's region) and its filter and route tables through immediate commands, then the LAN RX channel with its
+/// receive buffers and the default route to it. Read back through the IPA's own memory: the v4 route table must hold the zero rule's address 15 times.
+fn ipa_setup() -> Result<(), &'static str> {
+    let (ipa, gsi) = ipa_windows().ok_or("registers not mapped")?;
+    let (st, pa, pages, _) = cap_info(SLOT_IPA_DMA);
+    if st < 0 || (pages as usize) * 4096 < IPA_DMA_BYTES {
+        return Err("no DMA memory (kernel FAJITA_IPA_SETUP)");
+    }
+    if mem_map(SLOT_IPA_DMA, IPA_DMA_VA, true) != 0 {
+        return Err("DMA memory not mapped");
+    }
+    let mut g = Gsi { gsi, dma: va(IPA_DMA_VA), pa, cmd_index: 0, cmd_evt: 0, payload: 0 };
+    println!("[modemd] gsi: DMA memory {} KiB at {pa:#x}", pages * 4);
+    // gsi_setup
+    if g.g(0x1F000) & 1 == 0 {
+        return Err("GSI not enabled");
+    }
+    g.gw(0x1F180, 1); // CNTXT_INTSET: IRQ, not MSI
+    for off in [0x1F088, 0x1F098, 0x1F09C, 0x1F108, 0x1F0B8, 0xC020, 0xC024, 0x1F120] {
+        g.gw(off, 0); // every interrupt masked (polled)
+    }
+    let p2 = g.g(0x1F040);
+    println!("[modemd] gsi: {} channels, {} event rings per EE; error log {:#x}", p2 >> 3 & 0x1F, p2 >> 8 & 0x1F, g.g(0x1F200));
+    g.gw(0x1F200, 0);
+    // FLAVOR_0: which endpoints exist
+    let f = rd(ipa, 0x210);
+    println!("[modemd] ipa: FLAVOR_0 {f:#x}: {} TX endpoints, {} RX from {}", f >> 8 & 0x1F, f >> 16 & 0x1F, f >> 24 & 0xF);
+    // gsi_channel_setup for the two AP channels
+    g.evt_ring_setup(EV_CMD, D_CMD_EVT)?;
+    g.channel_setup(CH_CMD, EV_CMD, D_CMD_RING, true, true, 20)?;
+    g.evt_ring_setup(EV_LAN, D_RX_EVT)?;
+    g.channel_setup(CH_LAN, EV_LAN, D_RX_RING, false, false, 8)?;
+    println!("[modemd] gsi: channels {CH_CMD} and {CH_LAN} allocated (states {} {}), event rings {} {}", g.ch_state(CH_CMD), g.ch_state(CH_LAN), g.ev_state(EV_CMD), g.ev_state(EV_LAN));
+    // ipa_endpoint_program: command TX (endpoint 5): no delay, DMA mode to the LAN endpoint, source group UL_DL, sequencer DMA
+    let ctrl = rd(ipa, ep(0x800, EP_CMD));
+    wr(ipa, ep(0x800, EP_CMD), ctrl & !(1 << 1));
+    for (off, v) in [(0x808, 0), (0x80C, 0), (0x810, 0), (0x814, 0), (0x820, 3 | (EP_LAN as u32) << 4), (0x824, 0), (0x834, 0), (0x838, 1), (0x83C, 0), (0x840, 0)] {
+        wr(ipa, ep(off, EP_CMD), v);
+    }
+    // LAN RX (endpoint 9): not suspended, pad to 4 bytes, aggregation generic (6 KiB, 500 us), no HOL blocking, destination group UL_DL_DPL, status on
+    let ctrl = rd(ipa, ep(0x800, EP_LAN));
+    wr(ipa, ep(0x800, EP_LAN), ctrl & !1);
+    for (off, v) in [(0x808, 0), (0x810, 0), (0x814, 2 << 10), (0x818, 0), (0x824, 1 | 4 << 2 | 6 << 5 | 1 << 10), (0x82C, 0), (0x838, 1), (0x840, 1)] {
+        wr(ipa, ep(off, EP_LAN), v);
+    }
+    // enable the command endpoint: start its channel
+    g.channel_start(CH_CMD)?;
+    // ipa_mem_setup: header region from zeros, zero the processing contexts and the modem's region; then where the processing contexts are
+    let zero = pa + D_ZERO as u64;
+    let hdr = g.payload();
+    g.d64(hdr, zero);
+    g.d32(hdr + 8, 0x140 | 0x688 << 12);
+    let dma_zero = |g: &mut Gsi, off: u32, size: u32| {
+        let at = g.payload();
+        g.d32(at, size << 16); // clear_after_read 0, size
+        g.d32(at + 4, off); // local_addr, flags 0 (toward the IPA)
+        g.d64(at + 8, zero);
+        (0x13u16, at)
+    };
+    let c2 = dma_zero(&mut g, 0x7D0, 0x200);
+    let c3 = dma_zero(&mut g, 0x9D0, 0x200);
+    let c4 = dma_zero(&mut g, 0xBD8, 0x1024);
+    g.commands(&[(0x9, hdr), c2, c3, c4])?;
+    wr(ipa, 0x1E8, 0x7D0);
+    // ipa_table_setup: the table memory (zero rule, bitmap, 15 entries pointing at the zero rule), then route and filter init for v4 and v6
+    let table = pa + D_TABLE as u64;
+    g.d64(D_TABLE, 0);
+    g.d64(D_TABLE + 8, IPA_FILTERED << 1);
+    for k in 0..15 {
+        g.d64(D_TABLE + 16 + 8 * k, table);
+    }
+    let init = |g: &mut Gsi, op: u16, addr: u64, size: u64, off: u64, hash_off: u64| {
+        let at = g.payload();
+        g.d64(at, addr);
+        g.d64(at + 8, size | hash_off << 12 | size << 28 | off << 40);
+        g.d64(at + 16, addr);
+        (op, at)
+    };
+    let route = table + 16;
+    let filter = table + 8;
+    let fsize = 8 * (1 + IPA_FILTERED.count_ones() as u64);
+    let mut cmds = alloc::vec::Vec::new();
+    cmds.push(init(&mut g, 0x7, route, 0x78, 0x508, 0x488));
+    cmds.push(init(&mut g, 0x8, route, 0x78, 0x608, 0x588));
+    for (op, off, hash_off) in [(0x3u16, 0x308u32, 0x288u32), (0x4, 0x408, 0x388)] {
+        cmds.push(init(&mut g, op, filter, fsize, off as u64, hash_off as u64));
+        for at in [off, hash_off] {
+            cmds.push(dma_zero(&mut g, at + fsize as u32, 0x78 - fsize as u32));
+        }
+    }
+    g.commands(&cmds)?;
+    // the IPA's copy of the v4 route table, read back from its memory: every entry must be the zero rule's address
+    let entries: alloc::vec::Vec<u64> = (0..15).map(|k| rd(ipa, IPA_SRAM + 0x508 + 8 * k) as u64 | (rd(ipa, IPA_SRAM + 0x50C + 8 * k) as u64) << 32).collect();
+    let good = entries.iter().all(|&e| e == table);
+    println!("[modemd] ipa: v4 route table in the IPA's memory: {} (first {:#x}, zero rule at {table:#x}); filter bitmap word {:#x}", if good { "matches" } else { "DIFFERS" }, entries[0], rd(ipa, IPA_SRAM + 0x308));
+    // LAN RX: start its channel, post the receive buffers (one TRE each: XFER, IEOT), then route by default to it
+    g.channel_start(CH_LAN)?;
+    for k in 0..RX_BUFS {
+        let tre = D_RX_RING + k * 16;
+        g.d64(tre, pa + (D_RXBUF + k * RX_BUF) as u64);
+        g.d32(tre + 8, RX_BUF as u32);
+        g.d32(tre + 12, 2 << 16 | 1 << 9);
+    }
+    dsb_st();
+    g.gw(0x1E000 + 8 * CH_LAN as usize, pa as u32 + D_RX_RING as u32 + RX_BUFS as u32 * 16);
+    wr(ipa, 0x48, (EP_LAN as u32) << 1 | 1 << 6 | (EP_LAN as u32) << 17 | 1 << 24);
+    println!("[modemd] ipa: set up: channels {} {} (2 = started), ROUTE {:#x}, GSI error log {:#x}, IPA IRQ status {:#x}", g.ch_state(CH_CMD), g.ch_state(CH_LAN), rd(ipa, 0x48), g.g(0x1F200), rd(ipa, 0x3008));
+    if good { Ok(()) } else { Err("route table not as written") }
 }
 
 /// The packet-processing block's registers, read only (the IPA clock is on: FAJITA_IPA_START). IPA: COMP_CFG 0x3C, SHARED_MEM_SIZE 0x54 (base and size of its own memory, in
@@ -1651,6 +1966,12 @@ pub fn modemd() -> ! {
             println!("[modemd] IPA firmware start: {}", coproc_start(3));
             sleep_us(500_000);
             ipa_regs_probe("after the IPA firmware started");
+            if option_env!("FAJITA_IPA_SETUP").is_some() {
+                match ipa_setup() {
+                    Ok(()) => println!("[modemd] ipa: setup complete"),
+                    Err(e) => println!("[modemd] ipa: setup stopped: {e}"),
+                }
+            }
         }
     }
     if option_env!("FAJITA_MODEM_RMTFS").is_some() {
