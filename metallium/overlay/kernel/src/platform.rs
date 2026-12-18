@@ -669,15 +669,20 @@ pub const OBJ_MSS_REGION: u16 = PLATFORM_EXT_FIRST + 35;
 /// The firmware archive the boot image carries after the RAM disk (see `ram_disk`): signed images of this phone's own (modem boot image, ...), never part of the kernel. Only the firmware
 /// store (role 26) holds a capability on it, read-only; every other task asks the store (`user/src/fwd.rs`).
 pub const OBJ_FW_ARCHIVE: u16 = PLATFORM_EXT_FIRST + 36;
-/// Where the USB serial port's `load` command puts what the host sends (FAJITA_MODEM_LOAD builds): a page of header (see `usbdev.rs`), then the data. Read by the modem task.
+/// Where the USB serial port's `load` command puts what the host sends (FAJITA_MODEM_LOAD and FAJITA_USB_PUSH builds): a page of header (see `usbdev.rs`), then the data. Read by the
+/// modem task (FAJITA_MODEM_LOAD) and, read-only, by the conductor (FAJITA_USB_PUSH: slot [`PUSH_SLOT`], packages the host pushes, `scripts/phone-push.sh`).
 pub const OBJ_MSS_STAGE: u16 = PLATFORM_EXT_FIRST + 37;
 /// A page the USB `touch` command (`usbdev.rs`) writes fingers into and the input task (role 14, slot 19) reads: debugging from the host (`scripts/phone-ctl.py`), only in FAJITA_TOUCH_INJECT
 /// builds (anyone with the cable can touch the screen then: never in a build that is shared). Word 0 counts the entries
 /// written; entry `n` is the four words at 4 + 4 * (n % 60): [kind (0 down, 1 move, 2 up), x, y (pixels), n].
 pub const OBJ_INJECT: u16 = PLATFORM_EXT_FIRST + 47;
 pub static INJECT_AT: AtomicUsize = AtomicUsize::new(0);
-/// The staging buffer's size: the modem image's 57.5 MiB of segments, rounded up, and the header page.
-pub const STAGE_PAGES: usize = 15360 + 1;
+/// The staging buffer's size: the modem image's 57.5 MiB of segments, rounded up, and the header page; 16 MiB for packages alone (FAJITA_USB_PUSH).
+pub const STAGE_PAGES: usize = if option_env!("FAJITA_MODEM_LOAD").is_some() { 15360 + 1 } else { 4096 + 1 };
+/// The conductor's slot for the staging buffer in FAJITA_USB_PUSH builds (the contract is the general tree's `user/src/programs.rs`, `dev_push`: a program package the host
+/// sent, installed for the session and restarted without a new boot). Debugging only: anyone with the cable can replace a program then (it must still be signed with a key
+/// the image trusts), so such a build is never shared.
+pub const PUSH_SLOT: usize = 31;
 pub static STAGE_AT: AtomicUsize = AtomicUsize::new(0);
 /// The whole shared-memory region (2 MiB at 0x8600_0000), read-only for the modem task in FAJITA_MODEM_LOAD builds: where the modem publishes its SMP2P entry once it runs.
 pub const OBJ_SMEM_ALL: u16 = PLATFORM_EXT_FIRST + 38;
@@ -878,6 +883,9 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
         grant(0, Kind::Endpoint, crate::ipc::EP_FWD, R_RECV);
         grant(1, Kind::Memory, OBJ_FW_ARCHIVE, R_MAP | R_INFO); // read-only: the store never writes it
     }
+    if role == 0 && option_env!("FAJITA_USB_PUSH").is_some() && STAGE_AT.load(Relaxed) != 0 {
+        grant(PUSH_SLOT, Kind::Memory, OBJ_MSS_STAGE, R_MAP); // read-only: what the host pushed
+    }
     if role == 25 {
         if FW_UP.load(Relaxed) {
             grant(9, Kind::Endpoint, crate::ipc::EP_FWD, R_SEND); // the firmware store: the modem boot image and its metadata
@@ -998,6 +1006,19 @@ fn gpu3d() {
 
 pub fn probe_devices() {
     ram_disk();
+    if option_env!("FAJITA_USB_PUSH").is_some() && option_env!("FAJITA_MODEM_LOAD").is_none() {
+        match mem::alloc_contig(STAGE_PAGES, mem::OWNER_KERNEL) {
+            Some(pa) => {
+                // SAFETY: the header page of kernel owned memory just allocated, in the direct map: no stale header is read as a package.
+                unsafe { core::ptr::write_bytes(crate::frame::phys::va(pa) as *mut u8, 0, 4096) };
+                crate::cache::clean(pa, 4096);
+                set(OBJ_MSS_STAGE, ObjKind::Dma, pa, STAGE_PAGES, 0);
+                STAGE_AT.store(pa, Relaxed);
+                kprintln!("[dev] staging buffer for packages pushed over USB (`load`): {} MiB at {pa:#x}", STAGE_PAGES * mem::PAGE >> 20);
+            }
+            None => kprintln!("[dev] no contiguous memory for the {} MiB push buffer", STAGE_PAGES * mem::PAGE >> 20),
+        }
+    }
     if option_env!("FAJITA_MODEM_LOAD").is_some() {
         set(OBJ_SMEM_ALL, ObjKind::Mmio, 0x8600_0000, 0x20_0000 / 4096, 0);
         set(OBJ_MSS_MBOX, ObjKind::Mmio, audio::MAILBOX_PAGE, 1, 0);

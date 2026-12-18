@@ -100,7 +100,7 @@ const BULK_MPS: u32 = 512;
 /// One bulk-OUT transfer takes up to this many bytes (four packets; a short packet ends it earlier).
 const RX_LEN: u32 = 4 * BULK_MPS;
 
-/// The header page of the staging buffer (`load`): words [magic, state (0 receiving, 1 done), length low, length high, CRC-32].
+/// The header page of the staging buffer (`load`): words [magic, state (0 receiving, 1 done), length low, length high, CRC-32, loads done since boot (counted when one is done)].
 const LOAD_MAGIC: u32 = 0x4441_4F4C; // "LOAD"
 
 const fn crc_table() -> [u32; 256] {
@@ -653,7 +653,7 @@ impl Gadget {
     fn begin_load(&mut self, n: u64) {
         let pa = super::STAGE_AT.load(core::sync::atomic::Ordering::Relaxed);
         if pa == 0 {
-            crate::kprintln!("[usbdev] load: this build has no staging buffer (FAJITA_MODEM_LOAD)");
+            crate::kprintln!("[usbdev] load: this build has no staging buffer (FAJITA_MODEM_LOAD, FAJITA_USB_PUSH)");
         } else if n == 0 || n > ((super::STAGE_PAGES - 1) * 4096) as u64 {
             crate::kprintln!("[usbdev] load: {n} bytes do not fit the staging buffer ({} bytes)", (super::STAGE_PAGES - 1) * 4096);
         } else {
@@ -674,6 +674,9 @@ impl Gadget {
             write_volatile(h.add(2), len as u32);
             write_volatile(h.add(3), (len >> 32) as u32);
             write_volatile(h.add(4), crc);
+            if state == 1 {
+                write_volatile(h.add(5), read_volatile(h.add(5)).wrapping_add(1));
+            }
             write_volatile(h.add(1), state);
         }
         crate::cache::clean(pa, 64);
