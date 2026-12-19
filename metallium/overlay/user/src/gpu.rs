@@ -410,7 +410,8 @@ const GPU_PICTURE: u64 = 48;
 /// `GPU_SCENE`: a frame drawn by the GPU from the pictures. The buffer named in the first word holds `w2` entries of 8 words (32 bytes) from byte `w1`; the frame is drawn
 /// into a picture of the screen's size, then copied into display buffer `w0 >> 16 & 0xFF` (0 or `BACK_ID`), for the client to present. Entries (first word's low byte = kind):
 /// 0 clear (`[1]` = 0xRRGGBB); 1 picture (`[0] >> 8 & 0xFF` = 1 blend premultiplied, 0 replace; `[1]` = id; `[2]` = source x | y << 16; `[3]` = place x | y << 16, each a signed
-/// 16-bit number; `[4]` = w | h << 16; with `[0]` bit 16 set it is drawn scaled, filtered, onto a rectangle of `[5]` = w | h << 16 at the place); 2 glass over what is drawn so far (`[1]` = blur | radius << 8 | edge << 16 | refract << 24 (signed); `[2]` = tint 0xRRGGBB | alpha << 24;
+/// 16-bit number; `[4]` = w | h << 16; with `[0]` bit 16 set it is drawn scaled, filtered, onto a rectangle of `[5]` = w | h << 16 at the place; `[0] >> 24` = how far
+/// it is faded out of 255, 0 not at all); 2 glass over what is drawn so far (`[1]` = blur | radius << 8 | edge << 16 | refract << 24 (signed); `[2]` = tint 0xRRGGBB | alpha << 24;
 /// `[3]`, `[4]` the rectangle as for a picture). Replies as `GPU_PICTURE`.
 const GPU_SCENE: u64 = 49;
 /// How many pictures (`GPU_PICTURE` ids 0 to `PICS - 2`; the last is the frame's).
@@ -1822,6 +1823,36 @@ fn clip_place(x: i32, y: i32, w: i32, h: i32, cw: i32, ch: i32) -> Option<((usiz
 }
 
 /// `GPU_SCENE` (see the constant).
+/// A scene's picture entry: the texels `uv` (x0, y0, x1, y1) of `src` onto the screen rectangle `dr`. Faded by `fade` (out of 255; 0 not at all, the first word's top
+/// byte): the picture scaled by what is left of it into an empty picture first (`Blend::Scaled`: colour and alpha alike, so a premultiplied picture stays one),
+/// which is then drawn premultiplied. Wholly faded: nothing.
+#[allow(clippy::too_many_arguments)]
+fn scene_picture_quad(g: &mut Gpu3d, fd: Dest, dr: (usize, usize, usize, usize), uv: (f32, f32, f32, f32), src: a6xx::Source, filter: a6xx::Filter, blend: a6xx::Blend, fade: u32) -> bool {
+    let (u0, v0, u1, v1) = uv;
+    let (x0, y0, x1, y1) = (dr.0 as f32, dr.1 as f32, (dr.0 + dr.2) as f32, (dr.1 + dr.3) as f32);
+    let fade = fade.min(255);
+    if fade == 0 {
+        let vpa = g.put_quad([(x0, y0, u0, v0), (x1, y0, u1, v0), (x1, y1, u1, v1), (x0, y1, u0, v1)]);
+        return g.dest_textured(fd, dr, vpa, 6, src, filter, blend);
+    }
+    if fade == 255 {
+        return true;
+    }
+    let Some(tmp) = g.image_new(dr.2 as u32, dr.3 as u32) else {
+        // (no room for the faded copy: drawn as it is)
+        let vpa = g.put_quad([(x0, y0, u0, v0), (x1, y0, u1, v0), (x1, y1, u1, v1), (x0, y1, u0, v1)]);
+        return g.dest_textured(fd, dr, vpa, 6, src, filter, blend);
+    };
+    let (w, h) = (dr.2 as f32, dr.3 as f32);
+    let vpa = g.put_quad([(0.0, 0.0, u0, v0), (w, 0.0, u1, v0), (w, h, u1, v1), (0.0, h, u0, v1)]);
+    if !g.dest_textured(Dest::Image(tmp), (0, 0, dr.2, dr.3), vpa, 6, src, filter, a6xx::Blend::Scaled((255 - fade) as u8)) {
+        return false;
+    }
+    let vpa = g.put_quad([(x0, y0, 0.0, 0.0), (x1, y0, w, 0.0), (x1, y1, w, h), (x0, y1, 0.0, h)]);
+    let tsrc = g.image_source(&tmp);
+    g.dest_textured(fd, dr, vpa, 6, tsrc, a6xx::Filter::Nearest, a6xx::Blend::Premultiplied)
+}
+
 fn draw_scene(g: Option<&mut Gpu3d>, buffer: usize, w: [u64; 3]) -> u64 {
     const MAX: usize = 256;
     const MAX_RECTS: usize = 4096;
@@ -1906,21 +1937,17 @@ fn draw_scene(g: Option<&mut Gpu3d>, buffer: usize, w: [u64; 3]) -> u64 {
                     let (u0, v0) = (sx as f32 + ox as f32 * ku, sy as f32 + oy as f32 * kv);
                     let (u1, v1) = (u0 + dr.2 as f32 * ku, v0 + dr.3 as f32 * kv);
                     let blend = if (word(0) >> 8) & 0xFF == 1 { a6xx::Blend::Premultiplied } else { a6xx::Blend::None };
-                    let (x0, y0, x1, y1) = (dr.0 as f32, dr.1 as f32, (dr.0 + dr.2) as f32, (dr.1 + dr.3) as f32);
-                    let vpa = g.put_quad([(x0, y0, u0, v0), (x1, y0, u1, v0), (x1, y1, u1, v1), (x0, y1, u0, v1)]);
                     let src = g.image_source(&pic);
-                    ok &= g.dest_textured(fd, dr, vpa, 6, src, a6xx::Filter::Linear, blend);
+                    ok &= scene_picture_quad(g, fd, dr, (u0, v0, u1, v1), src, a6xx::Filter::Linear, blend, word(0) >> 24);
                     continue;
                 }
                 let pw = pw.min(pic.w as i32 - sx as i32);
                 let ph = ph.min(pic.h as i32 - sy as i32);
                 let Some((dr, (ox, oy))) = clip_place(px, py, pw, ph, sw, sh) else { continue };
                 let blend = if (word(0) >> 8) & 0xFF == 1 { a6xx::Blend::Premultiplied } else { a6xx::Blend::None };
-                let sr = ((sx + ox) as f32, (sy + oy) as f32, dr.2 as f32, dr.3 as f32);
-                let (x0, y0, x1, y1) = (dr.0 as f32, dr.1 as f32, (dr.0 + dr.2) as f32, (dr.1 + dr.3) as f32);
-                let vpa = g.put_quad([(x0, y0, sr.0, sr.1), (x1, y0, sr.0 + sr.2, sr.1), (x1, y1, sr.0 + sr.2, sr.1 + sr.3), (x0, y1, sr.0, sr.1 + sr.3)]);
+                let (u0, v0) = ((sx + ox) as f32, (sy + oy) as f32);
                 let src = g.image_source(&pic);
-                ok &= g.dest_textured(fd, dr, vpa, 6, src, a6xx::Filter::Nearest, blend);
+                ok &= scene_picture_quad(g, fd, dr, (u0, v0, u0 + dr.2 as f32, v0 + dr.3 as f32), src, a6xx::Filter::Nearest, blend, word(0) >> 24);
             }
             3 => {
                 // a picture drawn only where it has something: its tile rectangles (picture coordinates) inside the part shown, the opaque ones replacing, the others blended
