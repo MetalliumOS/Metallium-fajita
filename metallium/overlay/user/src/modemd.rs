@@ -2044,6 +2044,12 @@ fn wlan_wmi(
     let n = wmi::scan_chan_list(&mut msg, &freqs, true, 40).ok_or("SCAN_CHAN_LIST")?;
     wmi_send!(&msg[..n], "SCAN_CHAN_LIST (37 channels, passive)");
     pump!(200, |_: &Option<Vec<u8>>, _: &Option<wmi::Ready>, _: &Option<wmi::ScanEvent>, _| false);
+    // ath10k_start's radio parameters (power-save idle, chain masks, noise immunity, ...)
+    for (id, v) in wmi::pdev::start_params(sr.rf_chains) {
+        let n = wmi::pdev_set_param(&mut msg, id, v).ok_or("PDEV_SET_PARAM")?;
+        wmi_send!(&msg[..n], alloc::format!("PDEV_SET_PARAM {id:#x} = {v:#x}"));
+    }
+    pump!(100, |_: &Option<Vec<u8>>, _: &Option<wmi::Ready>, _: &Option<wmi::ScanEvent>, _| false);
     // ath10k_start's ath10k_regd_update: the channel list, then the regulatory domain; then the interface (add_interface)
     let n = wmi::pdev_set_regdomain(&mut msg, wmi::RD_FCC3_FCCA, wmi::CTL_FCC).ok_or("PDEV_SET_REGDOMAIN")?;
     wmi_send!(&msg[..n], "PDEV_SET_REGDOMAIN (0x3a, Linux's choice for an empty EEPROM domain)");
