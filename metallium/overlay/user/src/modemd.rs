@@ -71,7 +71,7 @@ const SLOT_WLAN_DMA: u64 = 26;
 const WLAN_CE_VA: usize = 0xAF00_0000;
 const WLAN_SHADOW_VA: usize = 0xB600_0000;
 const WLAN_DMA_VA: usize = 0xB700_0000;
-const WLAN_DMA_BYTES: usize = 0x4_0000;
+const WLAN_DMA_BYTES: usize = 0x10_0000;
 const WINDOWS: [(usize, usize); 12] = [
     (WLAN_CE_VA, metallium_qcom::ce::WINDOW_BYTES),
     (WLAN_SHADOW_VA, 0x1000),
@@ -1744,9 +1744,10 @@ fn wlan_ce_start(s: &mut metallium_qcom::Session, node: &mut metallium_qcom::qrt
     // eight buffers each on pipes 1 and 2
     const BUF: usize = 0x800;
     let mut bufs = [[0usize; 8]; 12];
-    for (k, &(c, off)) in DST[..2].iter().enumerate() {
+    // eight buffers on every receive pipe but the diagnostic one (7), as ath10k_snoc_rx_post: pipes 1 and 2 at +0x20000, the others at +0x80000
+    for (k, &(c, off)) in DST.iter().filter(|d| d.0 != 7).enumerate() {
         for b in 0..8 {
-            let at = 0x20000 + (k * 8 + b) * BUF;
+            let at = if k < 2 { 0x20000 + (k * 8 + b) * BUF } else { 0x80000 + ((k - 2) * 8 + b) * BUF };
             bufs[c][rings[c].write as usize] = at;
             let d = ce::desc(pa + at as u64, 0, 0);
             let slot = dma + off + rings[c].at(rings[c].write);
@@ -1760,13 +1761,12 @@ fn wlan_ce_start(s: &mut metallium_qcom::Session, node: &mut metallium_qcom::qrt
     let shadow = CeWin(va(WLAN_SHADOW_VA));
     let mut src0 = ce::init_src(&m, 0, pa + 0x1000); // (again: the ring state for sending)
     const TXBUF: usize = 0x3_C000; // one 2 KiB send buffer (sends wait for completion)
-    let t0 = ticks_us();
     // Take what pipes 1 and 2 brought within `ms`, until `want` says stop; each buffer goes back to the chip.
     let mut poll = |rings: &mut [ce::Ring; 12], bufs: &mut [[usize; 8 * 8]; 12], ms: u64, want: &mut dyn FnMut(usize, &[u8]) -> bool| -> bool {
         let t = ticks_us();
         while ticks_us() - t < ms * 1000 {
             let mut any = false;
-            for &(c, off) in &DST[..2] {
+            for &(c, off) in DST.iter().filter(|d| d.0 != 7) {
                 let r = &mut rings[c];
                 let d = dma + off + r.at(r.sw);
                 // SAFETY: inside the mapped DMA window
@@ -1779,7 +1779,6 @@ fn wlan_ce_start(s: &mut metallium_qcom::Session, node: &mut metallium_qcom::qrt
                 let at = bufs[c][r.sw as usize % 64];
                 // SAFETY: the buffer is inside the mapped DMA window; the chip wrote `n` bytes (at most 2 KiB)
                 let data = unsafe { core::slice::from_raw_parts((dma + at) as *const u8, n.min(BUF)) };
-                println!("[modemd] wlan: at {} ms pipe {c} brought {n} bytes: {:02x?}", (ticks_us() - t0) / 1000, &data[..n.min(64)]);
                 let stop = want(c, data);
                 r.sw = (r.sw + 1) & r.mask();
                 // the same buffer back at the write end
@@ -1799,13 +1798,21 @@ fn wlan_ce_start(s: &mut metallium_qcom::Session, node: &mut metallium_qcom::qrt
         }
         false
     };
-    let send = |src0: &mut ce::Ring, eid: u8, seq: u8, body: &[u8]| -> bool {
+    // Send `body` on endpoint `eid` through a source ring (CE0's at +0x1000, CE3's at +0x2000), each with its own 2 KiB buffer; waits for the engine to take it.
+    let send_on = |src: &mut ce::Ring, eid: u8, seq: u8, flags: u8, body: &[u8]| -> bool {
+        let (ring_at, buf) = match src.ce {
+            0 => (0x1000, TXBUF),
+            3 => (0x2000, TXBUF + 0x800),
+            _ => (0x3000, TXBUF + 0x1000),
+        };
         // SAFETY: the send buffer is inside the mapped DMA window
-        let out = unsafe { core::slice::from_raw_parts_mut((dma + TXBUF) as *mut u8, 0x800) };
+        let out = unsafe { core::slice::from_raw_parts_mut((dma + buf) as *mut u8, 0x800) };
         let Some(n) = ce::htc_frame(out, eid, seq, body) else { return false };
-        let d = ce::desc(pa + TXBUF as u64, n as u16, (eid as u16) << 4);
+        out[1] = flags;
+        let d = ce::desc(pa + buf as u64, n as u16, (eid as u16) << 4);
+        let src0 = src;
         // SAFETY: inside the mapped DMA window
-        unsafe { core::ptr::copy_nonoverlapping(d.as_ptr(), (dma + 0x1000 + src0.at(src0.write)) as *mut u8, 16) };
+        unsafe { core::ptr::copy_nonoverlapping(d.as_ptr(), (dma + ring_at + src0.at(src0.write)) as *mut u8, 16) };
         dsb_st();
         src0.post_tx(&shadow);
         let t = ticks_us();
@@ -1813,8 +1820,9 @@ fn wlan_ce_start(s: &mut metallium_qcom::Session, node: &mut metallium_qcom::qrt
         src0.sw = src0.hw_read(&m, false);
         src0.sw == src0.write
     };
+    let send = |src0: &mut ce::Ring, eid: u8, seq: u8, body: &[u8]| send_on(src0, eid, seq, 0, body);
     let mut bufs64 = [[0usize; 64]; 12];
-    for c in [1, 2] {
+    for c in [1, 2, 5, 8, 9, 10, 11] {
         for i in 0..8 {
             bufs64[c][i] = bufs[c][i];
         }
@@ -1845,14 +1853,217 @@ fn wlan_ce_start(s: &mut metallium_qcom::Session, node: &mut metallium_qcom::qrt
         }
     }
     let sent = send(&mut src0, 0, seq, &ce::setup_complete());
-    println!("[modemd] wlan: HTC setup complete sent: {sent}; what the chip says in the next 3 s:");
-    let mut count = 0;
-    poll(&mut rings, &mut bufs64, 3000, &mut |_, _| {
-        count += 1;
-        count >= 8
-    });
+    println!("[modemd] wlan: HTC setup complete sent: {sent}");
+    wlan_wmi(&mut rings, &mut bufs64, &mut poll, &send_on, ready.credits as u32, pa, dma, &m)
+}
+
+/// WMI over the HTC endpoint 2 (pipe 3 up, pipe 2 down), credit-counted (each command one credit; the chip returns them in message trailers): SERVICE_READY (its
+/// memory requests answered from the DMA memory at +0x28000, 80 KiB), INIT, READY (the chip's address), a station interface, then a passive scan of the 2.4 and
+/// 5 GHz channels (listen only: nothing is transmitted) with the beacons and probe responses heard, one line per network.
+#[allow(clippy::too_many_arguments)]
+fn wlan_wmi(
+    rings: &mut [metallium_qcom::ce::Ring; 12],
+    bufs: &mut [[usize; 64]; 12],
+    poll: &mut dyn FnMut(&mut [metallium_qcom::ce::Ring; 12], &mut [[usize; 64]; 12], u64, &mut dyn FnMut(usize, &[u8]) -> bool) -> bool,
+    send_on: &dyn Fn(&mut metallium_qcom::ce::Ring, u8, u8, u8, &[u8]) -> bool,
+    credits0: u32,
+    pa: u64,
+    dma: usize,
+    m: &CeWin,
+) -> Result<(), &'static str> {
+    use alloc::vec::Vec;
+    use metallium_qcom::{ce, wmi};
+    const EID: u8 = 2;
+    let mut src3 = ce::init_src(m, 3, pa + 0x2000);
+    let mut credits = credits0;
+    let mut seq = 0u8;
+    let t0 = ticks_us();
+    // the events of interest, kept (as owned bytes) until asked for
+    let mut svc: Option<Vec<u8>> = None;
+    let mut rdy: Option<wmi::Ready> = None;
+    let mut scan_done: Option<wmi::ScanEvent> = None;
+    let mut started = false;
+    let mut nets: Vec<(Vec<u8>, [u8; 6], u8, i32, bool, u32)> = Vec::new(); // ssid, bssid, channel, best dBm, protected, times heard
+    let mut others: Vec<(u32, u32)> = Vec::new(); // (event id, count) not handled
+    let mut frames = 0u32;
+    let mut htt_ver: Option<(u8, u8)> = None;
+    let mut handle = |c: usize, d: &[u8], htt_ver: &mut Option<(u8, u8)>, credits: &mut u32, svc: &mut Option<Vec<u8>>, rdy: &mut Option<wmi::Ready>, scan_done: &mut Option<wmi::ScanEvent>, started: &mut bool, nets: &mut Vec<(Vec<u8>, [u8; 6], u8, i32, bool, u32)>, others: &mut Vec<(u32, u32)>, frames: &mut u32| {
+        let Some(h) = ce::htc(d) else { return };
+        *credits += h.credits_for(EID);
+        if c == 1 && h.eid == 1 {
+            if let Some(v) = metallium_qcom::htt::version_conf(h.body()) {
+                *htt_ver = Some(v);
+            }
+        }
+        if c != 2 || h.eid != EID {
+            // (diagnostics: what else comes, as (0x1_0000 | pipe << 8 | endpoint) pseudo-ids, and the first bytes of the first few)
+            let id = 0x1_0000 | (c as u32) << 8 | h.eid as u32;
+            match others.iter_mut().find(|o| o.0 == id) {
+                Some(o) => o.1 += 1,
+                None => others.push((id, 1)),
+            }
+            if others.iter().find(|o| o.0 == id).is_some_and(|o| o.1 <= 3) {
+                println!("[modemd] wlan: pipe {c} endpoint {} {} bytes: {:02x?}", h.eid, d.len(), &d[..d.len().min(40)]);
+            }
+            return;
+        }
+        let Some(e) = wmi::event(h.body()) else { return };
+        match e.id {
+            wmi::ev::SERVICE_READY => *svc = Some(e.body.to_vec()),
+            wmi::ev::READY => *rdy = wmi::ready(e.body),
+            wmi::ev::SCAN => {
+                if let Some(s) = wmi::scan_event(e.body) {
+                    if s.event & wmi::scan::STARTED != 0 {
+                        *started = true;
+                    }
+                    if s.event & (wmi::scan::COMPLETED | wmi::scan::START_FAILED | wmi::scan::DEQUEUED) != 0 {
+                        *scan_done = Some(s);
+                    }
+                }
+            }
+            wmi::ev::MGMT_RX => {
+                *frames += 1;
+                if let Some(r) = wmi::mgmt_rx(e.body) {
+                    if let Ok(b) = metallium_wifi::frame::Bss::parse(r.frame) {
+                        let ch = b.channel.unwrap_or(r.channel as u8);
+                        if let Some(n) = nets.iter_mut().find(|n| n.1 == b.bssid) {
+                            n.3 = n.3.max(r.signal);
+                            n.5 += 1;
+                        } else if nets.len() < 64 {
+                            nets.push((b.ssid.to_vec(), b.bssid, ch, r.signal, b.protected(), 1));
+                        }
+                    }
+                }
+            }
+            0x4002 => {
+                // CHAN_INFO (`wmi_chan_info_event`: error, MHz, flags, noise floor, busy count, cycle count): the first few
+                let n = others.iter().find(|o| o.0 == 0x4002).map_or(0, |o| o.1);
+                if n < 6 {
+                    if let Some((_, v)) = wmi::tlvs(e.body).next() {
+                        let w: Vec<u32> = v.chunks_exact(4).take(6).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                        println!("[modemd] wlan: channel info {w:?}");
+                    }
+                }
+                match others.iter_mut().find(|o| o.0 == 0x4002) {
+                    Some(o) => o.1 += 1,
+                    None => others.push((0x4002, 1)),
+                }
+            }
+            id => match others.iter_mut().find(|o| o.0 == id) {
+                Some(o) => o.1 += 1,
+                None => others.push((id, 1)),
+            },
+        }
+    };
+    macro_rules! pump {
+        ($ms:expr, $done:expr) => {{
+            poll(rings, bufs, $ms, &mut |c, d| {
+                handle(c, d, &mut htt_ver, &mut credits, &mut svc, &mut rdy, &mut scan_done, &mut started, &mut nets, &mut others, &mut frames);
+                $done(&svc, &rdy, &scan_done, started)
+            })
+        }};
+    }
+    macro_rules! wmi_send {
+        ($msg:expr, $what:expr) => {{
+            if credits == 0 {
+                pump!(1000, |_: &Option<Vec<u8>>, _: &Option<wmi::Ready>, _: &Option<wmi::ScanEvent>, _| credits > 0);
+            }
+            if credits == 0 {
+                println!("[modemd] wlan: no WMI credit for {}", $what);
+                return Err("no WMI credits");
+            }
+            credits -= 1;
+            let ok = send_on(&mut src3, EID, seq, ce::FLAG_NEED_CREDIT_UPDATE, $msg);
+            seq = seq.wrapping_add(1);
+            println!("[modemd] wlan: WMI {} sent: {ok} ({} bytes; credits left {credits})", $what, $msg.len());
+            ok
+        }};
+    }
+    let _ = &mut credits;
+    // SERVICE_READY came right after setup complete
+    pump!(2000, |s: &Option<Vec<u8>>, _: &Option<wmi::Ready>, _: &Option<wmi::ScanEvent>, _| s.is_some());
+    let Some(body) = svc.clone() else { return Err("no SERVICE_READY") };
+    let sr = wmi::service_ready(&body).ok_or("SERVICE_READY unreadable")?;
+    println!("[modemd] wlan: SERVICE_READY {sr:x?}");
+    // memory requests: one chunk each from the free DMA area
+    let mut chunks: Vec<wmi::Chunk> = Vec::new();
+    let mut at = 0x28000u64;
+    for r in wmi::mem_reqs(&body) {
+        let bytes = wmi::mem_req_bytes(r, 4, 33);
+        println!("[modemd] wlan: memory request {r:?}: {bytes} bytes");
+        let start = (at + 0xFFF) & !0xFFF;
+        if start + bytes as u64 > 0x3C000 {
+            return Err("the firmware asks for more memory than the DMA area has");
+        }
+        chunks.push(wmi::Chunk { req_id: r[0], pa: pa + start, size: bytes });
+        at = start + bytes as u64;
+    }
+    let mut msg = alloc::vec![0u8; 2048];
+    let n = wmi::init(&mut msg, &wmi::resource_config(1056), &chunks, false).ok_or("INIT too big")?;
+    wmi_send!(&msg[..n], "INIT");
+    pump!(3000, |_: &Option<Vec<u8>>, r: &Option<wmi::Ready>, _: &Option<wmi::ScanEvent>, _| r.is_some());
+    let Some(r) = rdy else {
+        println!("[modemd] wlan: no READY within 3 s; other events {others:x?}");
+        return Err("no READY");
+    };
+    println!("[modemd] wlan: READY at {} ms: firmware {:#x}, ABI {}, status {}, address {:02x}:{:02x}:{:02x}:xx:xx:xx", (ticks_us() - t0) / 1000, r.sw_version, r.abi, r.status, r.mac[0], r.mac[1], r.mac[2]);
+    // the chip has no address of its own (READY gives zeros): a locally administered one for now (bit 1 of the first byte set, not a group address)
+    let mut mac = r.mac;
+    if mac == [0; 6] {
+        let t = ticks_us();
+        mac = [0x02, 0x4D, 0x45, (t >> 16) as u8, (t >> 8) as u8, t as u8];
+        println!("[modemd] wlan: no address from the chip: using a locally administered one, 02:4d:45:xx:xx:xx");
+    }
+    // HTT (`ath10k_htt_setup`, after READY): version, the transmit fragment bank, then the receive ring, which switches the chip's receive filter on.
+    // DMA memory: +0x40000 the ring's fill index, +0x41000 the ring (64 addresses), +0x42000 the fragment bank (1056 x 72 bytes), +0x60000 the ring's buffers (2 KiB each).
+    {
+        use metallium_qcom::htt;
+        let mut src4 = ce::init_src(m, 4, pa + 0x3000);
+        let ok = send_on(&mut src4, 1, 0, 0, &htt::version_req());
+        pump!(1000, |_: &Option<Vec<u8>>, _: &Option<wmi::Ready>, _: &Option<wmi::ScanEvent>, _| htt_ver.is_some());
+        println!("[modemd] wlan: HTT version request sent {ok}: {htt_ver:?}");
+        const RING: u16 = 64;
+        for i in 0..RING as usize {
+            let at = 0x41000 + 8 * i;
+            // SAFETY: inside the mapped DMA window (layout above)
+            unsafe { write_volatile((dma + at) as *mut u64, pa + 0x60000 + (i as u64) * htt::RX_BUF as u64) };
+        }
+        // SAFETY: as above
+        unsafe { write_volatile((dma + 0x40000) as *mut u32, (RING - 1) as u32) };
+        dsb_st();
+        let ok1 = send_on(&mut src4, 1, 1, 0, &htt::frag_desc_bank_cfg(pa + 0x42000, 1056));
+        let ok2 = send_on(&mut src4, 1, 2, 0, &htt::rx_ring_cfg(pa + 0x40000, pa + 0x41000, RING, RING - 1));
+        pump!(300, |_: &Option<Vec<u8>>, _: &Option<wmi::Ready>, _: &Option<wmi::ScanEvent>, _| false);
+        // SAFETY: as above
+        let idx = unsafe { read_volatile((dma + 0x40000) as *const u32) };
+        println!("[modemd] wlan: HTT fragment bank sent {ok1}, receive ring (64 x 2 KiB) sent {ok2}; fill index now {idx}");
+    }
+    // 2.4 GHz 1-13, 5 GHz 36-64, 100-140, 149-165
+    let mut freqs: Vec<u32> = (1..=13).map(wmi::chan_mhz).collect();
+    freqs.extend([36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 149, 153, 157, 161, 165].map(wmi::chan_mhz));
+    let n = wmi::scan_chan_list(&mut msg, &freqs, true, 40).ok_or("SCAN_CHAN_LIST")?;
+    wmi_send!(&msg[..n], "SCAN_CHAN_LIST (37 channels, passive)");
+    pump!(200, |_: &Option<Vec<u8>>, _: &Option<wmi::Ready>, _: &Option<wmi::ScanEvent>, _| false);
+    // ath10k_start's ath10k_regd_update: the channel list, then the regulatory domain; then the interface (add_interface)
+    let n = wmi::pdev_set_regdomain(&mut msg, wmi::RD_FCC3_FCCA, wmi::CTL_FCC).ok_or("PDEV_SET_REGDOMAIN")?;
+    wmi_send!(&msg[..n], "PDEV_SET_REGDOMAIN (0x3a, Linux's choice for an empty EEPROM domain)");
+    pump!(200, |_: &Option<Vec<u8>>, _: &Option<wmi::Ready>, _: &Option<wmi::ScanEvent>, _| false);
+    let n = wmi::vdev_create(&mut msg, 0, wmi::VDEV_TYPE_STA, &mac).ok_or("VDEV_CREATE")?;
+    wmi_send!(&msg[..n], "VDEV_CREATE (station 0)");
+    pump!(200, |_: &Option<Vec<u8>>, _: &Option<wmi::Ready>, _: &Option<wmi::ScanEvent>, _| false);
+    let n = wmi::start_scan(&mut msg, 0, 0, &freqs, &[]).ok_or("START_SCAN")?;
+    let ts = ticks_us();
+    wmi_send!(&msg[..n], "START_SCAN (passive, 37 channels)");
+    pump!(25_000, |_: &Option<Vec<u8>>, _: &Option<wmi::Ready>, d: &Option<wmi::ScanEvent>, _| d.is_some());
+    println!("[modemd] wlan: scan started {started}, ended {scan_done:?} after {} ms; {frames} management frames, {} networks; other events {others:x?}", (ticks_us() - ts) / 1000, nets.len());
+    nets.sort_by(|a, b| b.3.cmp(&a.3));
+    for (ssid, _, ch, dbm, prot, seen) in &nets {
+        let name = core::str::from_utf8(ssid).ok().filter(|s| !s.is_empty() && s.bytes().all(|b| b >= 0x20)).unwrap_or("(hidden)");
+        println!("[modemd] wlan:   {name:<32} channel {ch:>3}  {dbm:>4} dBm  {}  (heard {seen}x)", if *prot { "secured" } else { "open" });
+    }
     Ok(())
 }
+
 
 /// One QMI request to `service`, answered within `ms`: the answer's bytes (copied), or why not.
 fn qmi_ask(s: &mut metallium_qcom::Session, node: &mut metallium_qcom::qrtr::Node, service: u32, req: &[u8], ms: u64) -> Result<alloc::vec::Vec<u8>, &'static str> {

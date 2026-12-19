@@ -836,7 +836,7 @@ pub const OBJ_WLAN_CE: u16 = PLATFORM_EXT_FIRST + 52;
 pub const OBJ_WLAN_SHADOW: u16 = PLATFORM_EXT_FIRST + 53;
 pub const OBJ_WLAN_DMA: u16 = PLATFORM_EXT_FIRST + 54;
 pub const WLAN_MEMBASE: usize = 0x1880_0000;
-pub const WLAN_DMA_PAGES: usize = 64;
+pub const WLAN_DMA_PAGES: usize = 256;
 static WLAN_DMA_UP: AtomicBool = AtomicBool::new(false);
 pub const IPA_DMA_PAGES: usize = 64;
 /// The storage controller task's windows (role 27, `FAJITA_UFS`): the clock controller's UFS page (0x77: the UFS clocks' and power domain's status words), the host controller (3 pages at
