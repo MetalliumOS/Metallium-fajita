@@ -58,7 +58,13 @@ pub fn blk_driver() -> ! {
     // `FAJITA_UFS=1`: the data partition (from `LFS_BASE` on) lives on the phone's flash (`ufsd::open_region`); the system partition stays on the RAM disk. If the flash cannot be used the whole
     // disk stays in RAM, as without the flag.
     const LFS_BASE: u64 = 13312;
-    let flash_sectors = if option_env!("FAJITA_UFS").is_some() && ram_sectors > LFS_BASE { crate::ufsd::open_region(8) } else { None };
+    let flash_open = if option_env!("FAJITA_UFS").is_some() && ram_sectors > LFS_BASE { crate::ufsd::open_region(8) } else { None };
+    // `FAJITA_RAM_DATA=1` (tests of a first boot): the flash is open (the boot loader request, the radio partitions) but the data partition is the RAM disk's, blank:
+    // the phone's own is neither read nor written
+    let flash_sectors = flash_open.filter(|_| option_env!("FAJITA_RAM_DATA").is_none());
+    if flash_open.is_some() && flash_sectors.is_none() {
+        println!("[blk] FAJITA_RAM_DATA: the flash is open, but the data partition is the RAM disk's (the phone's is not touched)");
+    }
     let sectors = match flash_sectors {
         Some(n) => LFS_BASE + n,
         None => ram_sectors,
@@ -201,7 +207,7 @@ pub fn blk_driver() -> ! {
                 }
             }
             BLK_BOOTLOADER if m.sender == KERNEL_SENDER => {
-                if flash_sectors.is_some() {
+                if flash_open.is_some() {
                     crate::ufsd::slots_to_fastboot();
                 } else {
                     println!("[blk] boot loader request: this run has no flash storage open: nothing to mark");
@@ -215,7 +221,7 @@ pub fn blk_driver() -> ! {
                     reply([1, 0, 0]);
                     continue;
                 }
-                if flash_sectors.is_none() {
+                if flash_open.is_none() {
                     reply([2, 0, 0]);
                     continue;
                 }
