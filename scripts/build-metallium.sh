@@ -14,7 +14,7 @@
 #
 # Environment: METALLIUM_OS (the general tree), DISK (the Metallium disk image used as the RAM disk; default: a fresh one made with the general
 # tree's tools/mkdisk.py), METALLIUM_NET / METALLIUM_ENTROPY (the networking and entropy repositories, when they are not next to the general
-# tree), GREETER (a Metallium-greeter checkout to link into the screen task), PHONE_DTB=1 (append the phone's own device tree pulled by scripts/pull-device-info.sh instead of boot/fajita.dts).
+# tree), PHONE_DTB=1 (append the phone's own device tree pulled by scripts/pull-device-info.sh instead of boot/fajita.dts).
 set -e
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 GENERAL="$(cd "${METALLIUM_OS:-$HERE/../Metallium-kernel}" && pwd)"
@@ -188,7 +188,7 @@ if [ "${FAJITA_WFE_IDLE:-0}" = 1 ]; then
     patch "$STAGE/kernel/src/timer.rs" 'cntkctl_el1, {}", in(reg) 3u64' 'cntkctl_el1, {}", in(reg) 0xD7u64' 1
 fi
 # The touchscreen (user/src/touch.rs, this overlay's): a pointer source for the general input driver (role 14), which already turns absolute
-# pointer events into what the greeter's on-screen keyboard reads. Four hooks, each checked: the module, polling it with the other devices,
+# pointer events into what the lock screen's on-screen keyboard reads. Four hooks, each checked: the module, polling it with the other devices,
 # counting it as a device, and reporting "has a pointer".
 patch "$STAGE/user/src/main.rs" '^mod kbd;$' 'mod kbd;\nmod touch; \/\/ (the phone'"'"'s touchscreen: metallium-fajita overlay)\nmod buttons; \/\/ (its volume and power keys: the same)\nmod i2c;\nmod gauge; \/\/ (its battery gauge)\nmod power; \/\/ (the battery status for other tasks)\nmod haptics; \/\/ (its vibration motor)\nmod ufsd; \/\/ (its UFS storage)' 1
 patch "$STAGE/user/src/main.rs" '^        26 => fwd::fwd(),$' '        26 => fwd::fwd(),\n        27 => ufsd::ufsd(),' 1
@@ -231,26 +231,6 @@ NET_DIR="$(cd "${METALLIUM_NET:-$(dirname "$0")/../../Metallium-networking}" 2>/
 sed -i "/^metallium-driver-rt = /a metallium-wifi = { path = \"$NET_DIR/crates/metallium-wifi\" }" "$STAGE/user/Cargo.toml"
 [ -n "${METALLIUM_ENTROPY:-}" ] && sed -i "s#path = \"[^\"]*/Metallium-entropy#path = \"$(cd "$METALLIUM_ENTROPY" && pwd)#" "$STAGE/user/Cargo.toml"
 
-# The greeter (GREETER=<a Metallium-greeter checkout>, as `make ... GREETER=` in the general tree): built here, for the OS target, with the general
-# tree's driver runtime and graphics patched in (the general Makefile's `greeter-lib`), into this repository's build folder so the greeter
-# repository is left as it was (its Cargo.lock is put back). Never with the test-only `log-key` feature. It draws the touch screen look and
-# the on-screen keyboard when the input driver reports a pointer.
-GREETER_FLAGS=""
-if [ -n "${GREETER:-}" ]; then
-    GDIR="$(cd "$GREETER" && pwd)"
-    GTARGET="$HERE/metallium/greeter-target"
-    cp -f "$GDIR/Cargo.lock" "$GTARGET.lock-backup" 2>/dev/null || true
-    ( cd "$GDIR" && RUSTFLAGS='-C relocation-model=pic -Zembed-metadata=yes' cargo build --release --target aarch64-unknown-none-softfloat \
-        -p metallium-greeter-boot --target-dir "$GTARGET" --config 'profile.release.lto="fat"' \
-        --config "patch.\"https://github.com/MetalliumOS/Metallium-kernel\".metallium-driver-rt.path=\"$GENERAL/libs/metallium-driver-rt\"" \
-        --config "patch.\"https://github.com/MetalliumOS/Metallium-kernel\".metallium-gfx.path=\"$GENERAL/libs/metallium-gfx\"" ); rc=$?
-    [ -f "$GTARGET.lock-backup" ] && mv "$GTARGET.lock-backup" "$GDIR/Cargo.lock"
-    [ $rc = 0 ] || exit $rc
-    GOUT="$GTARGET/aarch64-unknown-none-softfloat/release"
-    GREETER_FLAGS="--cfg greeter --extern metallium_greeter_boot=$GOUT/libmetallium_greeter_boot.rlib"
-    for d in "$GOUT/deps" "$GOUT"/build/*/*/out; do [ -d "$d" ] && GREETER_FLAGS="$GREETER_FLAGS -L dependency=$d"; done
-fi
-
 # The desktop (DESKTOP=<a desktop checkout such as eclipse-shell>, as `make ... DESKTOP=` in the general tree): the general Makefile's
 # `desktop-lib` and `desktop-programs` build its `metallium-desktop-boot` rlib and its packages; the rlib is linked into the screen task and
 # the packages go on the RAM disk (METALLIUM_EXTRA_PACKAGES, read by the general tree's tools/mkmap.py).
@@ -269,7 +249,7 @@ fi
 # user space first: the kernel embeds user/build/user.elf. (The general tree builds it position-independent in user/.cargo/config.toml;
 # setting RUSTFLAGS would replace that, so it is repeated.)
 USER_TARGET="${USER_TARGET_DIR:-$HERE/metallium/user-target}"
-( cd "$STAGE/user" && RUSTFLAGS="-C relocation-model=pic $GREETER_FLAGS $DESKTOP_FLAGS" CARGO_TARGET_DIR="$USER_TARGET" cargo build --release \
+( cd "$STAGE/user" && RUSTFLAGS="-C relocation-model=pic $DESKTOP_FLAGS" CARGO_TARGET_DIR="$USER_TARGET" cargo build --release \
   && mkdir -p build && cp "$USER_TARGET/aarch64-unknown-none-softfloat/release/metallium-user" build/user.elf )
 TARGET_DIR="${CARGO_TARGET_DIR:-$HERE/metallium/target}"
 ( cd "$STAGE/kernel" && CARGO_TARGET_DIR="$TARGET_DIR" cargo build --release )

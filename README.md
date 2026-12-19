@@ -8,8 +8,8 @@ boot image, start it **from RAM** (nothing is flashed) and read its log back aft
 
 **Status: it boots and runs on the phone** (from RAM with `fastboot boot`; nothing of the phone's own system is overwritten). Working today:
 the display (two scanned-out buffers, tear-free flips), touch (ten fingers), the volume and power keys, the USB-C port as a live log and command
-serial port, persistent encrypted data in the last gigabyte of the data partition (guarded UFS writes), the greeter and the Metallium-window-service
-desktop, and the Adreno 630 GPU: 2D fills and copies, the 3D pipeline (blends, textures, triangles, meshes), blur and glass panes, and kept pictures
+serial port, persistent encrypted data in the last gigabyte of the data partition (guarded UFS writes), the Metallium-window-service
+desktop (its lock screen is the login screen), and the Adreno 630 GPU: 2D fills and copies, the 3D pipeline (blends, textures, triangles, meshes), blur and glass panes, and kept pictures
 that the compositor draws parts of (the home screen's pages slide as GPU pictures). The modem is started from its signed firmware and reports READY;
 the data stack on top of it (mobile data) is not done. Audio is experimental. Not audited, and it is one developer's phone: expect rough edges.
 `PORT-PLAN.md` has the plan, the risks and the order things were tested in.
@@ -29,7 +29,7 @@ MetalliumOS itself (Apache-2.0 OR MIT) contains none of this code, and nothing f
 | `…/platform/ramlog.rs` | the kernel log written into the pstore console zone, readable from LineageOS after a reboot (the 6T has no serial port) |
 | `…/platform/spmi.rs` | read-only access to the PM8998 PMIC over SPMI: the volume keys at boot (the self-test chord) |
 | `metallium/overlay/user/src/buttons.rs` | the input task's hardware keys: volume up, volume down and power, polled through the PMIC arbiter's read-only observer channels (kernel objects 62 and 63, slots 16 and 17), debounced, reported as the key numbers 115, 114 and 116 |
-| `metallium/overlay/user/src/touch.rs` | the touchscreen (Synaptics S3706, RMI4): up to ten fingers as multitouch contacts, the first finger down also as the pointer the greeter and the shell use |
+| `metallium/overlay/user/src/touch.rs` | the touchscreen (Synaptics S3706, RMI4): up to ten fingers as multitouch contacts, the first finger down also as the pointer the console uses |
 | `…/platform/usb.rs` | powers the USB-C controller (DWC3); with `FAJITA_USB_HOST=1` it also switches it to host mode for the general xHCI driver and reports the SMMU state |
 | `…/platform/usbdev.rs` | the USB-C port as a **device**, the default: a serial port (CDC-ACM) to the build computer that streams the kernel log live and takes commands (see "The USB cable" below) |
 | `…/platform/wdog.rs` | switches off the APSS watchdog |
@@ -57,7 +57,7 @@ METALLIUM_OS=$PWD/Metallium-kernel Metallium-fajita/scripts/build-metallium.sh  
 
 Needs: the Rust toolchain the general tree uses (`aarch64-unknown-none-softfloat`), `aarch64-linux-gnu-objcopy`, `dtc`, `mkbootimg`, `gzip`.
 Options: `PHONE_DTB=1` appends the phone's own device tree (from `scripts/pull-device-info.sh`) instead of `boot/fajita.dts`;
-`FAJITA_PHYS_TIMER=1` keeps the general tree's physical timer (see PORT-PLAN.md); `GREETER=<checkout>` and `DESKTOP=<checkout>` (e.g. `../Metallium-greeter`, `../Metallium-window-service`) link a greeter and a desktop into the screen task and put the desktop's programs on the RAM disk; `FAJITA_WFE_IDLE=1` idles with `wfe` and an event stream instead of `wfi` (the old workaround, see below); `METALLIUM_NET` / `METALLIUM_ENTROPY` point at the
+`FAJITA_PHYS_TIMER=1` keeps the general tree's physical timer (see PORT-PLAN.md); `DESKTOP=<checkout>` (e.g. `../Metallium-window-service`) links a desktop into the screen task and puts its programs on the RAM disk; `FAJITA_WFE_IDLE=1` idles with `wfe` and an event stream instead of `wfi` (the old workaround, see below); `METALLIUM_NET` / `METALLIUM_ENTROPY` point at the
 sibling repositories when they are not next to the general tree; `DISK` names another disk image.
 
 ## Running (one boot from RAM)
@@ -88,7 +88,7 @@ crashes the phone into crash dump mode), then only reads `STATUS` / `DATA_OUT` (
 (when it gives one) and the counter. Only if the generator does not answer, the 32 random bytes the build script drew on the build computer (`FAJITA_BUILD_SEED`) are used instead (every boot of that
 image shares them). `FAJITA_NO_PRNG=1` leaves the generator alone; `FAJITA_PRNG_TEST=1` logs each step, prints four words and stops in crash dump mode.
 
-## Late interrupts (found on the first greeter run, fixed 2026-12-07)
+## Late interrupts (found on the first run of the old greeter, fixed 2026-12-07)
 Every sleep took about 5.85 s instead of its time. Cause: the kernel waited for the generic timer's interrupt on the usual ARM numbers (27 virtual, 30 physical), but this SoC wires
 the timers to interrupt ids **19 (virtual) and 18 (physical)** (the device tree says `GIC_PPI 3` / `GIC_PPI 2`; Linux's `/proc/interrupts` shows `arch_timer` on hwirq 19). Nothing drives 27/30,
 so no timer interrupt ever arrived and an idle core woke only for something else about every 5.85 s. `FAJITA_TIMER_TEST=1` (with `FAJITA_SCREENLOG=1`) is the test that found it: it arms

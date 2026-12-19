@@ -7,7 +7,6 @@ metallium/out/
 boot/live/
 __pycache__/
 tests/fdt-host/target/
-metallium/greeter-target/
 out/
 tools/fwzstd/target/
 

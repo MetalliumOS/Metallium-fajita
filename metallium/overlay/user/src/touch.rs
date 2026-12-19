@@ -3,7 +3,7 @@
 //! serial engine 12. The kernel powers it, sets its pins and clocks (`kernel/src/platform/touch.rs`) and hands this task the engine's
 //! registers (slot 12) and the interrupt pin's register page (slot 13). The general input driver calls `init` once and `poll` with its other
 //! devices; a finger becomes the absolute pointer events a virtio tablet would send (ABS_X / ABS_Y scaled to 0..32767, BTN_LEFT, SYN), which is
-//! what the greeter's on-screen keyboard reads. (Hooked in by scripts/build-metallium.sh: four checked lines in the general `kbd.rs`.)
+//! what the lock screen's on-screen keyboard reads. (Hooked in by scripts/build-metallium.sh: four checked lines in the general `kbd.rs`.)
 //!
 //! * The I2C engine, polled, FIFO mode: Linux `drivers/i2c/busses/i2c-qcom-geni.c`, `drivers/soc/qcom/qcom-geni-se.c`,
 //!   `include/linux/soc/qcom/geni-se.h` (400 kHz from 19.2 MHz: divider 2, SCL counters 5/11/22; 4 bytes a FIFO word, first byte lowest).
@@ -529,7 +529,7 @@ impl Touch {
 }
 
 /// Called once by the input driver: whether this machine has the touchscreen's objects. (The chip itself may answer later: `poll` keeps
-/// trying, so the input driver, and with it the greeter's question "is there a pointer", is up either way.)
+/// trying, so the input driver, and with it the login screen's question "is there a pointer", is up either way.)
 /// The touchscreen's supplies, the clocks of the gauge's and the touchscreen's serial engines and the pins of their buses and of the touchscreen's interrupt, from the platform power
 /// service (role 24).
 fn power_up() -> Result<(), &'static str> {
@@ -602,7 +602,7 @@ pub fn init() -> bool {
     true
 }
 
-/// Whether there is a touchscreen to report as a pointer (the greeter then shows its on-screen keyboard).
+/// Whether there is a touchscreen to report as a pointer (the login screen then shows its on-screen keyboard).
 pub fn present() -> bool {
     state().is_some()
 }

@@ -2988,7 +2988,7 @@ pub fn gpu_driver() -> ! {
         if let Some(b) = bound.iter().find(|b| b.0 as u64 == m.sender) {
             buffer = b.1 as usize;
         }
-        // another client's present of tty 0's own buffer after a flip: the screen goes back to that buffer first, all of it (a greeter after the desktop ended)
+        // another client's present of tty 0's own buffer after a flip: the screen goes back to that buffer first, all of it (a console after the desktop ended)
         if (op == GPU_FLUSH || op == GPU_FLUSH2) && buffer == 0 && p.shown0 != 0 {
             p.shown0 = 0;
             p.force_full();

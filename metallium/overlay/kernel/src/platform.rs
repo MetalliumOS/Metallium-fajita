@@ -1236,7 +1236,7 @@ pub fn probe_devices() {
     gpu3d();
     // The input task: the general registry starts it for a keyboard device, so the keyboard's objects exist (as empty pages: the virtio
     // keyboard it looks for first is not there), and the touchscreen's are added. It must run even when no input device answers: the
-    // greeter asks it whether there is a touch screen before it draws anything (first greeter run on the phone: it waited for ever).
+    // login screen asks it whether there is a touch screen before it draws anything (the first login screen on the phone waited for ever).
     set(OBJ_KBD_MMIO, ObjKind::Ram, dummy_page(), 1, 0);
     set(OBJ_KBD_QUEUE, ObjKind::Dma, dummy_page(), 1, 0);
     set(OBJ_KBD_PCICFG, ObjKind::Ram, dummy_page(), 1, 0);
