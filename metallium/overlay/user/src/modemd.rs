@@ -63,7 +63,19 @@ const VMID_WLAN: u64 = 0x18;
 const VMID_WLAN_CE: u64 = 0x19;
 const IPA_DMA_VA: usize = 0xBB00_0000;
 const IPA_DMA_BYTES: usize = 0x4_0000;
-const WINDOWS: [(usize, usize); 9] = [
+/// The WLAN chip's copy engines (FAJITA_WLAN builds; platform.rs `OBJ_WLAN_CE`, `_SHADOW`, `_DMA`): registers, shadow write indexes, rings and buffers. (0xBC.. and 0xBD.. are
+/// the firmware store's images 12 and 13; each window takes a 16 MiB handle of its own: 0xB6.. and 0xB7.. are the store's images 6 and 7, which this task never asks for.)
+const SLOT_WLAN_CE: u64 = 24;
+const SLOT_WLAN_SHADOW: u64 = 25;
+const SLOT_WLAN_DMA: u64 = 26;
+const WLAN_CE_VA: usize = 0xAF00_0000;
+const WLAN_SHADOW_VA: usize = 0xB600_0000;
+const WLAN_DMA_VA: usize = 0xB700_0000;
+const WLAN_DMA_BYTES: usize = 0x4_0000;
+const WINDOWS: [(usize, usize); 12] = [
+    (WLAN_CE_VA, metallium_qcom::ce::WINDOW_BYTES),
+    (WLAN_SHADOW_VA, 0x1000),
+    (WLAN_DMA_VA, WLAN_DMA_BYTES),
     (MBA_VA, MBA_BYTES as usize),
     (REGION_VA, REGION_BYTES as usize),
     (STAGE_VA, 0x3C0_1000), // (the kernel's `STAGE_PAGES` with FAJITA_MODEM_LOAD)
@@ -1658,6 +1670,188 @@ fn wlfw_probe(s: &mut metallium_qcom::Session, node: &mut metallium_qcom::qrtr::
         n.unsolicited.as_ref().is_some_and(|u| Some(u.from) == w && Message::parse(&u.buf[..u.len]).is_some_and(|m| m.msg == wlfw::msg::FW_READY_IND))
     });
     println!("[modemd] wlfw: firmware ready indication {}", if ready { alloc::format!("after {} ms", (ticks_us() - t0) / 1000) } else { "not within 10 s".into() });
+    if !ready {
+        return;
+    }
+    // ath10k_snoc_hif_power_up: the copy engines' layout and mission mode (WLAN_CFG, WLAN_MODE), then the host's rings
+    let txn = node.next_txn();
+    let n = wlfw::wlan_cfg(&mut req, txn).unwrap_or(0);
+    let cfg_ok = ask(s, node, &req[..n], "WLAN_CFG (12 pipes, 21 service routes, 12 shadow registers)").as_deref().and_then(Message::parse).is_some_and(|m| m.result().is_ok());
+    if !cfg_ok {
+        return;
+    }
+    let txn = node.next_txn();
+    let n = wlfw::wlan_mode(&mut req, txn, wlfw::mode::MISSION).unwrap_or(0);
+    let mode_ok = ask(s, node, &req[..n], "WLAN_MODE mission").as_deref().and_then(Message::parse).is_some_and(|m| m.result().is_ok());
+    if !mode_ok {
+        return;
+    }
+    match wlan_ce_start(s, node) {
+        Ok(()) => {}
+        Err(e) => println!("[modemd] wlan: copy engines: {e}"),
+    }
+}
+
+/// The copy engines' register window as `ce::Regs`.
+struct CeWin(usize);
+impl metallium_qcom::ce::Regs for CeWin {
+    fn rd(&self, off: usize) -> u32 {
+        // SAFETY: inside the mapped window (offsets from the ce module's register map)
+        unsafe { read_volatile((self.0 + off) as *const u32) }
+    }
+    fn wr(&self, off: usize, v: u32) {
+        // SAFETY: as above
+        unsafe { write_volatile((self.0 + off) as *mut u32, v) }
+    }
+}
+
+/// The host's copy engines (`ath10k_ce_alloc_rri`, `ath10k_snoc_init_pipes`, `ath10k_snoc_rx_post` for the two pipes the control messages come down): the chip's streams
+/// through the SMMU, the read indexes in memory, every engine's rings (a source ring for each the host sends on, a destination ring for each it receives on; empty), eight
+/// 2 KiB buffers on pipes 1 and 2, then up to 5 s (polling, no interrupts yet) for the first message, which should be HTC READY on pipe 2.
+///
+/// The DMA memory: +0 the read indexes; source rings CE0 +0x1000, CE3 +0x2000, CE4 +0x3000 (32 KiB), CE7 +0xB000; destination rings CE1 +0xC000 (8 KiB), CE2 +0xE000,
+/// CE5 +0xF000, CE7 +0x11000, CE8 +0x12000, CE9 +0x13000, CE10 +0x15000, CE11 +0x17000; receive buffers from +0x20000, 2 KiB each.
+fn wlan_ce_start(s: &mut metallium_qcom::Session, node: &mut metallium_qcom::qrtr::Node) -> Result<(), &'static str> {
+    use metallium_qcom::ce;
+    let _ = (s, node);
+    let r = coproc_start(6);
+    println!("[modemd] wlan: the chip's streams through the SMMU: {r}");
+    if r != 0 {
+        return Err("no SMMU entries for the chip's streams: no DMA");
+    }
+    let (st, pa, pages, _) = cap_info(SLOT_WLAN_DMA);
+    if st < 0 || (pages as usize) * 4096 < WLAN_DMA_BYTES {
+        return Err("no DMA memory (kernel FAJITA_WLAN)");
+    }
+    let maps = [mem_map(SLOT_WLAN_CE, WLAN_CE_VA, true), mem_map(SLOT_WLAN_SHADOW, WLAN_SHADOW_VA, true), mem_map(SLOT_WLAN_DMA, WLAN_DMA_VA, true)];
+    if maps.iter().any(|&r| r != 0) {
+        println!("[modemd] wlan: mapping the registers, the shadow registers, the DMA memory: {maps:?}");
+        return Err("windows not mapped");
+    }
+    let m = CeWin(va(WLAN_CE_VA));
+    let dma = va(WLAN_DMA_VA);
+    println!("[modemd] wlan: DMA memory {} KiB at {pa:#x}; CE0 CTRL1 {:#x}, CE2 read index {:#x}", pages * 4, ce::Regs::rd(&m, 0x18), ce::Regs::rd(&m, 0x2048));
+    ce::rri_setup(&m, pa);
+    const SRC: [(usize, usize); 4] = [(0, 0x1000), (3, 0x2000), (4, 0x3000), (7, 0xB000)];
+    const DST: [(usize, usize); 8] = [(1, 0xC000), (2, 0xE000), (5, 0xF000), (7, 0x11000), (8, 0x12000), (9, 0x13000), (10, 0x15000), (11, 0x17000)];
+    for &(c, off) in &SRC {
+        ce::init_src(&m, c, pa + off as u64);
+    }
+    let mut rings = [ce::Ring::default(); 12];
+    for &(c, off) in &DST {
+        rings[c] = ce::init_dest(&m, c, pa + off as u64);
+    }
+    // eight buffers each on pipes 1 and 2
+    const BUF: usize = 0x800;
+    let mut bufs = [[0usize; 8]; 12];
+    for (k, &(c, off)) in DST[..2].iter().enumerate() {
+        for b in 0..8 {
+            let at = 0x20000 + (k * 8 + b) * BUF;
+            bufs[c][rings[c].write as usize] = at;
+            let d = ce::desc(pa + at as u64, 0, 0);
+            let slot = dma + off + rings[c].at(rings[c].write);
+            // SAFETY: inside the mapped DMA window (layout above)
+            unsafe { core::ptr::copy_nonoverlapping(d.as_ptr(), slot as *mut u8, d.len()) };
+            dsb_st();
+            rings[c].post_rx(&m);
+        }
+    }
+    println!("[modemd] wlan: rings set up; pipes 1 and 2 have 8 buffers each (write indexes {} {}, chip read indexes {} {})", rings[1].write, rings[2].write, rings[1].hw_read(&m, true), rings[2].hw_read(&m, true));
+    let shadow = CeWin(va(WLAN_SHADOW_VA));
+    let mut src0 = ce::init_src(&m, 0, pa + 0x1000); // (again: the ring state for sending)
+    const TXBUF: usize = 0x3_C000; // one 2 KiB send buffer (sends wait for completion)
+    let t0 = ticks_us();
+    // Take what pipes 1 and 2 brought within `ms`, until `want` says stop; each buffer goes back to the chip.
+    let mut poll = |rings: &mut [ce::Ring; 12], bufs: &mut [[usize; 8 * 8]; 12], ms: u64, want: &mut dyn FnMut(usize, &[u8]) -> bool| -> bool {
+        let t = ticks_us();
+        while ticks_us() - t < ms * 1000 {
+            let mut any = false;
+            for &(c, off) in &DST[..2] {
+                let r = &mut rings[c];
+                let d = dma + off + r.at(r.sw);
+                // SAFETY: inside the mapped DMA window
+                let desc: [u8; 16] = unsafe { core::ptr::read_volatile(d as *const [u8; 16]) };
+                let n = ce::filled(&desc) as usize;
+                if n == 0 {
+                    continue;
+                }
+                any = true;
+                let at = bufs[c][r.sw as usize % 64];
+                // SAFETY: the buffer is inside the mapped DMA window; the chip wrote `n` bytes (at most 2 KiB)
+                let data = unsafe { core::slice::from_raw_parts((dma + at) as *const u8, n.min(BUF)) };
+                println!("[modemd] wlan: at {} ms pipe {c} brought {n} bytes: {:02x?}", (ticks_us() - t0) / 1000, &data[..n.min(64)]);
+                let stop = want(c, data);
+                r.sw = (r.sw + 1) & r.mask();
+                // the same buffer back at the write end
+                bufs[c][r.write as usize % 64] = at;
+                let fresh = ce::desc(pa + at as u64, 0, 0);
+                // SAFETY: inside the mapped DMA window
+                unsafe { core::ptr::copy_nonoverlapping(fresh.as_ptr(), (dma + off + r.at(r.write)) as *mut u8, 16) };
+                dsb_st();
+                r.post_rx(&m);
+                if stop {
+                    return true;
+                }
+            }
+            if !any {
+                sleep_us(500);
+            }
+        }
+        false
+    };
+    let send = |src0: &mut ce::Ring, eid: u8, seq: u8, body: &[u8]| -> bool {
+        // SAFETY: the send buffer is inside the mapped DMA window
+        let out = unsafe { core::slice::from_raw_parts_mut((dma + TXBUF) as *mut u8, 0x800) };
+        let Some(n) = ce::htc_frame(out, eid, seq, body) else { return false };
+        let d = ce::desc(pa + TXBUF as u64, n as u16, (eid as u16) << 4);
+        // SAFETY: inside the mapped DMA window
+        unsafe { core::ptr::copy_nonoverlapping(d.as_ptr(), (dma + 0x1000 + src0.at(src0.write)) as *mut u8, 16) };
+        dsb_st();
+        src0.post_tx(&shadow);
+        let t = ticks_us();
+        while src0.hw_read(&m, false) != src0.write && ticks_us() - t < 100_000 {}
+        src0.sw = src0.hw_read(&m, false);
+        src0.sw == src0.write
+    };
+    let mut bufs64 = [[0usize; 64]; 12];
+    for c in [1, 2] {
+        for i in 0..8 {
+            bufs64[c][i] = bufs[c][i];
+        }
+    }
+    let mut ready = None;
+    poll(&mut rings, &mut bufs64, 5000, &mut |_, d| {
+        ready = ce::htc(d).and_then(|h| ce::ready(&h));
+        ready.is_some()
+    });
+    let Some(ready) = ready else {
+        println!("[modemd] wlan: no HTC READY in 5 s (chip read indexes {} {}; CE1 IE {:#x}, misc {:#x})", rings[1].hw_read(&m, true), rings[2].hw_read(&m, true), ce::Regs::rd(&m, 0x1000 + 0x2C), ce::Regs::rd(&m, 0x1000 + 0x38));
+        return Ok(());
+    };
+    println!("[modemd] wlan: HTC READY: {ready:?}");
+    // ath10k_core_init order: HTT, then WMI control (all the credits, credit flow on), then setup complete
+    let mut seq = 0u8;
+    for (svc, flags) in [(ce::svc::HTT_DATA as u16, ce::CONN_DISABLE_CREDIT_FLOW), (ce::svc::WMI_CONTROL as u16, ready.credits << ce::CONN_RECV_ALLOC_SHIFT)] {
+        let sent = send(&mut src0, 0, seq, &ce::connect(svc, flags));
+        seq = seq.wrapping_add(1);
+        let mut got = None;
+        poll(&mut rings, &mut bufs64, 1000, &mut |_, d| {
+            got = ce::htc(d).and_then(|h| ce::connected(&h));
+            got.is_some()
+        });
+        println!("[modemd] wlan: HTC connect {svc:#x} (sent {sent}): {got:?}");
+        if got.is_none_or(|c| c.status != 0) {
+            return Err("HTC connect refused");
+        }
+    }
+    let sent = send(&mut src0, 0, seq, &ce::setup_complete());
+    println!("[modemd] wlan: HTC setup complete sent: {sent}; what the chip says in the next 3 s:");
+    let mut count = 0;
+    poll(&mut rings, &mut bufs64, 3000, &mut |_, _| {
+        count += 1;
+        count >= 8
+    });
+    Ok(())
 }
 
 /// One QMI request to `service`, answered within `ms`: the answer's bytes (copied), or why not.

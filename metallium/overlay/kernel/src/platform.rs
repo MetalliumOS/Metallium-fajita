@@ -442,6 +442,7 @@ pub fn coproc_start(role: u8, id: u64) -> i64 {
     let load = match (role, id) {
         (20, 1) => audio::coproc_start as fn(u64) -> i64,
         (25, 3) => audio::ipa_coproc_start,
+        (25, 6) if option_env!("FAJITA_WLAN").is_some() => |_| wlan_smmu_setup(),
         (12, 2) if GPU3D_UP.load(Relaxed) => |_| gpu_sec::coproc_zap(),
         (20, _) | (12, _) | (25, _) => return crate::syscall::E_NOSYS,
         _ => return crate::syscall::E_PERM,
@@ -599,6 +600,24 @@ static USB_READY: AtomicBool = AtomicBool::new(false);
 /// never matches a half-written entry; then a global TLB sync. Untranslated means the IPA reaches all memory by physical address, as Lineage runs it
 /// (`s1_bypass` in its log): debug builds only for now.
 pub(crate) fn ipa_smmu_setup() -> Result<(), &'static str> {
+    smmu_pass("ipa", &[0x720, 0x722])
+}
+
+/// The WLAN chip's streams (`iommus = <&apps_smmu 0x0040 0x1>` of the wifi node: 0x40 and 0x41) through the SMMU untranslated, as the IPA's (`smmu_pass`): its copy engines then
+/// reach the rings and buffers at their physical addresses. `COPROC_START` 6 from the modem task (FAJITA_WLAN builds), before the rings are set up.
+pub(crate) fn wlan_smmu_setup() -> i64 {
+    match smmu_pass("wlan", &[0x40, 0x41]) {
+        Ok(()) => 0,
+        Err(e) => {
+            kprintln!("[wlan] SMMU: {e}");
+            crate::syscall::E_FULL
+        }
+    }
+}
+
+/// A stream-match entry (mask 0: a masked one is dropped by the hypervisor) per stream of `sids`, each routed past translation: S2CR bypass if the hypervisor keeps it, else the
+/// firmware's own bypass bank (the last context bank, translation off), shared, or that bank set up so when unused. Streams that already have an entry are left as they are.
+fn smmu_pass(tag: &str, sids: &[u32]) -> Result<(), &'static str> {
     const SMMU: usize = 0x1500_0000;
     const SMR_VALID: u32 = 1 << 31;
     const S2CR_BYPASS: u32 = 1 << 16;
@@ -619,9 +638,9 @@ pub(crate) fn ipa_smmu_setup() -> Result<(), &'static str> {
         v & SMR_VALID != 0 && (v & 0x7FFF) & !mask == sid & !mask
     };
     let mut route: Option<u32> = None; // the S2CR value that lets a stream through untranslated
-    for sid in [0x720u32, 0x722] {
+    for &sid in sids {
         if let Some(i) = (0..groups).find(|&i| matches(i, sid)) {
-            kprintln!("[ipa] SMMU: stream {sid:#x}: entry {i} already (S2CR {:#x})", r(s2cr(i)));
+            kprintln!("[{tag}] SMMU: stream {sid:#x}: entry {i} already (S2CR {:#x})", r(s2cr(i)));
             continue;
         }
         let Some(i) = (0..groups).find(|&i| r(smr(i)) & SMR_VALID == 0) else { return Err("no free stream-match entry") };
@@ -638,7 +657,7 @@ pub(crate) fn ipa_smmu_setup() -> Result<(), &'static str> {
                     let used = (0..groups).any(|j| r(smr(j)) & SMR_VALID != 0 && r(s2cr(j)) & S2CR_TYPE == 0 && (r(s2cr(j)) & 0xFF) as usize == last);
                     let (cbar, sctlr) = (r(gr1 + 4 * last), r(cb(last)));
                     let bypass_bank = (cbar >> 16) & 3 == 1 && sctlr & 1 == 0;
-                    kprintln!("[ipa] SMMU: BYPASS reads back as {back:#x}; context bank {last}: CBAR {cbar:#x}, SCTLR {sctlr:#x}, in use {used}");
+                    kprintln!("[{tag}] SMMU: BYPASS reads back as {back:#x}; context bank {last}: CBAR {cbar:#x}, SCTLR {sctlr:#x}, in use {used}");
                     if used && !bypass_bank {
                         w(s2cr(i), back);
                         return Err("the last context bank is in use");
@@ -655,7 +674,7 @@ pub(crate) fn ipa_smmu_setup() -> Result<(), &'static str> {
         };
         w(s2cr(i), value);
         w(smr(i), SMR_VALID | sid);
-        kprintln!("[ipa] SMMU: stream {sid:#x}: entry {i}: SMR {:#x}, S2CR {:#x}", r(smr(i)), r(s2cr(i)));
+        kprintln!("[{tag}] SMMU: stream {sid:#x}: entry {i}: SMR {:#x}, S2CR {:#x}", r(smr(i)), r(s2cr(i)));
     }
     // global TLB sync (sTLBGSYNC 0x70; sTLBGSTATUS 0x74 bit 0 while active)
     w(SMMU + 0x70, 0);
@@ -811,6 +830,14 @@ pub const OBJ_IPA_DMA: u16 = PLATFORM_EXT_FIRST + 50;
 pub const OBJ_WLAN_MSA: u16 = PLATFORM_EXT_FIRST + 51;
 pub const WLAN_MSA_PA: usize = 0x8DF0_0000;
 pub const WLAN_MSA_BYTES: usize = 0x10_0000;
+/// The WLAN block's copy engines (FAJITA_WLAN builds, modem task only, for now): CE 0..11 and their wrapper (`membase` 0x1880_0000 of the wifi node + 0x24_0000, 13 pages), the
+/// shadow write-index registers (+ 0x3_2000, one page), and DMA memory for the rings and buffers (kernel-owned, contiguous, zeroed, write-combining, as the IPA's).
+pub const OBJ_WLAN_CE: u16 = PLATFORM_EXT_FIRST + 52;
+pub const OBJ_WLAN_SHADOW: u16 = PLATFORM_EXT_FIRST + 53;
+pub const OBJ_WLAN_DMA: u16 = PLATFORM_EXT_FIRST + 54;
+pub const WLAN_MEMBASE: usize = 0x1880_0000;
+pub const WLAN_DMA_PAGES: usize = 64;
+static WLAN_DMA_UP: AtomicBool = AtomicBool::new(false);
 pub const IPA_DMA_PAGES: usize = 64;
 /// The storage controller task's windows (role 27, `FAJITA_UFS`): the clock controller's UFS page (0x77: the UFS clocks' and power domain's status words), the host controller (3 pages at
 /// 0x01D8_4000) and its PHY (one page at 0x01D8_7000). Read-only recon first: the boot loader has the controller running when it hands over, and a read of a gated block hangs the bus.
@@ -1037,6 +1064,11 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
             }
             if option_env!("FAJITA_WLAN").is_some() {
                 grant(23, Kind::Memory, OBJ_WLAN_MSA, R_MAP | R_WRITE | R_INFO); // the WLAN firmware's memory (given away, never mapped)
+                grant(24, Kind::Memory, OBJ_WLAN_CE, R_MAP | R_WRITE | R_INFO); // the copy engines' registers
+                grant(25, Kind::Memory, OBJ_WLAN_SHADOW, R_MAP | R_WRITE | R_INFO); // their shadow write indexes
+                if WLAN_DMA_UP.load(Relaxed) {
+                    grant(26, Kind::Memory, OBJ_WLAN_DMA, R_MAP | R_WRITE | R_INFO); // the rings and buffers
+                }
             }
         }
     }
@@ -1161,6 +1193,18 @@ pub fn probe_devices() {
         set(OBJ_MSS_QMP, ObjKind::Mmio, 0x0C30_0000, 1, 0);
         if option_env!("FAJITA_WLAN").is_some() {
             set(OBJ_WLAN_MSA, ObjKind::Mmio, WLAN_MSA_PA, WLAN_MSA_BYTES / 4096, 0);
+            set(OBJ_WLAN_CE, ObjKind::Mmio, WLAN_MEMBASE + 0x24_0000, 13, 0);
+            set(OBJ_WLAN_SHADOW, ObjKind::Mmio, WLAN_MEMBASE + 0x3_2000, 1, 0);
+            match mem::alloc_contig(WLAN_DMA_PAGES, mem::OWNER_KERNEL) {
+                Some(pa) => {
+                    // SAFETY: kernel-owned memory just allocated, in the direct map; zeroed and written back so the chip and the uncached mapping read zeros.
+                    unsafe { core::ptr::write_bytes(crate::frame::phys::va(pa) as *mut u8, 0, WLAN_DMA_PAGES * mem::PAGE) };
+                    crate::cache::clean(pa, WLAN_DMA_PAGES * mem::PAGE);
+                    set(OBJ_WLAN_DMA, ObjKind::Dma, pa, WLAN_DMA_PAGES, crate::obj::AUX_WRITE_COMBINE);
+                    WLAN_DMA_UP.store(true, Relaxed);
+                }
+                None => kprintln!("[wlan] no contiguous memory for the copy engines' rings"),
+            }
         }
         if option_env!("FAJITA_IPA_START").is_some() {
             set(OBJ_IPA_REGS, ObjKind::Mmio, IPA_REGS_PA, 9, 0);
