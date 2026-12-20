@@ -21,9 +21,11 @@ const SVC_PIN_CAM1: [u64; 5] = [6, 7, 8, 9, 10];
 const SVC_CSID0: u64 = 11;
 const SVC_CSIPHY0: u64 = 12;
 const SVC_VFE0: u64 = 13;
+const SVC_CSIPHY_N: u64 = 16; // CSI PHYs 1..3 at slots 16..18 (slot 15 is every task's console)
 const CSID0_VA: usize = 0x8028_0000;
 const CSIPHY0_VA: usize = 0x8029_0000;
 const VFE0_VA: usize = 0x802A_0000; // 4 pages
+const CSIPHY_N_VA: usize = 0x802F_0000; // CSI PHYs 1..3, one page each, 0x10000 apart
 const CAMCC_VA: usize = 0xB240_0000; // 16 pages: a big handle
 const PINS_CAME_VA: usize = 0xB250_0000; // 21 pages: a big handle
 const GCC_G0B_VA: usize = 0x8020_0000;
@@ -64,6 +66,8 @@ struct Cam {
     /// The first receive chain: CSID 0, CSI PHY 0, VFE 0.
     csid0: usize,
     csiphy0: usize,
+    /// CSI PHYs 1..3.
+    csiphy_n: [usize; 3],
     vfe0: usize,
 }
 
@@ -514,7 +518,11 @@ impl Cam {
 
     /// CSI PHY 0 for two data lanes (`csiphy_lanes_enable`, gen2 lane table, settle count from the 408 MHz link and the 240 MHz timer clock).
     fn csiphy0_on(&self, settle_override: Option<u32>) {
-        let p = self.csiphy0;
+        self.csiphy_on(self.csiphy0, settle_override);
+    }
+
+    /// The same for any CSI PHY window.
+    fn csiphy_on(&self, p: usize, settle_override: Option<u32>) {
         let ctl = |n: usize| CSIPHY_COMMON + 4 * n;
         // t_hs_settle = 85 ns + 6 UI (UI = half the bit period); settle = t_hs_settle / timer period - 6
         let ui = 1_000_000_000_000u64 / 408_000_000 / 2;
@@ -575,6 +583,58 @@ impl Cam {
         wr(c, csid_rdi_cfg0(0) + 8, 0);
         wr(c, csid_rdi_cfg0(0), cfg | 1 << 31);
         wr(c, csid_rdi_cfg0(0) + 8, 1); // resume at a frame boundary
+    }
+
+    /// Which CSI PHY is the sensor on? Each PHY in turn: its clocks, its lanes, the CSID reading it (select n and n + 1), the sensor streaming.
+    fn camera_phy_search(&self) {
+        let s = &CAM_SENSORS[0];
+        if self.csid0 == 0 || !self.power_ok(s) || self.csiphy_n.contains(&0) {
+            println!("[camerad] phys: windows missing");
+            return;
+        }
+        println!("[camerad] phys: PHY supplies on: {:?}", ask(SLOT_POWERD, OP_CAMERA_RAIL, 2));
+        // PHY n's clock and timer clock (camcc: csiphyN at 0x5020 + 0x24 N, csiNphytimer 0x501C + 0x24 N, its RCG 0x5004 + 0x24 N)
+        for n in 1..4usize {
+            let rcg = 0x5004 + 0x24 * n;
+            let ok = self.rcg_set(rcg, 1, 3, None);
+            let a = self.branch(self.camcc, 0x501C + 0x24 * n, false);
+            let b = self.branch(self.camcc, 0x5020 + 0x24 * n, false);
+            println!("[camerad] phys: PHY {n} clocks: timer source {ok}, timer {a}, phy {b}");
+        }
+        self.camera_sensor_on(s, true);
+        if self.sensor_read16(s, 0x0016) == Some(0x0519) {
+            self.csid0_on();
+            let mut bad = self.sensor_table(s, IMX519_COMMON) + self.sensor_table(s, IMX519_1280X720);
+            bad += self.sensor_write(s, 0x0114, 3) as usize ^ 1;
+            println!("[camerad] phys: {bad} sensor registers were not acknowledged");
+            for n in 0..4usize {
+                let base = if n == 0 { self.csiphy0 } else { self.csiphy_n[n - 1] };
+                self.csiphy_on(base, None);
+            }
+            let _ = self.sensor_write(s, 0x0600, 2);
+            let _ = self.sensor_write(s, 0x0100, 1);
+            let assign = 0x3210u32;
+            for n in 0..4u32 {
+                for sel in [n, n + 1] {
+                    wr(self.csid0, CSID_RX_CFG0, 3 | assign << 4 | sel << 20);
+                    let (mut r1, mut r2) = (0u32, 0u32);
+                    for _ in 0..8 {
+                        sleep_us(5_000);
+                        let (a, b) = (rd(self.csid0, CSID_RX_IRQ_STATUS), rd(self.csid0, 0x40));
+                        wr(self.csid0, CSID_RX_IRQ_CLEAR, a);
+                        wr(self.csid0, 0x48, b);
+                        wr(self.csid0, CSID_IRQ_CMD, 1);
+                        r1 |= a;
+                        r2 |= b;
+                    }
+                    println!("[camerad] phys: PHY {n}, CSID select {sel}: RX {r1:#x} RDI {r2:#x}");
+                }
+            }
+            let _ = self.sensor_write(s, 0x0100, 0);
+            wr(self.csid0, csid_rdi_cfg0(0), 0);
+        }
+        self.camera_sensor_off(s);
+        let _ = ask(SLOT_POWERD, OP_CAMERA_RAIL, 3);
     }
 
     /// The CSID's own test pattern generator (no PHY, no sensor): does the receiver, its clocks and its status registers work at all?
@@ -640,29 +700,26 @@ impl Cam {
             let _ = self.sensor_write(s, 0x0600, 2); // test pattern: colour bars
             let _ = self.sensor_write(s, 0x0100, 1); // stream on
             let (mut rx, mut rdi, mut top) = (0u32, 0u32, 0u32);
-            // sweep which PHY lanes the receiver reads (the board may wire the sensor's lanes to other PHY lanes)
-            for first in 0..4u32 {
-                for second in 0..4u32 {
-                    if first == second {
-                        continue;
-                    }
-                    wr(self.csid0, CSID_RX_CFG0, (LINK_LANES - 1) | (first | second << 4 | 2 << 8 | 3 << 12) << 4);
-                    let (mut r1, mut r2) = (0u32, 0u32);
-                    for _ in 0..8 {
-                        sleep_us(5_000);
-                        let (a, b, t) = (rd(self.csid0, CSID_RX_IRQ_STATUS), rd(self.csid0, 0x40), rd(self.csid0, CSID_TOP_IRQ_STATUS));
-                        wr(self.csid0, CSID_RX_IRQ_CLEAR, a);
-                        wr(self.csid0, 0x48, b);
-                        wr(self.csid0, CSID_TOP_IRQ_CLEAR, t);
-                        wr(self.csid0, CSID_IRQ_CMD, 1);
-                        r1 |= a;
-                        r2 |= b;
-                        top |= t;
-                    }
-                    println!("[camerad] link: sweep lanes {first},{second}: RX {r1:#x} RDI {r2:#x}");
-                    rx |= r1;
-                    rdi |= r2;
+            // sweep the settle count while watching the PHY's own status (cleared as Linux's `csiphy_isr` does, then read again 20 ms later)
+            for settle in (0..64u32).step_by(2) {
+                self.csiphy0_on(Some(settle));
+                for i in 0..11 {
+                    wr(self.csiphy0, CSIPHY_COMMON + 4 * (22 + i), rd(self.csiphy0, CSIPHY_COMMON + 0xB0 + 4 * i));
                 }
+                wr(self.csiphy0, CSIPHY_COMMON + 4 * 10, 1);
+                wr(self.csiphy0, CSIPHY_COMMON + 4 * 10, 0);
+                for i in 22..33 {
+                    wr(self.csiphy0, CSIPHY_COMMON + 4 * i, 0);
+                }
+                sleep_us(20_000);
+                let st = phy_status(self);
+                let (a, b) = (rd(self.csid0, CSID_RX_IRQ_STATUS), rd(self.csid0, 0x40));
+                wr(self.csid0, CSID_RX_IRQ_CLEAR, a);
+                wr(self.csid0, 0x48, b);
+                wr(self.csid0, CSID_IRQ_CMD, 1);
+                println!("[camerad] link: settle {settle}: PHY {st:x?} CSID RX {a:#x} RDI {b:#x}");
+                rx |= a;
+                rdi |= b;
             }
             println!("[camerad] link: PHY readback ctl5 {:#x} ctl6 {:#x} ctl7 {:#x} 0x410 {:#x} 0x438 {:#x} 0x604 {:#x} 0x700 {:#x} 0x704 {:#x} version {:#x}", rd(self.csiphy0, CSIPHY_COMMON + 20), rd(self.csiphy0, CSIPHY_COMMON + 24), rd(self.csiphy0, CSIPHY_COMMON + 28), rd(self.csiphy0, 0x410), rd(self.csiphy0, 0x438), rd(self.csiphy0, 0x604), rd(self.csiphy0, 0x700), rd(self.csiphy0, 0x704), rd(self.csiphy0, 0));
             let mut ph = [0u32; 11];
@@ -696,6 +753,7 @@ pub fn camerad() -> ! {
         pin_cam1: core::array::from_fn(|i| map(SVC_PIN_CAM1[i], PIN_CAM1_VA + 0x10000 * i)),
         csid0: map(SVC_CSID0, CSID0_VA),
         csiphy0: map(SVC_CSIPHY0, CSIPHY0_VA),
+        csiphy_n: [map(SVC_CSIPHY_N, CSIPHY_N_VA), map(SVC_CSIPHY_N + 1, CSIPHY_N_VA + 0x1_0000), map(SVC_CSIPHY_N + 2, CSIPHY_N_VA + 0x2_0000)],
         vfe0: map(SVC_VFE0, VFE0_VA),
     };
     // (debug builds only; see the module comment)
@@ -707,6 +765,15 @@ pub fn camerad() -> ! {
         if matches!(mode, "csi") {
             c.camera_cci();
             c.camera_csi(false);
+        }
+        if mode == "phys" {
+            sleep_us(8_000_000); // let the host open the log port first
+            c.camera_cci();
+            c.camera_plls();
+            c.camera_csi(true);
+            if c.cci_init() {
+                c.camera_phy_search();
+            }
         }
         if mode == "tpg" {
             c.camera_cci();
