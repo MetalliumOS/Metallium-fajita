@@ -127,6 +127,8 @@ const SVC_CAMCC: u64 = 22;
 const SVC_GCC_G0B: u64 = 23;
 const SVC_CCI: u64 = 24;
 const SVC_PINS_CAM: u64 = 25;
+const SVC_PINS_CAME: u64 = 26;
+const PINS_CAME_VA: usize = 0xB250_0000; // 21 pages: a big handle
 const PINS_CAM_VA: usize = 0x803F_0000; // 8 pages
 const CCI_VA: usize = 0x803D_0000; // 4 pages
 const CAMCC_VA: usize = 0xB240_0000; // 16 pages: a big handle
@@ -237,6 +239,8 @@ struct Windows {
     cci: usize,
     /// GPIO 13..=20 (SOUTH tile): the sensors' master clocks and the two CCI buses.
     pins_cam: usize,
+    /// GPIO 8..=28 (EAST tile): the sensors' reset and supply enables.
+    pins_came: usize,
 }
 
 impl Windows {
@@ -315,6 +319,30 @@ impl Windows {
 
     fn le(&self, off: usize, n: usize) -> u64 {
         (0..n).fold(0, |v, i| v | (self.byte(off + i) as u64) << (8 * i))
+    }
+
+    /// Debug: print the names of the command database's regulator-like resources (those starting with `prefix`).
+    fn list(&self, prefix: &[u8]) {
+        let data = 0x90;
+        for i in 0..8usize {
+            let h = 8 + 16 * i;
+            if self.le(h, 2) == 0 {
+                break;
+            }
+            let (first, cnt) = (data + self.le(h + 2, 2) as usize, self.le(h + 6, 2) as usize);
+            for k in 0..cnt {
+                let e = first + 24 * k;
+                if e + 24 > CMD_DB_SIZE || !(0..prefix.len()).all(|j| self.byte(e + j) == prefix[j]) {
+                    continue;
+                }
+                let mut name = [0u8; 8];
+                for j in 0..8 {
+                    name[j] = self.byte(e + j);
+                }
+                let n = name.iter().position(|&c| c == 0).unwrap_or(8);
+                println!("[powerd] cmd-db: {} at {:#x}", core::str::from_utf8(&name[..n]).unwrap_or("?"), self.le(e + 16, 4));
+            }
+        }
     }
 
     /// The command database's entry for resource `name` (at most 8 characters): the offset of its 24-byte header, and the offset of its data section.
@@ -570,6 +598,181 @@ impl Windows {
     }
 }
 
+// ---- the CCI master and the main rear sensor (Linux `drivers/i2c/busses/i2c-qcom-cci.c`; `camcc-sdm845.c` mclk0: RCG 0x4004, branch 0x401c; the vendor `fajita.dtsi` for the wiring) ----
+const CCI_RESET_CMD: usize = 0x004;
+const CCI_QUEUE_START: usize = 0x008;
+const CCI_HALT_REQ: usize = 0x034;
+const CCI_IRQ_GLOBAL_CLEAR: usize = 0xC00;
+const CCI_IRQ_MASK_0: usize = 0xC04;
+const CCI_IRQ_CLEAR_0: usize = 0xC08;
+const CCI_IRQ_STATUS_0: usize = 0xC0C;
+const CAMCC_MCLK0_RCG: usize = 0x4004;
+const CAMCC_MCLK0_CBCR: usize = 0x401C;
+
+impl Windows {
+    fn cci_status_wait(&self, mask: u32) -> Option<u32> {
+        let mut st = 0;
+        let ok = spin(|| {
+            st = rd(self.cci, CCI_IRQ_STATUS_0);
+            st & mask != 0
+        });
+        wr(self.cci, CCI_IRQ_CLEAR_0, st);
+        wr(self.cci, CCI_IRQ_GLOBAL_CLEAR, 1);
+        ok.then_some(st)
+    }
+
+    /// Reset the controller and set master 0's timing for fast mode at the crystal's 19.2 MHz (the driver's table).
+    fn cci_init(&self) -> bool {
+        wr(self.cci, CCI_IRQ_MASK_0, 0x0011_1111 | 1 << 24 | 3 << 25 | 0x18000ee6 | 0x60ee6000);
+        wr(self.cci, CCI_RESET_CMD, 0x0f73f3f7);
+        if self.cci_status_wait(1 << 24).is_none() {
+            return false;
+        }
+        // thigh 20, tlow 28, tsu_sto 21, tsu_sta 21, thd_dat 13, thd_sta 18, tbuf 32, trdhld 6, tsp 3
+        wr(self.cci, 0x100, 20 << 16 | 28);
+        wr(self.cci, 0x104, 21 << 16 | 21);
+        wr(self.cci, 0x108, 13 << 16 | 18);
+        wr(self.cci, 0x10C, 32);
+        wr(self.cci, 0x110, 1 << 8 | 6 << 4 | 3);
+        true
+    }
+
+    /// One read of `len` (1..=3) bytes from 7-bit `addr` on master 0, queue 1: a NACK or an error returns None (and halts and resets master 0 as the driver does).
+    fn cci_read(&self, addr: u32, len: u32) -> Option<[u8; 4]> {
+        let q = 1usize;
+        wr(self.cci, 0x310 + 0x100 * q, 1 | (addr & 0x7F) << 4);
+        wr(self.cci, 0x310 + 0x100 * q, 10 | len << 4);
+        let cur = rd(self.cci, 0x304 + 0x100 * q);
+        wr(self.cci, 0x300 + 0x100 * q, cur);
+        wr(self.cci, CCI_QUEUE_START, 1 << q);
+        let st = self.cci_status_wait(1 << 0 | 1 << 8 | 0x18000ee6)?;
+        if st & 0x18000ee6 != 0 {
+            wr(self.cci, CCI_HALT_REQ, 1);
+            let _ = self.cci_status_wait(1 << 25);
+            wr(self.cci, CCI_RESET_CMD, 0x3f1);
+            let _ = self.cci_status_wait(1 << 24);
+            return None;
+        }
+        let words = rd(self.cci, 0x11C);
+        let mut out = [0u8; 4];
+        let mut idx = 0;
+        let mut first = true;
+        for _ in 0..words {
+            let v = rd(self.cci, 0x118);
+            for i in 0..4 {
+                if first {
+                    first = false;
+                    continue;
+                }
+                if idx < 4 && idx < len as usize {
+                    out[idx] = (v >> (i * 8)) as u8;
+                    idx += 1;
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// One write of `data` (up to 8 bytes) to 7-bit `addr` on master 0, queue 0: true when acknowledged.
+    fn cci_write(&self, addr: u32, data: &[u8]) -> bool {
+        let mut load = [0u8; 12];
+        load[0] = 9 | (data.len() as u8) << 4;
+        load[1..1 + data.len()].copy_from_slice(data);
+        wr(self.cci, 0x310, 1 | (addr & 0x7F) << 4);
+        for c in load[..1 + data.len()].chunks(4) {
+            let mut w = [0u8; 4];
+            w[..c.len()].copy_from_slice(c);
+            wr(self.cci, 0x310, u32::from_le_bytes(w));
+        }
+        wr(self.cci, 0x310, 8 | 1 << 8);
+        let cur = rd(self.cci, 0x304);
+        wr(self.cci, 0x300, cur);
+        wr(self.cci, CCI_QUEUE_START, 1);
+        match self.cci_status_wait(1 << 4 | 0x18000ee6) {
+            Some(st) if st & 0x18000ee6 == 0 => true,
+            _ => {
+                wr(self.cci, CCI_HALT_REQ, 1);
+                let _ = self.cci_status_wait(1 << 25);
+                wr(self.cci, CCI_RESET_CMD, 0x3f1);
+                let _ = self.cci_status_wait(1 << 24);
+                false
+            }
+        }
+    }
+
+    /// EAST-tile GPIO `n` (8..=28) as an output at `level`.
+    fn cam_gpio(&self, n: usize, level: bool) {
+        let o = 0x1000 * (n - 8);
+        wr(self.pins_came, o + 4, (level as u32) << 1);
+        wr(self.pins_came, o, 1 << 9);
+    }
+
+    /// Power the main rear sensor as the vendor tree wires it (I/O rail LVS1, analogue enable GPIO 27, digital enable GPIO 8, 19.2 MHz master clock 0 on GPIO 13, reset GPIO 28 released
+    /// last), read the model id of whatever answers on master 0, and switch everything off again. The BOB rail is the system's and stays as it is.
+    fn camera_sensor0(&self) {
+        if self.pins_came == 0 || self.pins_cam == 0 || self.cci == 0 {
+            println!("[powerd] sensor: windows missing");
+            return;
+        }
+        let Some(lvs) = self.address(b"vsa1") else {
+            println!("[powerd] sensor: no \"vsa1\" in the command database");
+            for p in [&b"lvs"[..], b"bob", b"smp", b"ldob", b"ldoc"] {
+                self.list(p);
+            }
+            return;
+        };
+        if !self.cci_init() {
+            println!("[powerd] sensor: the CCI did not reset");
+            return;
+        }
+        println!("[powerd] sensor: CCI reset, master 0 timing set");
+        // master clock 0: crystal through the RCG, branch on, pin 13 to cam_mclk
+        wr(self.camcc, CAMCC_MCLK0_RCG + 4, 0);
+        wr(self.camcc, CAMCC_MCLK0_RCG, rd(self.camcc, CAMCC_MCLK0_RCG) | 1);
+        let upd = spin(|| rd(self.camcc, CAMCC_MCLK0_RCG) & 1 == 0);
+        let mclk = upd && self.branch(self.camcc, CAMCC_MCLK0_CBCR, false);
+        println!("[powerd] sensor: master clock 0 {} (CBCR {:#x})", if mclk { "on" } else { "did not start" }, rd(self.camcc, CAMCC_MCLK0_CBCR));
+        // outputs low first, then the rails in order
+        for n in [28, 27, 8] {
+            self.cam_gpio(n, false);
+        }
+        let r = self.rpmh_write(&[(lvs, 1800), (lvs + 4, 1)]);
+        println!("[powerd] sensor: LVS1 (resource vsa1) at {lvs:#x}: 1800 mV, on: {r:?}");
+        sleep_us(2_000);
+        self.cam_gpio(27, true);
+        sleep_us(2_000);
+        self.cam_gpio(8, true);
+        sleep_us(2_000);
+        wr(self.pins_cam, 0, 1 << 2); // GPIO 13: cam_mclk, no pull, 2 mA
+        sleep_us(2_000);
+        self.cam_gpio(28, true);
+        sleep_us(10_000);
+        let mut found = 0;
+        for addr in 0x08..=0x77u32 {
+            if let Some(b) = self.cci_read(addr, 1) {
+                found += 1;
+                println!("[powerd] sensor: master 0 address {addr:#x} answers a read ({:#x})", b[0]);
+                // a Sony sensor's model id is at register 0x0016 (16-bit register address, big-endian value)
+                if self.cci_write(addr, &[0x00, 0x16]) {
+                    if let Some(id) = self.cci_read(addr, 2) {
+                        println!("[powerd] sensor: address {addr:#x} register 0x0016 = {:#x}", u16::from_be_bytes([id[0], id[1]]));
+                    }
+                }
+            }
+        }
+        println!("[powerd] sensor: scan done, {found} answered");
+        // everything off again, in reverse
+        self.cam_gpio(28, false);
+        wr(self.pins_cam, 0, 1 << 2 | 1); // GPIO 13: pull-down
+        self.cam_gpio(8, false);
+        self.cam_gpio(27, false);
+        let r = self.rpmh_write(&[(lvs + 4, 0)]);
+        let _ = rd(self.camcc, CAMCC_MCLK0_CBCR);
+        wr(self.camcc, CAMCC_MCLK0_CBCR, rd(self.camcc, CAMCC_MCLK0_CBCR) & !CBCR_ENABLE);
+        println!("[powerd] sensor: off ({r:?})");
+    }
+}
+
 // ---- the PMIC arbiter (Linux `drivers/spmi/spmi-pmic-arb.c`, v5: a channel's command register at +0, status at +8, write data at +0x10; command = opcode << 27 | register << 4 |
 // (bytes - 1), opcode 0 is "extended write long"; status bit 0 done, bits 3:1 failure) ----
 const PMIC_CMD: usize = 0x00;
@@ -741,12 +944,15 @@ pub fn powerd() -> ! {
     }
     // the PMIC arbiter's write channel of the haptics (optional: a kernel that found none grants nothing, and there is no vibration)
     let pmic = if cap_info(SVC_PMIC).0 >= 0 && mem_map(SVC_PMIC, PMIC_VA, true) == 0 { va(PMIC_VA) } else { 0 };
-    let w = Windows { gcc_se4: va(GCC_SE4_VA), gcc_qup1: va(GCC_QUP1_VA), vote: va(GCC_VOTE_VA), north: va(PINS_NORTH_VA), i2c: va(PINS_I2C_VA), pin99: va(PIN_99_VA), pin125: va(PIN_125_VA), rpmh: va(RPMH_VA), cmddb: va(CMDDB_VA), pin88: va(PIN_88_VA), g44: va(GCC_G44_VA), g52: va(GCC_G52_VA), g71: va(GCC_G71_VA), g8c: va(GCC_G8C_VA), gpucc: va(GPUCC_VA), pmic, g8a: if cap_info(SVC_GCC_G8A).0 >= 0 && mem_map(SVC_GCC_G8A, GCC_G8A_VA, true) == 0 { va(GCC_G8A_VA) } else { 0 }, g34: if cap_info(SVC_GCC_G34).0 >= 0 && mem_map(SVC_GCC_G34, GCC_G34_VA, true) == 0 { va(GCC_G34_VA) } else { 0 }, g38: if cap_info(SVC_GCC_G38).0 >= 0 && mem_map(SVC_GCC_G38, GCC_G38_VA, true) == 0 { va(GCC_G38_VA) } else { 0 }, camcc: if cap_info(SVC_CAMCC).0 >= 0 && mem_map(SVC_CAMCC, CAMCC_VA, true) == 0 { va(CAMCC_VA) } else { 0 }, g0b: if cap_info(SVC_GCC_G0B).0 >= 0 && mem_map(SVC_GCC_G0B, GCC_G0B_VA, true) == 0 { va(GCC_G0B_VA) } else { 0 }, cci: if cap_info(SVC_CCI).0 >= 0 && mem_map(SVC_CCI, CCI_VA, true) == 0 { va(CCI_VA) } else { 0 }, pins_cam: if cap_info(SVC_PINS_CAM).0 >= 0 && mem_map(SVC_PINS_CAM, PINS_CAM_VA, true) == 0 { va(PINS_CAM_VA) } else { 0 } };
+    let w = Windows { gcc_se4: va(GCC_SE4_VA), gcc_qup1: va(GCC_QUP1_VA), vote: va(GCC_VOTE_VA), north: va(PINS_NORTH_VA), i2c: va(PINS_I2C_VA), pin99: va(PIN_99_VA), pin125: va(PIN_125_VA), rpmh: va(RPMH_VA), cmddb: va(CMDDB_VA), pin88: va(PIN_88_VA), g44: va(GCC_G44_VA), g52: va(GCC_G52_VA), g71: va(GCC_G71_VA), g8c: va(GCC_G8C_VA), gpucc: va(GPUCC_VA), pmic, g8a: if cap_info(SVC_GCC_G8A).0 >= 0 && mem_map(SVC_GCC_G8A, GCC_G8A_VA, true) == 0 { va(GCC_G8A_VA) } else { 0 }, g34: if cap_info(SVC_GCC_G34).0 >= 0 && mem_map(SVC_GCC_G34, GCC_G34_VA, true) == 0 { va(GCC_G34_VA) } else { 0 }, g38: if cap_info(SVC_GCC_G38).0 >= 0 && mem_map(SVC_GCC_G38, GCC_G38_VA, true) == 0 { va(GCC_G38_VA) } else { 0 }, camcc: if cap_info(SVC_CAMCC).0 >= 0 && mem_map(SVC_CAMCC, CAMCC_VA, true) == 0 { va(CAMCC_VA) } else { 0 }, g0b: if cap_info(SVC_GCC_G0B).0 >= 0 && mem_map(SVC_GCC_G0B, GCC_G0B_VA, true) == 0 { va(GCC_G0B_VA) } else { 0 }, cci: if cap_info(SVC_CCI).0 >= 0 && mem_map(SVC_CCI, CCI_VA, true) == 0 { va(CCI_VA) } else { 0 }, pins_cam: if cap_info(SVC_PINS_CAM).0 >= 0 && mem_map(SVC_PINS_CAM, PINS_CAM_VA, true) == 0 { va(PINS_CAM_VA) } else { 0 }, pins_came: if cap_info(SVC_PINS_CAME).0 >= 0 && mem_map(SVC_PINS_CAME, PINS_CAME_VA, true) == 0 { va(PINS_CAME_VA) } else { 0 } };
     // (debug builds: FAJITA_CAMERA_PROBE=1 switches the camera's GCC branches on and reads the camera clock controller, once)
     if option_env!("FAJITA_CAMERA_PROBE").is_some() {
         w.camera_probe();
-        if option_env!("FAJITA_CAMERA_PROBE") == Some("cci") {
+        if matches!(option_env!("FAJITA_CAMERA_PROBE"), Some("cci" | "sensor")) {
             w.camera_cci();
+        }
+        if option_env!("FAJITA_CAMERA_PROBE") == Some("sensor") {
+            w.camera_sensor0();
         }
     }
     // (debug builds: FAJITA_MODEM_POWER_TEST=1 turns the modem's clocks and rails on for a second and off again, and logs what the clock branches report)
