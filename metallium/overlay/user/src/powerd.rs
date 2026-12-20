@@ -123,6 +123,10 @@ const SVC_PMIC: u64 = 17;
 const SVC_GCC_G8A: u64 = 18;
 const SVC_GCC_G34: u64 = 19;
 const SVC_GCC_G38: u64 = 20;
+const SVC_CAMCC: u64 = 22;
+const SVC_GCC_G0B: u64 = 23;
+const CAMCC_VA: usize = 0xB240_0000; // 16 pages: a big handle
+const GCC_G0B_VA: usize = 0x803B_0000;
 const GCC_G8A_VA: usize = 0x8035_0000;
 const GCC_G34_VA: usize = 0x8037_0000;
 const GCC_G38_VA: usize = 0x8039_0000;
@@ -223,6 +227,9 @@ struct Windows {
     g8a: usize,
     g34: usize,
     g38: usize,
+    /// The camera's windows: the clock controller and GCC's camera page (0: the kernel gave none).
+    camcc: usize,
+    g0b: usize,
 }
 
 impl Windows {
@@ -481,6 +488,29 @@ impl Windows {
     }
 }
 
+// ---- the camera's clock side (Linux `gcc-sdm845.c`: gcc_camera_ahb 0xB008, gcc_camera_axi 0xB020 (voted), gcc_camera_xo 0xB02C; `camcc-sdm845.c`: titan_top GDSC 0xB134, IFE0 0x9004,
+// IFE1 0xA004, PLL0 at 0x0 (Fabia)) ----
+const CAMCC_TITAN_GDSCR: usize = 0xB134;
+const CAMCC_IFE0_GDSCR: usize = 0x9004;
+const CAMCC_IFE1_GDSCR: usize = 0xA004;
+
+impl Windows {
+    /// Read-only look at the camera clock controller: the three GCC branches it needs, then a few of its registers (nothing in camcc is written).
+    fn camera_probe(&self) {
+        if self.camcc == 0 || self.g0b == 0 {
+            println!("[powerd] camera probe: no windows");
+            return;
+        }
+        for (off, voted) in [(0x008, false), (0x02C, false), (0x020, true)] {
+            let ok = self.branch(self.g0b, off, voted);
+            println!("[powerd] camera: GCC branch {:#x} {} (CBCR {:#x})", 0xB000 + off, if ok { "on" } else { "did not start" }, rd(self.g0b, off));
+        }
+        for (name, off) in [("PLL0 mode", 0x0), ("titan_top GDSCR", CAMCC_TITAN_GDSCR), ("IFE0 GDSCR", CAMCC_IFE0_GDSCR), ("IFE1 GDSCR", CAMCC_IFE1_GDSCR)] {
+            println!("[powerd] camera: camcc {name} = {:#x}", rd(self.camcc, off));
+        }
+    }
+}
+
 // ---- the PMIC arbiter (Linux `drivers/spmi/spmi-pmic-arb.c`, v5: a channel's command register at +0, status at +8, write data at +0x10; command = opcode << 27 | register << 4 |
 // (bytes - 1), opcode 0 is "extended write long"; status bit 0 done, bits 3:1 failure) ----
 const PMIC_CMD: usize = 0x00;
@@ -652,7 +682,11 @@ pub fn powerd() -> ! {
     }
     // the PMIC arbiter's write channel of the haptics (optional: a kernel that found none grants nothing, and there is no vibration)
     let pmic = if cap_info(SVC_PMIC).0 >= 0 && mem_map(SVC_PMIC, PMIC_VA, true) == 0 { va(PMIC_VA) } else { 0 };
-    let w = Windows { gcc_se4: va(GCC_SE4_VA), gcc_qup1: va(GCC_QUP1_VA), vote: va(GCC_VOTE_VA), north: va(PINS_NORTH_VA), i2c: va(PINS_I2C_VA), pin99: va(PIN_99_VA), pin125: va(PIN_125_VA), rpmh: va(RPMH_VA), cmddb: va(CMDDB_VA), pin88: va(PIN_88_VA), g44: va(GCC_G44_VA), g52: va(GCC_G52_VA), g71: va(GCC_G71_VA), g8c: va(GCC_G8C_VA), gpucc: va(GPUCC_VA), pmic, g8a: if cap_info(SVC_GCC_G8A).0 >= 0 && mem_map(SVC_GCC_G8A, GCC_G8A_VA, true) == 0 { va(GCC_G8A_VA) } else { 0 }, g34: if cap_info(SVC_GCC_G34).0 >= 0 && mem_map(SVC_GCC_G34, GCC_G34_VA, true) == 0 { va(GCC_G34_VA) } else { 0 }, g38: if cap_info(SVC_GCC_G38).0 >= 0 && mem_map(SVC_GCC_G38, GCC_G38_VA, true) == 0 { va(GCC_G38_VA) } else { 0 } };
+    let w = Windows { gcc_se4: va(GCC_SE4_VA), gcc_qup1: va(GCC_QUP1_VA), vote: va(GCC_VOTE_VA), north: va(PINS_NORTH_VA), i2c: va(PINS_I2C_VA), pin99: va(PIN_99_VA), pin125: va(PIN_125_VA), rpmh: va(RPMH_VA), cmddb: va(CMDDB_VA), pin88: va(PIN_88_VA), g44: va(GCC_G44_VA), g52: va(GCC_G52_VA), g71: va(GCC_G71_VA), g8c: va(GCC_G8C_VA), gpucc: va(GPUCC_VA), pmic, g8a: if cap_info(SVC_GCC_G8A).0 >= 0 && mem_map(SVC_GCC_G8A, GCC_G8A_VA, true) == 0 { va(GCC_G8A_VA) } else { 0 }, g34: if cap_info(SVC_GCC_G34).0 >= 0 && mem_map(SVC_GCC_G34, GCC_G34_VA, true) == 0 { va(GCC_G34_VA) } else { 0 }, g38: if cap_info(SVC_GCC_G38).0 >= 0 && mem_map(SVC_GCC_G38, GCC_G38_VA, true) == 0 { va(GCC_G38_VA) } else { 0 }, camcc: if cap_info(SVC_CAMCC).0 >= 0 && mem_map(SVC_CAMCC, CAMCC_VA, true) == 0 { va(CAMCC_VA) } else { 0 }, g0b: if cap_info(SVC_GCC_G0B).0 >= 0 && mem_map(SVC_GCC_G0B, GCC_G0B_VA, true) == 0 { va(GCC_G0B_VA) } else { 0 } };
+    // (debug builds: FAJITA_CAMERA_PROBE=1 switches the camera's GCC branches on and reads the camera clock controller, once)
+    if option_env!("FAJITA_CAMERA_PROBE").is_some() {
+        w.camera_probe();
+    }
     // (debug builds: FAJITA_MODEM_POWER_TEST=1 turns the modem's clocks and rails on for a second and off again, and logs what the clock branches report)
     if option_env!("FAJITA_MODEM_POWER_TEST").is_some() {
         println!("[powerd] modem power test: {:?}", w.modem_power(true));
