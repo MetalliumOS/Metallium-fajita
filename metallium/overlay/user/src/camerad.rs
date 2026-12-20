@@ -493,6 +493,9 @@ const fn csid_rdi_cfg0(n: usize) -> usize {
     0x300 + 0x100 * n
 }
 
+/// Data lanes of the link test (build with `FAJITA_CAMERA_LANES=4`; the default is 2).
+const LINK_LANES: u32 = if option_env!("FAJITA_CAMERA_LANES").is_some() { 4 } else { 2 };
+
 impl Cam {
     fn sensor_write(&self, s: &CamSensor, reg: u16, val: u8) -> bool {
         self.cci_write(s.master, s.addr, &[(reg >> 8) as u8, reg as u8, val])
@@ -519,7 +522,11 @@ impl Cam {
         // t_hs_settle = 85 ns + 6 UI (UI = half the bit period); settle = t_hs_settle / timer period - 6
         let ui = 1_000_000_000_000u64 / 408_000_000 / 2;
         let settle = ((85_000 + 6 * ui) / (1_000_000_000_000u64 / 240_000_000) - 6) as u32;
-        wr(p, ctl(5), 1 << 7 | 1 << 0 | 1 << 2); // clock enable, data lanes 0 and 1 (bit 2 x lane)
+        let mut lanes = 1 << 7; // clock enable, then data lane n at bit 2 n
+        for n in 0..LINK_LANES {
+            lanes |= 1 << (2 * n);
+        }
+        wr(p, ctl(5), lanes);
         wr(p, ctl(6), 1);
         wr(p, ctl(7), 2);
         wr(p, ctl(0), 0);
@@ -533,7 +540,7 @@ impl Cam {
         for i in 11..22 {
             wr(p, ctl(i), 0); // all interrupts off
         }
-        println!("[camerad] link: CSI PHY 0 lanes on, settle count {settle}");
+        println!("[camerad] link: CSI PHY 0 lanes on ({LINK_LANES} lanes), settle count {settle}");
     }
 
     /// CSID 0 (`csid_reset`, `__csid_configure_rx`, `__csid_configure_rdi_stream`): two lanes from PHY 0, RDI 0 taking RAW10 (data type 0x2B) of virtual channel 0, payload only.
@@ -548,7 +555,8 @@ impl Cam {
         wr(c, CSID_TOP_IRQ_CLEAR, 1);
         wr(c, CSID_IRQ_CMD, 1);
         println!("[camerad] link: CSID 0 reset {}", if done { "done" } else { "did not finish" });
-        wr(c, CSID_RX_CFG0, 1 | 0x10 << 4); // two active lanes, lane assignment 0 then 1, PHY 0, D-PHY
+        let assign = if LINK_LANES == 4 { 0x3210 } else { 0x10 };
+        wr(c, CSID_RX_CFG0, (LINK_LANES - 1) | assign << 4); // active lanes, lane assignment, PHY 0, D-PHY
         wr(c, CSID_RX_CFG1, 1 << 0 | 1 << 6); // ECC correction, MISR
         wr(c, CSID_RX_IRQ_MASK, 0xFFFF_FFFF);
         wr(c, 0x44, 0xFFFF_FFFF); // RDI 0's interrupt mask
@@ -570,13 +578,17 @@ impl Cam {
             println!("[camerad] link: windows missing");
             return;
         }
+        println!("[camerad] link: PHY supplies on: {:?}", ask(SLOT_POWERD, OP_CAMERA_RAIL, 2));
         self.camera_sensor_on(s, true);
         let id = self.sensor_read16(s, 0x0016);
         println!("[camerad] link: sensor model id {id:x?}");
         if id == Some(0x0519) {
             self.csiphy0_on();
             self.csid0_on();
-            let bad = self.sensor_table(s, IMX519_COMMON) + self.sensor_table(s, IMX519_1280X720);
+            let mut bad = self.sensor_table(s, IMX519_COMMON) + self.sensor_table(s, IMX519_1280X720);
+            if LINK_LANES == 4 {
+                bad += self.sensor_write(s, 0x0114, 3) as usize ^ 1; // CSI_LANE_MODE: four lanes
+            }
             println!("[camerad] link: {bad} sensor registers were not acknowledged");
             let _ = self.sensor_write(s, 0x0600, 2); // test pattern: colour bars
             let _ = self.sensor_write(s, 0x0100, 1); // stream on
@@ -592,6 +604,12 @@ impl Cam {
                 rdi |= b;
                 top |= t;
             }
+            let mut ph = [0u32; 11];
+            for (i, v) in ph.iter_mut().enumerate() {
+                *v = rd(self.csiphy0, CSIPHY_COMMON + 0xB0 + 4 * i);
+            }
+            println!("[camerad] link: CSI PHY 0 status {ph:x?}");
+            println!("[camerad] link: CSID 0 cfg {:#x} {:#x} rdi cfg {:#x} ctrl {:#x}, camcc csi0 CBCRs ife_0_csid {:#x} cphy_rx {:#x} csiphy0 {:#x}", rd(self.csid0, CSID_RX_CFG0), rd(self.csid0, CSID_RX_CFG1), rd(self.csid0, csid_rdi_cfg0(0)), rd(self.csid0, csid_rdi_cfg0(0) + 8), rd(self.camcc, 0x9050), rd(self.camcc, 0x9078), rd(self.camcc, 0x5020));
             println!("[camerad] link: CSID 0 status seen while streaming: RX {rx:#x}, RDI 0 {rdi:#x}, top {top:#x}");
             let _ = self.sensor_write(s, 0x0100, 0); // stream off
             wr(self.csid0, csid_rdi_cfg0(0), 0);
@@ -599,6 +617,7 @@ impl Cam {
             wr(self.csiphy0, CSIPHY_COMMON + 4 * 6, 0);
         }
         self.camera_sensor_off(s);
+        let _ = ask(SLOT_POWERD, OP_CAMERA_RAIL, 3);
     }
 }
 

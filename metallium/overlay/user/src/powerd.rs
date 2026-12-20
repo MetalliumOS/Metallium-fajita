@@ -559,7 +559,7 @@ fn allowed(role: u64, op: u64, arg: u64) -> bool {
         (ROLE_MODEM, OP_MODEM_POWER) => arg <= 1,
         (ROLE_MODEM, OP_IPA_CLOCK) => arg <= 1,
         (ROLE_MODEM, OP_WLAN_POWER) => arg <= 1,
-        (ROLE_CAMERA, OP_CAMERA_RAIL) => arg <= 1,
+        (ROLE_CAMERA, OP_CAMERA_RAIL) => arg <= 3,
         (ROLE_INPUT, OP_PMIC_WRITE) => arg >> 8 == PPID_HAPTICS as u64,
         (ROLE_GPU, OP_LEVELS) => matches!(arg & 0xFF, LIST_GFX | LIST_CX | LIST_MX | LIST_GMXC),
         (ROLE_INPUT, OP_PIN_GROUP) => matches!(arg, GROUP_GAUGE_I2C | GROUP_TOUCH_I2C | GROUP_TOUCH_IRQ),
@@ -626,6 +626,17 @@ impl Windows {
     }
 
     /// The camera sensors' I/O rail: RPMh `vsa1`, 1800 mV (a VRM resource: voltage at +0, enable at +4), with its settling time.
+    /// The CSI PHY's supplies (mainline fajita `vdda-phy` = ldo1 at 875 mV, `vdda-pll` = ldo26 at 1200 mV): this master's vote, high power mode.
+    fn camera_phy_rails(&self, on: bool) -> Result<(), u64> {
+        for (name, mv) in [(&b"ldoa1"[..], 875), (&b"ldoa26"[..], 1200)] {
+            let a = self.address(name).ok_or(2u64)?;
+            let r = if on { self.rpmh_write(&[(a, mv), (a + 8, 7), (a + 4, 1)]) } else { self.rpmh_write(&[(a + 4, 0)]) };
+            println!("[powerd] camera: PHY supply {} at {a:#x} {}: {r:?}", core::str::from_utf8(name).unwrap_or("?"), if on { "on" } else { "vote off" });
+            r?;
+        }
+        Ok(())
+    }
+
     fn camera_rail(&self, on: bool) -> Result<(), u64> {
         let a = self.address(b"vsa1").ok_or(2u64)?;
         if on {
@@ -724,7 +735,7 @@ pub fn powerd() -> ! {
         } else if m.w[0] == OP_WLAN_POWER {
             w.wlan_power(m.w[1] == 1).map(|()| 0)
         } else if m.w[0] == OP_CAMERA_RAIL {
-            w.camera_rail(m.w[1] == 1).map(|()| 0)
+            if m.w[1] >= 2 { w.camera_phy_rails(m.w[1] == 2) } else { w.camera_rail(m.w[1] == 1) }.map(|()| 0)
         } else if m.w[0] == OP_GPU_POWER {
             w.gpu_cx().map(|()| 0)
         } else {
