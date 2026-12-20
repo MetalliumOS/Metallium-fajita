@@ -126,6 +126,8 @@ const SVC_GCC_G38: u64 = 20;
 const SVC_CAMCC: u64 = 22;
 const SVC_GCC_G0B: u64 = 23;
 const SVC_CCI: u64 = 24;
+const SVC_PINS_CAM: u64 = 25;
+const PINS_CAM_VA: usize = 0x803F_0000; // 8 pages
 const CCI_VA: usize = 0x803D_0000; // 4 pages
 const CAMCC_VA: usize = 0xB240_0000; // 16 pages: a big handle
 const GCC_G0B_VA: usize = 0x803B_0000;
@@ -233,6 +235,8 @@ struct Windows {
     camcc: usize,
     g0b: usize,
     cci: usize,
+    /// GPIO 13..=20 (SOUTH tile): the sensors' master clocks and the two CCI buses.
+    pins_cam: usize,
 }
 
 impl Windows {
@@ -521,6 +525,18 @@ const CAMCC_BRANCHES: [(&str, usize); 3] = [("camnoc_axi", 0xB124), ("soc_ahb", 
 const CCI_HW_VERSION: usize = 0x0;
 
 impl Windows {
+    /// The CCI's two buses: GPIO 17 and 18 (bus 0), 19 and 20 (bus 1), function `cci_i2c` (1), pull-up, 2 mA (`sdm845.dtsi` cci0/cci1 default states; `pinctrl-sdm845.c`).
+    fn camera_cci_pins(&self) {
+        if self.pins_cam == 0 {
+            println!("[powerd] camera: no pin window");
+            return;
+        }
+        for n in 17..=20 {
+            wr(self.pins_cam, 0x1000 * (n - 13), 1 << 2 | 3);
+        }
+        println!("[powerd] camera: CCI pins set (GPIO 17 CFG {:#x}, 20 CFG {:#x})", rd(self.pins_cam, 0x1000 * 4), rd(self.pins_cam, 0x1000 * 7));
+    }
+
     /// The camera's top power domain and the CCI's clock (from the crystal: the RCG's reset source, divider 1), then the CCI's version register.
     fn camera_cci(&self) {
         if self.cci == 0 {
@@ -549,6 +565,7 @@ impl Windows {
         println!("[powerd] camera: CCI clock {} (CBCR {:#x})", if ok { "on" } else { "did not start" }, rd(self.camcc, CAMCC_CCI_CBCR));
         if ok {
             println!("[powerd] camera: CCI hardware version {:#x}", rd(self.cci, CCI_HW_VERSION));
+            self.camera_cci_pins();
         }
     }
 }
@@ -724,7 +741,7 @@ pub fn powerd() -> ! {
     }
     // the PMIC arbiter's write channel of the haptics (optional: a kernel that found none grants nothing, and there is no vibration)
     let pmic = if cap_info(SVC_PMIC).0 >= 0 && mem_map(SVC_PMIC, PMIC_VA, true) == 0 { va(PMIC_VA) } else { 0 };
-    let w = Windows { gcc_se4: va(GCC_SE4_VA), gcc_qup1: va(GCC_QUP1_VA), vote: va(GCC_VOTE_VA), north: va(PINS_NORTH_VA), i2c: va(PINS_I2C_VA), pin99: va(PIN_99_VA), pin125: va(PIN_125_VA), rpmh: va(RPMH_VA), cmddb: va(CMDDB_VA), pin88: va(PIN_88_VA), g44: va(GCC_G44_VA), g52: va(GCC_G52_VA), g71: va(GCC_G71_VA), g8c: va(GCC_G8C_VA), gpucc: va(GPUCC_VA), pmic, g8a: if cap_info(SVC_GCC_G8A).0 >= 0 && mem_map(SVC_GCC_G8A, GCC_G8A_VA, true) == 0 { va(GCC_G8A_VA) } else { 0 }, g34: if cap_info(SVC_GCC_G34).0 >= 0 && mem_map(SVC_GCC_G34, GCC_G34_VA, true) == 0 { va(GCC_G34_VA) } else { 0 }, g38: if cap_info(SVC_GCC_G38).0 >= 0 && mem_map(SVC_GCC_G38, GCC_G38_VA, true) == 0 { va(GCC_G38_VA) } else { 0 }, camcc: if cap_info(SVC_CAMCC).0 >= 0 && mem_map(SVC_CAMCC, CAMCC_VA, true) == 0 { va(CAMCC_VA) } else { 0 }, g0b: if cap_info(SVC_GCC_G0B).0 >= 0 && mem_map(SVC_GCC_G0B, GCC_G0B_VA, true) == 0 { va(GCC_G0B_VA) } else { 0 }, cci: if cap_info(SVC_CCI).0 >= 0 && mem_map(SVC_CCI, CCI_VA, true) == 0 { va(CCI_VA) } else { 0 } };
+    let w = Windows { gcc_se4: va(GCC_SE4_VA), gcc_qup1: va(GCC_QUP1_VA), vote: va(GCC_VOTE_VA), north: va(PINS_NORTH_VA), i2c: va(PINS_I2C_VA), pin99: va(PIN_99_VA), pin125: va(PIN_125_VA), rpmh: va(RPMH_VA), cmddb: va(CMDDB_VA), pin88: va(PIN_88_VA), g44: va(GCC_G44_VA), g52: va(GCC_G52_VA), g71: va(GCC_G71_VA), g8c: va(GCC_G8C_VA), gpucc: va(GPUCC_VA), pmic, g8a: if cap_info(SVC_GCC_G8A).0 >= 0 && mem_map(SVC_GCC_G8A, GCC_G8A_VA, true) == 0 { va(GCC_G8A_VA) } else { 0 }, g34: if cap_info(SVC_GCC_G34).0 >= 0 && mem_map(SVC_GCC_G34, GCC_G34_VA, true) == 0 { va(GCC_G34_VA) } else { 0 }, g38: if cap_info(SVC_GCC_G38).0 >= 0 && mem_map(SVC_GCC_G38, GCC_G38_VA, true) == 0 { va(GCC_G38_VA) } else { 0 }, camcc: if cap_info(SVC_CAMCC).0 >= 0 && mem_map(SVC_CAMCC, CAMCC_VA, true) == 0 { va(CAMCC_VA) } else { 0 }, g0b: if cap_info(SVC_GCC_G0B).0 >= 0 && mem_map(SVC_GCC_G0B, GCC_G0B_VA, true) == 0 { va(GCC_G0B_VA) } else { 0 }, cci: if cap_info(SVC_CCI).0 >= 0 && mem_map(SVC_CCI, CCI_VA, true) == 0 { va(CCI_VA) } else { 0 }, pins_cam: if cap_info(SVC_PINS_CAM).0 >= 0 && mem_map(SVC_PINS_CAM, PINS_CAM_VA, true) == 0 { va(PINS_CAM_VA) } else { 0 } };
     // (debug builds: FAJITA_CAMERA_PROBE=1 switches the camera's GCC branches on and reads the camera clock controller, once)
     if option_env!("FAJITA_CAMERA_PROBE").is_some() {
         w.camera_probe();

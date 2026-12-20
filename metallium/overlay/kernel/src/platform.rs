@@ -966,6 +966,8 @@ pub const OBJ_PWR_CAMCC: u16 = PLATFORM_EXT_FIRST + 59;
 pub const OBJ_PWR_GCC_G0B: u16 = PLATFORM_EXT_FIRST + 60;
 /// The camera control interface (CCI, the sensors' I2C master), 4 pages at 0x0AC4_A000.
 pub const OBJ_PWR_CCI: u16 = PLATFORM_EXT_FIRST + 61;
+/// The SOUTH tile's pin registers of GPIO 13..=20 (master clocks 0..3 and the two CCI buses), 8 pages.
+pub const OBJ_PWR_PINS_CAM: u16 = PLATFORM_EXT_FIRST + 62;
 pub const OBJ_DSI_PKT: u16 = PLATFORM_EXT_FIRST + 1;
 pub const DSI0: usize = 0x0AE9_4000;
 pub const DSI_PKT_OFF: usize = 0x200_0000;
@@ -1046,6 +1048,7 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
         grant(22, Kind::Memory, OBJ_PWR_CAMCC, R_MAP | R_WRITE | R_INFO);
         grant(23, Kind::Memory, OBJ_PWR_GCC_G0B, R_MAP | R_WRITE | R_INFO);
         grant(24, Kind::Memory, OBJ_PWR_CCI, R_MAP | R_WRITE | R_INFO);
+        grant(25, Kind::Memory, OBJ_PWR_PINS_CAM, R_MAP | R_WRITE | R_INFO);
     }
     if role == 4 && option_env!("FAJITA_UFS").is_some() {
         grant(8, Kind::Memory, OBJ_UFS_GCC, R_MAP | R_WRITE | R_INFO);
@@ -1343,6 +1346,7 @@ pub fn probe_devices() {
     set(OBJ_PWR_CAMCC, ObjKind::Mmio, 0x0AD0_0000, 16, 0);
     set(OBJ_PWR_GCC_G0B, ObjKind::Mmio, 0x0010_0000 + 0x1000 * 0x0B, 1, 0);
     set(OBJ_PWR_CCI, ObjKind::Mmio, 0x0AC4_A000, 4, 0);
+    set(OBJ_PWR_PINS_CAM, ObjKind::Mmio, 0x0340_0000 + 0x0090_0000 + 0x1000 * 13, 8, 0);
     set(OBJ_UFS_GCC, ObjKind::Mmio, 0x0010_0000 + 0x77000, 1, 0);
     set(OBJ_UFS_HC, ObjKind::Mmio, 0x01D8_4000, 3, 0);
     set(OBJ_UFS_PHY, ObjKind::Mmio, 0x01D8_7000, 1, 0);
