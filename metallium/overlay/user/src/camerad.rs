@@ -697,6 +697,15 @@ impl Cam {
                 v
             };
             println!("[camerad] link: PHY status before streaming {:x?}, sensor 0x0114 {:x?} 0x0808 {:x?} 0x0136 {:x?}", phy_status(self), self.sensor_read16(s, 0x0114), self.sensor_read16(s, 0x0808), self.sensor_read16(s, 0x0136));
+            if let Some(div) = option_env!("FAJITA_CAMERA_SLOW") {
+                // slow the output PLL (0x030E/0x030F, 0x0110 in the tables) and the requested bit rate (0x0820..0x0821) by `div`
+                let div: u32 = div.parse().unwrap_or(1);
+                let (pll, rate) = (0x0110 / div, 0x0A20 / div);
+                for (r, v) in [(0x030E, (pll >> 8) as u8), (0x030F, pll as u8), (0x0820, (rate >> 8) as u8), (0x0821, rate as u8)] {
+                    let _ = self.sensor_write(s, r, v);
+                }
+                println!("[camerad] link: sensor output slowed by {div}: PLL {pll:#x}, rate {rate:#x}");
+            }
             let _ = self.sensor_write(s, 0x0600, 2); // test pattern: colour bars
             let _ = self.sensor_write(s, 0x0100, 1); // stream on
             let (mut rx, mut rdi, mut top) = (0u32, 0u32, 0u32);
