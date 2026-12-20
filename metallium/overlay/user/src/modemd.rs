@@ -1746,7 +1746,7 @@ fn wlan_ce_start(s: &mut metallium_qcom::Session, node: &mut metallium_qcom::qrt
     }
     // eight buffers each on pipes 1 and 2
     const BUF: usize = 0x800;
-    let mut bufs = [[0usize; 8]; 12];
+    let mut bufs = alloc::boxed::Box::new([[0usize; 8]; 12]);
     // eight buffers on every receive pipe but the diagnostic one (7), as ath10k_snoc_rx_post: pipes 1 and 2 at +0x20000, the others at +0x80000
     for (k, &(c, off)) in DST.iter().filter(|d| d.0 != 7).enumerate() {
         for b in 0..8 {
@@ -1824,7 +1824,7 @@ fn wlan_ce_start(s: &mut metallium_qcom::Session, node: &mut metallium_qcom::qrt
         src0.sw == src0.write
     };
     let send = |src0: &mut ce::Ring, eid: u8, seq: u8, body: &[u8]| send_on(src0, eid, seq, 0, body);
-    let mut bufs64 = [[0usize; 64]; 12];
+    let mut bufs64 = alloc::boxed::Box::new([[0usize; 64]; 12]);
     for c in [1, 2, 5, 8, 9, 10, 11] {
         for i in 0..8 {
             bufs64[c][i] = bufs[c][i];
@@ -1862,6 +1862,29 @@ fn wlan_ce_start(s: &mut metallium_qcom::Session, node: &mut metallium_qcom::qrt
         node.run(s, 2, |_| false);
     };
     wlan_wmi(&mut rings, &mut bufs64, &mut poll, &send_on, ready.credits as u32, pa, dma, &m, &mut serve)
+}
+
+/// What the WLAN chip said, as `wlan_wmi`'s event handler keeps it: WMI credits, the events waited for, the networks and beacons heard, what else came.
+#[derive(Default)]
+struct Heard {
+    credits: u32,
+    svc: Option<alloc::vec::Vec<u8>>,
+    rdy: Option<metallium_qcom::wmi::Ready>,
+    scan_done: Option<metallium_qcom::wmi::ScanEvent>,
+    started: bool,
+    /// ssid, bssid, channel, best dBm, protected, times heard
+    nets: alloc::vec::Vec<(alloc::vec::Vec<u8>, [u8; 6], u8, i32, bool, u32)>,
+    /// The latest beacon of each network (by its address).
+    beacons: alloc::vec::Vec<([u8; 6], alloc::vec::Vec<u8>)>,
+    /// (event id, count) not handled
+    others: alloc::vec::Vec<(u32, u32)>,
+    frames: u32,
+    htt_ver: Option<(u8, u8)>,
+    /// The join's events (VDEV_START_RESP, INSTALL_KEY_COMPLETE, MGMT_TX completions, kickouts, ...) as (id, body); management frames that are not beacons
+    /// (with dBm); HTT messages from the chip (receive indications, peer maps, transmit completions).
+    evs: alloc::vec::Vec<(u32, alloc::vec::Vec<u8>)>,
+    mgmt: alloc::vec::Vec<(alloc::vec::Vec<u8>, i32)>,
+    htt: alloc::vec::Vec<alloc::vec::Vec<u8>>,
 }
 
 /// The Wi-Fi status page (`metallium_wifi::page`), mapped: written under its sequence word (odd while writing).
@@ -1957,114 +1980,127 @@ fn wlan_wmi(
     use metallium_qcom::{ce, wmi};
     const EID: u8 = 2;
     let mut src3 = ce::init_src(m, 3, pa + 0x2000);
-    let mut credits = credits0;
     let mut seq = 0u8;
     let t0 = ticks_us();
-    // the events of interest, kept (as owned bytes) until asked for
-    let mut svc: Option<Vec<u8>> = None;
-    let mut rdy: Option<wmi::Ready> = None;
-    let mut scan_done: Option<wmi::ScanEvent> = None;
-    let mut started = false;
-    let mut nets: Vec<(Vec<u8>, [u8; 6], u8, i32, bool, u32)> = Vec::new(); // ssid, bssid, channel, best dBm, protected, times heard
-    let mut others: Vec<(u32, u32)> = Vec::new(); // (event id, count) not handled
-    let mut frames = 0u32;
-    let mut htt_ver: Option<(u8, u8)> = None;
-    let mut handle = |c: usize, d: &[u8], htt_ver: &mut Option<(u8, u8)>, credits: &mut u32, svc: &mut Option<Vec<u8>>, rdy: &mut Option<wmi::Ready>, scan_done: &mut Option<wmi::ScanEvent>, started: &mut bool, nets: &mut Vec<(Vec<u8>, [u8; 6], u8, i32, bool, u32)>, others: &mut Vec<(u32, u32)>, frames: &mut u32| {
+    // what the chip says, kept (as owned bytes) until asked for
+    let mut hd = Heard { credits: credits0, ..Heard::default() };
+    let handle = |c: usize, d: &[u8], hd: &mut Heard| {
         let Some(h) = ce::htc(d) else { return };
-        *credits += h.credits_for(EID);
+        hd.credits += h.credits_for(EID);
         if c == 1 && h.eid == 1 {
             if let Some(v) = metallium_qcom::htt::version_conf(h.body()) {
-                *htt_ver = Some(v);
+                hd.htt_ver = Some(v);
+            } else if hd.htt.len() < 128 {
+                // (receive indications, peer maps, transmit completions: the join and the data path read them)
+                hd.htt.push(h.body().to_vec());
             }
+            return;
         }
         if c != 2 || h.eid != EID {
             // (diagnostics: what else comes, as (0x1_0000 | pipe << 8 | endpoint) pseudo-ids, and the first bytes of the first few)
             let id = 0x1_0000 | (c as u32) << 8 | h.eid as u32;
-            match others.iter_mut().find(|o| o.0 == id) {
+            match hd.others.iter_mut().find(|o| o.0 == id) {
                 Some(o) => o.1 += 1,
-                None => others.push((id, 1)),
+                None => hd.others.push((id, 1)),
             }
-            if others.iter().find(|o| o.0 == id).is_some_and(|o| o.1 <= 3) {
+            if hd.others.iter().find(|o| o.0 == id).is_some_and(|o| o.1 <= 3) {
                 println!("[modemd] wlan: pipe {c} endpoint {} {} bytes: {:02x?}", h.eid, d.len(), &d[..d.len().min(40)]);
             }
             return;
         }
         let Some(e) = wmi::event(h.body()) else { return };
         match e.id {
-            wmi::ev::SERVICE_READY => *svc = Some(e.body.to_vec()),
-            wmi::ev::READY => *rdy = wmi::ready(e.body),
+            wmi::ev::SERVICE_READY => hd.svc = Some(e.body.to_vec()),
+            wmi::ev::VDEV_START_RESP | wmi::ev::VDEV_STOPPED | wmi::ev::VDEV_INSTALL_KEY_COMPLETE | wmi::ev::PEER_STA_KICKOUT | wmi::ev::MGMT_TX_COMPLETION | wmi::ev::MGMT_TX_BUNDLE_COMPLETION | 0x6006 => {
+                if hd.evs.len() < 32 {
+                    hd.evs.push((e.id, e.body.to_vec()));
+                }
+            }
+            wmi::ev::READY => hd.rdy = wmi::ready(e.body),
             wmi::ev::SCAN => {
                 if let Some(s) = wmi::scan_event(e.body) {
                     if s.event & wmi::scan::STARTED != 0 {
-                        *started = true;
+                        hd.started = true;
                     }
                     if s.event & (wmi::scan::COMPLETED | wmi::scan::START_FAILED | wmi::scan::DEQUEUED) != 0 {
-                        *scan_done = Some(s);
+                        hd.scan_done = Some(s);
                     }
                 }
             }
             wmi::ev::MGMT_RX => {
-                *frames += 1;
+                hd.frames += 1;
                 if let Some(r) = wmi::mgmt_rx(e.body) {
+                    if metallium_wifi::frame::Bss::parse(r.frame).is_err() && hd.mgmt.len() < 16 {
+                        // (authentication and association answers, deauthentications: the station reads them)
+                        hd.mgmt.push((r.frame.to_vec(), r.signal));
+                    }
                     if let Ok(b) = metallium_wifi::frame::Bss::parse(r.frame) {
                         let ch = b.channel.unwrap_or(r.channel as u8);
-                        if let Some(n) = nets.iter_mut().find(|n| n.1 == b.bssid) {
+                        if let Some(n) = hd.nets.iter_mut().find(|n| n.1 == b.bssid) {
                             n.3 = n.3.max(r.signal);
                             n.5 += 1;
-                        } else if nets.len() < 64 {
-                            nets.push((b.ssid.to_vec(), b.bssid, ch, r.signal, b.protected(), 1));
+                        } else if hd.nets.len() < 64 {
+                            hd.nets.push((b.ssid.to_vec(), b.bssid, ch, r.signal, b.protected(), 1));
+                        }
+                        // (the latest beacon of each: joining repeats its RSN element)
+                        if r.frame.len() <= 1024 {
+                            match hd.beacons.iter().position(|x| x.0 == b.bssid) {
+                                Some(i) => hd.beacons[i].1 = r.frame.to_vec(),
+                                None if hd.beacons.len() < 64 => hd.beacons.push((b.bssid, r.frame.to_vec())),
+                                None => {}
+                            }
                         }
                     }
                 }
             }
             0x4002 => {
                 // CHAN_INFO (`wmi_chan_info_event`: error, MHz, flags, noise floor, busy count, cycle count): the first few
-                let n = others.iter().find(|o| o.0 == 0x4002).map_or(0, |o| o.1);
+                let n = hd.others.iter().find(|o| o.0 == 0x4002).map_or(0, |o| o.1);
                 if n < 6 {
                     if let Some((_, v)) = wmi::tlvs(e.body).next() {
                         let w: Vec<u32> = v.chunks_exact(4).take(6).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
                         println!("[modemd] wlan: channel info {w:?}");
                     }
                 }
-                match others.iter_mut().find(|o| o.0 == 0x4002) {
+                match hd.others.iter_mut().find(|o| o.0 == 0x4002) {
                     Some(o) => o.1 += 1,
-                    None => others.push((0x4002, 1)),
+                    None => hd.others.push((0x4002, 1)),
                 }
             }
-            id => match others.iter_mut().find(|o| o.0 == id) {
+            id => match hd.others.iter_mut().find(|o| o.0 == id) {
                 Some(o) => o.1 += 1,
-                None => others.push((id, 1)),
+                None => hd.others.push((id, 1)),
             },
         }
     };
     macro_rules! pump {
         ($ms:expr, $done:expr) => {{
             poll(rings, bufs, $ms, &mut |c, d| {
-                handle(c, d, &mut htt_ver, &mut credits, &mut svc, &mut rdy, &mut scan_done, &mut started, &mut nets, &mut others, &mut frames);
-                $done(&svc, &rdy, &scan_done, started)
+                handle(c, d, &mut hd);
+                $done(&hd)
             })
         }};
     }
     macro_rules! wmi_send {
         ($msg:expr, $what:expr) => {{
-            if credits == 0 {
-                pump!(1000, |_: &Option<Vec<u8>>, _: &Option<wmi::Ready>, _: &Option<wmi::ScanEvent>, _| credits > 0);
+            if hd.credits == 0 {
+                pump!(1000, |h: &Heard| h.credits > 0);
             }
-            if credits == 0 {
+            if hd.credits == 0 {
                 println!("[modemd] wlan: no WMI credit for {}", $what);
                 return Err("no WMI credits");
             }
-            credits -= 1;
+            hd.credits -= 1;
             let ok = send_on(&mut src3, EID, seq, ce::FLAG_NEED_CREDIT_UPDATE, $msg);
             seq = seq.wrapping_add(1);
-            println!("[modemd] wlan: WMI {} sent: {ok} ({} bytes; credits left {credits})", $what, $msg.len());
+            println!("[modemd] wlan: WMI {} sent: {ok} ({} bytes; credits left {})", $what, $msg.len(), hd.credits);
             ok
         }};
     }
-    let _ = &mut credits;
+    let _ = &mut hd.credits;
     // SERVICE_READY came right after setup complete
-    pump!(2000, |s: &Option<Vec<u8>>, _: &Option<wmi::Ready>, _: &Option<wmi::ScanEvent>, _| s.is_some());
-    let Some(body) = svc.clone() else { return Err("no SERVICE_READY") };
+    pump!(2000, |h: &Heard| h.svc.is_some());
+    let Some(body) = hd.svc.clone() else { return Err("no SERVICE_READY") };
     let sr = wmi::service_ready(&body).ok_or("SERVICE_READY unreadable")?;
     println!("[modemd] wlan: SERVICE_READY {sr:x?}");
     // memory requests: one chunk each from the free DMA area
@@ -2083,9 +2119,9 @@ fn wlan_wmi(
     let mut msg = alloc::vec![0u8; 2048];
     let n = wmi::init(&mut msg, &wmi::resource_config(1056), &chunks, false).ok_or("INIT too big")?;
     wmi_send!(&msg[..n], "INIT");
-    pump!(3000, |_: &Option<Vec<u8>>, r: &Option<wmi::Ready>, _: &Option<wmi::ScanEvent>, _| r.is_some());
-    let Some(r) = rdy else {
-        println!("[modemd] wlan: no READY within 3 s; other events {others:x?}");
+    pump!(3000, |h: &Heard| h.rdy.is_some());
+    let Some(r) = hd.rdy else {
+        println!("[modemd] wlan: no READY within 3 s; other events {:x?}", hd.others);
         return Err("no READY");
     };
     println!("[modemd] wlan: READY at {} ms: firmware {:#x}, ABI {}, status {}, address {:02x}:{:02x}:{:02x}:xx:xx:xx", (ticks_us() - t0) / 1000, r.sw_version, r.abi, r.status, r.mac[0], r.mac[1], r.mac[2]);
@@ -2098,12 +2134,12 @@ fn wlan_wmi(
     }
     // HTT (`ath10k_htt_setup`, after READY): version, the transmit fragment bank, then the receive ring, which switches the chip's receive filter on.
     // DMA memory: +0x40000 the ring's fill index, +0x41000 the ring (64 addresses), +0x42000 the fragment bank (1056 x 72 bytes), +0x60000 the ring's buffers (2 KiB each).
+    let mut src4 = ce::init_src(m, 4, pa + 0x3000);
     {
         use metallium_qcom::htt;
-        let mut src4 = ce::init_src(m, 4, pa + 0x3000);
         let ok = send_on(&mut src4, 1, 0, 0, &htt::version_req());
-        pump!(1000, |_: &Option<Vec<u8>>, _: &Option<wmi::Ready>, _: &Option<wmi::ScanEvent>, _| htt_ver.is_some());
-        println!("[modemd] wlan: HTT version request sent {ok}: {htt_ver:?}");
+        pump!(1000, |h: &Heard| h.htt_ver.is_some());
+        println!("[modemd] wlan: HTT version request sent {ok}: {:?}", hd.htt_ver);
         const RING: u16 = 64;
         for i in 0..RING as usize {
             let at = 0x41000 + 8 * i;
@@ -2115,7 +2151,7 @@ fn wlan_wmi(
         dsb_st();
         let ok1 = send_on(&mut src4, 1, 1, 0, &htt::frag_desc_bank_cfg(pa + 0x42000, 1056));
         let ok2 = send_on(&mut src4, 1, 2, 0, &htt::rx_ring_cfg(pa + 0x40000, pa + 0x41000, RING, RING - 1));
-        pump!(300, |_: &Option<Vec<u8>>, _: &Option<wmi::Ready>, _: &Option<wmi::ScanEvent>, _| false);
+        pump!(300, |_: &Heard| false);
         // SAFETY: as above
         let idx = unsafe { read_volatile((dma + 0x40000) as *const u32) };
         println!("[modemd] wlan: HTT fragment bank sent {ok1}, receive ring (64 x 2 KiB) sent {ok2}; fill index now {idx}");
@@ -2125,27 +2161,27 @@ fn wlan_wmi(
     freqs.extend([36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 149, 153, 157, 161, 165].map(wmi::chan_mhz));
     let n = wmi::scan_chan_list(&mut msg, &freqs, true, 40).ok_or("SCAN_CHAN_LIST")?;
     wmi_send!(&msg[..n], "SCAN_CHAN_LIST (37 channels, passive)");
-    pump!(200, |_: &Option<Vec<u8>>, _: &Option<wmi::Ready>, _: &Option<wmi::ScanEvent>, _| false);
+    pump!(200, |_: &Heard| false);
     // ath10k_start's radio parameters (power-save idle, chain masks, noise immunity, ...)
     for (id, v) in wmi::pdev::start_params(sr.rf_chains) {
         let n = wmi::pdev_set_param(&mut msg, id, v).ok_or("PDEV_SET_PARAM")?;
         wmi_send!(&msg[..n], alloc::format!("PDEV_SET_PARAM {id:#x} = {v:#x}"));
     }
-    pump!(100, |_: &Option<Vec<u8>>, _: &Option<wmi::Ready>, _: &Option<wmi::ScanEvent>, _| false);
+    pump!(100, |_: &Heard| false);
     // ath10k_start's ath10k_regd_update: the channel list, then the regulatory domain; then the interface (add_interface)
     let n = wmi::pdev_set_regdomain(&mut msg, wmi::RD_FCC3_FCCA, wmi::CTL_FCC).ok_or("PDEV_SET_REGDOMAIN")?;
     wmi_send!(&msg[..n], "PDEV_SET_REGDOMAIN (0x3a, Linux's choice for an empty EEPROM domain)");
-    pump!(200, |_: &Option<Vec<u8>>, _: &Option<wmi::Ready>, _: &Option<wmi::ScanEvent>, _| false);
+    pump!(200, |_: &Heard| false);
     let n = wmi::vdev_create(&mut msg, 0, wmi::VDEV_TYPE_STA, &mac).ok_or("VDEV_CREATE")?;
     wmi_send!(&msg[..n], "VDEV_CREATE (station 0)");
-    pump!(200, |_: &Option<Vec<u8>>, _: &Option<wmi::Ready>, _: &Option<wmi::ScanEvent>, _| false);
+    pump!(200, |_: &Heard| false);
     let n = wmi::start_scan(&mut msg, 0, 0, &freqs, &[]).ok_or("START_SCAN")?;
     let ts = ticks_us();
     wmi_send!(&msg[..n], "START_SCAN (passive, 37 channels)");
-    pump!(25_000, |_: &Option<Vec<u8>>, _: &Option<wmi::Ready>, d: &Option<wmi::ScanEvent>, _| d.is_some());
-    println!("[modemd] wlan: scan started {started}, ended {scan_done:?} after {} ms; {frames} management frames, {} networks; other events {others:x?}", (ticks_us() - ts) / 1000, nets.len());
-    nets.sort_by(|a, b| b.3.cmp(&a.3));
-    for (ssid, _, ch, dbm, prot, seen) in &nets {
+    pump!(25_000, |h: &Heard| h.scan_done.is_some());
+    println!("[modemd] wlan: scan started {}, ended {:?} after {} ms; {} management frames, {} networks; other events {:x?}", hd.started, hd.scan_done, (ticks_us() - ts) / 1000, hd.frames, hd.nets.len(), hd.others);
+    hd.nets.sort_by(|a, b| b.3.cmp(&a.3));
+    for (ssid, _, ch, dbm, prot, seen) in &hd.nets {
         let name = core::str::from_utf8(ssid).ok().filter(|s| !s.is_empty() && s.bytes().all(|b| b >= 0x20)).unwrap_or("(hidden)");
         println!("[modemd] wlan:   {name:<32} channel {ch:>3}  {dbm:>4} dBm  {}  (heard {seen}x)", if *prot { "secured" } else { "open" });
     }
@@ -2162,13 +2198,214 @@ fn wlan_wmi(
             st.nets[i] = n;
         }
     };
-    let mut st = wp::Status { state: State::Idle, mac, ..wp::Status::default() };
-    to_page(&nets, &mut st);
+    // (on the heap: 3 KiB of networks; the modem's services are answered from inside this function, deep in a 64 KiB stack)
+    let mut st = alloc::boxed::Box::new(wp::Status { state: State::Idle, mac, ..wp::Status::default() });
+    to_page(&hd.nets, &mut st);
     pages.write(&st);
     println!("[modemd] wifi: serving Settings ({} networks on the status page)", st.count);
+    // Joining (stage 3). The DMA memory: management frames to send at +0xA0000 (4 x 2 KiB), data frames to send at +0xA4000 (4 x 2 KiB, their fragment descriptors
+    // in the bank at +0x42000), the receive ring's buffers at +0x60000 (64 x 2 KiB, handed back to the chip as they are read).
+    use metallium_qcom::htt;
+    use metallium_wifi::sta::{self, Station};
+    const MGMT_BUF: usize = 0xA0000;
+    const DATA_BUF: usize = 0xA4000;
+    let mut ring = [0u64; 64];
+    for (i, a) in ring.iter_mut().enumerate() {
+        *a = pa + 0x60000 + (i as u64) * htt::RX_BUF as u64;
+    }
+    let (mut rx_rd, mut rx_fill) = (0usize, 63usize);
+    let (mut tx_id, mut mgmt_id, mut seq_htt) = (0u16, 0u32, 3u8);
+    // the access point joined: the station (for a deauthentication), its address
+    let mut link: Option<(alloc::boxed::Box<Station>, [u8; 6])> = None;
+    macro_rules! refill {
+        ($bpa:expr) => {{
+            let bpa: u64 = $bpa;
+            ring[rx_fill] = bpa;
+            // SAFETY: the ring (64 addresses at +0x41000) and its fill index (+0x40000) are inside the mapped DMA window
+            unsafe { write_volatile((dma + 0x41000 + 8 * rx_fill) as *mut u64, bpa) };
+            rx_fill = (rx_fill + 1) & 63;
+            dsb_st();
+            // SAFETY: as above
+            unsafe { write_volatile((dma + 0x40000) as *mut u32, rx_fill as u32) };
+        }};
+    }
+    macro_rules! rx_buf {
+        ($bpa:expr) => {{
+            let off = ($bpa).wrapping_sub(pa) as usize;
+            if off + htt::RX_BUF as usize <= WLAN_DMA_BYTES {
+                // SAFETY: a receive buffer inside the mapped DMA window (the chip wrote it before indicating it)
+                Some(unsafe { core::slice::from_raw_parts((dma + off) as *const u8, htt::RX_BUF as usize) })
+            } else {
+                None
+            }
+        }};
+    }
+    // What HTT brought: the data frames received (native wifi: an 802.11 header, LLC/SNAP), the transmit completions; peer maps noted; every buffer read goes back.
+    macro_rules! htt_drain {
+        () => {{
+            let mut frames: Vec<Vec<u8>> = Vec::new();
+            let mut done: Vec<u16> = Vec::new();
+            for m in core::mem::take(&mut hd.htt) {
+                match htt::msg_type(&m) {
+                    Some(htt::t2h::PEER_MAP) => {
+                        if let Some(p) = htt::peer_map(&m) {
+                            println!("[modemd] wifi: peer {} mapped (vdev {})", p.peer_id, p.vdev);
+                        }
+                    }
+                    Some(htt::t2h::RX_IND) => {
+                        if let Some(ind) = htt::rx_ind(&m) {
+                            for (count, status) in ind.ranges() {
+                                for _ in 0..count {
+                                    // one MPDU: buffers until the one marked last, each followed by its chained continuation buffers
+                                    for _ in 0..8 {
+                                        let bpa = ring[rx_rd];
+                                        rx_rd = (rx_rd + 1) & 63;
+                                        let info = rx_buf!(bpa).and_then(htt::rx_msdu);
+                                        let (last, chained) = info.as_ref().map_or((true, 0), |x| (x.last, x.chained));
+                                        if let Some(x) = info {
+                                            if x.first && status == htt::mpdu_status::OK && !x.fcs_err && frames.len() < 16 {
+                                                frames.push(x.payload.to_vec());
+                                            }
+                                        }
+                                        refill!(bpa);
+                                        for _ in 0..chained {
+                                            let cpa = ring[rx_rd];
+                                            rx_rd = (rx_rd + 1) & 63;
+                                            refill!(cpa);
+                                        }
+                                        if last {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some(htt::t2h::RX_IN_ORD_PADDR_IND) => {
+                        if let Some(io) = htt::rx_in_ord(&m) {
+                            for x in io.msdus() {
+                                if let Some(r) = rx_buf!(x.pa).and_then(htt::rx_msdu) {
+                                    if r.first && !r.fcs_err && frames.len() < 16 {
+                                        frames.push(r.payload.to_vec());
+                                    }
+                                }
+                                refill!(x.pa);
+                            }
+                        }
+                    }
+                    Some(htt::t2h::TX_COMPL_IND) => {
+                        if let Some(t) = htt::tx_compl(&m) {
+                            done.extend(t.msdu_ids());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (frames, done)
+        }};
+    }
+    // A management frame out through WMI (its bytes copied to a DMA buffer the chip reads).
+    macro_rules! mgmt_tx {
+        ($f:expr) => {{
+            let f: &[u8] = $f;
+            let slot = MGMT_BUF + (mgmt_id as usize % 4) * 0x800;
+            // SAFETY: the send buffer is inside the mapped DMA window; frames are at most 512 bytes
+            unsafe { core::ptr::copy_nonoverlapping(f.as_ptr(), (dma + slot) as *mut u8, f.len().min(0x800)) };
+            dsb_st();
+            mgmt_id = mgmt_id.wrapping_add(1);
+            let n = wmi::mgmt_tx_send(&mut msg, 0, mgmt_id, pa + slot as u64, f.len() as u32, f).ok_or("MGMT_TX_SEND")?;
+            wmi_send!(&msg[..n], alloc::format!("MGMT_TX_SEND ({} bytes, subtype {})", f.len(), f[0] >> 4))
+        }};
+    }
+    // A data frame (native wifi; EAPOL during the handshake) out through HTT: the frame and its fragment descriptor in DMA memory, TX_FRM on endpoint 1.
+    macro_rules! data_tx {
+        ($f:expr, $plain:expr) => {{
+            let f: &[u8] = $f;
+            let id = tx_id % 4;
+            tx_id = tx_id.wrapping_add(1);
+            let fo = DATA_BUF + id as usize * 0x800;
+            // SAFETY: inside the mapped DMA window
+            unsafe { core::ptr::copy_nonoverlapping(f.as_ptr(), (dma + fo) as *mut u8, f.len().min(0x800)) };
+            let ext = htt::ext_desc_pa(pa + 0x42000, id);
+            let mut d = [0u8; 72];
+            let dn = htt::tx_msdu_ext_desc(&mut d, pa + fo as u64, f.len() as u16).unwrap_or(0);
+            // SAFETY: the fragment descriptor bank is inside the mapped DMA window
+            unsafe { core::ptr::copy_nonoverlapping(d.as_ptr(), (dma + (ext - pa) as usize) as *mut u8, dn) };
+            dsb_st();
+            let mut body = [0u8; 128];
+            let tf = htt::TxFrm { msdu_id: id, frame_len: f.len() as u16, frag_desc_pa: ext, vdev: 0, tid: htt::eapol_tid(false), no_encrypt: $plain };
+            let bn = htt::tx_frm(&mut body, &tf, f).unwrap_or(0);
+            let ok = bn > 0 && send_on(&mut src4, 1, seq_htt, 0, &body[..bn]);
+            seq_htt = seq_htt.wrapping_add(1);
+            println!("[modemd] wifi: data frame of {} bytes sent through HTT (msdu {id}): {ok}", f.len());
+            ok
+        }};
+    }
+    // Wait up to `ms` for a WMI event of the join (its body), answering the modem's services meanwhile.
+    macro_rules! wait_ev {
+        ($id:expr, $ms:expr) => {{
+            let t = ticks_us();
+            let mut got: Option<Vec<u8>> = None;
+            while ticks_us() - t < ($ms as u64) * 1000 {
+                if let Some(i) = hd.evs.iter().position(|e| e.0 == $id) {
+                    got = Some(hd.evs.remove(i).1);
+                    break;
+                }
+                pump!(20, |h: &Heard| h.evs.iter().any(|e| e.0 == $id));
+                serve();
+            }
+            got
+        }};
+    }
+    // Undo a join: the station interface down, the access point's peer gone, the interface stopped.
+    macro_rules! teardown {
+        ($bssid:expr, $up:expr, $peer:expr, $started:expr) => {{
+            let b: [u8; 6] = $bssid;
+            if $up {
+                let n = wmi::vdev_down(&mut msg, 0).ok_or("VDEV_DOWN")?;
+                wmi_send!(&msg[..n], "VDEV_DOWN");
+            }
+            if $peer {
+                let n = wmi::peer_delete(&mut msg, 0, &b).ok_or("PEER_DELETE")?;
+                wmi_send!(&msg[..n], "PEER_DELETE");
+            }
+            if $started {
+                let n = wmi::vdev_stop(&mut msg, 0).ok_or("VDEV_STOP")?;
+                wmi_send!(&msg[..n], "VDEV_STOP");
+                let _ = wait_ev!(wmi::ev::VDEV_STOPPED, 1000);
+            }
+            let _ = htt_drain!();
+            hd.mgmt.clear();
+            hd.evs.clear();
+        }};
+    }
     loop {
-        pump!(50, |_: &Option<Vec<u8>>, _: &Option<wmi::Ready>, _: &Option<wmi::ScanEvent>, _| false);
+        pump!(50, |_: &Heard| false);
         serve();
+        // (received data is not used before stage 4, but its buffers go back to the chip; a deauthentication ends the link)
+        let _ = htt_drain!();
+        if let Some((sta, bssid)) = link.as_mut() {
+            let bssid = *bssid;
+            let mut out = [0u8; sta::OUT_MIN];
+            let mut gone = hd.evs.iter().any(|e| e.0 == wmi::ev::PEER_STA_KICKOUT);
+            for (f, dbm) in core::mem::take(&mut hd.mgmt) {
+                if let Some(sta::Event::Disconnected(reason)) = sta.rx(ticks_us() / 1000, &f, dbm.clamp(-128, 0) as i8, &mut out).event {
+                    println!("[modemd] wifi: the access point ended the link (reason {reason})");
+                    gone = true;
+                }
+            }
+            if gone {
+                link = None;
+                teardown!(bssid, true, true, true);
+                st.state = State::Idle;
+                st.joined = None;
+                st.failure = Failure::Refused;
+                pages.write(&st);
+            }
+        } else {
+            hd.mgmt.clear();
+        }
+        hd.evs.retain(|e| e.0 == wmi::ev::PEER_STA_KICKOUT && link.is_some());
         let Some(mut c) = pages.take() else { continue };
         st.done = c.seq;
         match c.op {
@@ -2177,30 +2414,212 @@ fn wlan_wmi(
                 st.state = State::Scanning;
                 st.failure = Failure::None;
                 pages.write(&st);
-                nets.clear();
-                scan_done = None;
+                hd.nets.clear();
+                hd.scan_done = None;
                 let n = wmi::start_scan(&mut msg, 0, 0, &freqs, &[]).ok_or("START_SCAN")?;
                 wmi_send!(&msg[..n], "START_SCAN (passive, again)");
                 // (in pieces, so that the modem's services are answered meanwhile)
                 let t = ticks_us();
-                while scan_done.is_none() && ticks_us() - t < 25_000_000 {
-                    pump!(200, |_: &Option<Vec<u8>>, _: &Option<wmi::Ready>, d: &Option<wmi::ScanEvent>, _| d.is_some());
+                while hd.scan_done.is_none() && ticks_us() - t < 25_000_000 {
+                    pump!(200, |h: &Heard| h.scan_done.is_some());
                     serve();
                 }
-                nets.sort_by(|a, b| b.3.cmp(&a.3));
-                println!("[modemd] wifi: scan ended {scan_done:?} after {} ms: {} networks", (ticks_us() - t) / 1000, nets.len());
+                hd.nets.sort_by(|a, b| b.3.cmp(&a.3));
+                println!("[modemd] wifi: scan ended {:?} after {} ms: {} networks", hd.scan_done, (ticks_us() - t) / 1000, hd.nets.len());
                 st.joined = None;
-                to_page(&nets, &mut st);
+                to_page(&hd.nets, &mut st);
                 st.state = State::Idle;
             }
             wp::Op::Connect => {
-                let open = st.nets().iter().find(|n| n.ssid() == c.ssid()).is_some_and(|n| !n.protected);
-                st.failure = if !open && !wpa_passphrase_ok(c.pass()) { Failure::BadPassphrase } else { Failure::Unsupported };
-                println!("[modemd] wifi: Settings asks to join a network ({} bytes of name, a passphrase given: {}): {:?} (joining is stage 3; nothing sent)", c.ssid().len(), !c.pass().is_empty(), st.failure);
+                // (the user agreed to the radio sending from here on: authentication, association, the handshake; 2026-12-20)
+                if let Some((mut sta, bssid)) = link.take() {
+                    let mut out = [0u8; sta::OUT_MIN];
+                    if let Some(n) = sta.disconnect(&mut out).send {
+                        mgmt_tx!(&out[..n]);
+                    }
+                    teardown!(bssid, true, true, true);
+                }
+                let pick = st.nets().iter().enumerate().filter(|(_, n)| n.ssid() == c.ssid() && (c.bssid == [0; 6] || n.bssid == c.bssid)).max_by_key(|(_, n)| n.signal).map(|(i, n)| (i, *n));
+                let mut pass: Vec<u8> = c.pass().to_vec();
                 c.wipe();
-                st.state = State::Idle;
+                let (mut started, mut peer, mut up) = (false, false, false);
+                let outcome: Result<(alloc::boxed::Box<Station>, [u8; 6]), Failure> = 'join: {
+                    let Some((idx, net)) = pick else { break 'join Err(Failure::NotFound) };
+                    if net.protected && !wpa_passphrase_ok(&pass) {
+                        break 'join Err(Failure::BadPassphrase);
+                    }
+                    let Some(beacon) = hd.beacons.iter().find(|b| b.0 == net.bssid).map(|b| b.1.clone()) else { break 'join Err(Failure::NotFound) };
+                    let Ok(bss) = metallium_wifi::frame::Bss::parse(&beacon) else { break 'join Err(Failure::NotFound) };
+                    let (bssid, ch, bi, cap) = (net.bssid, net.channel, bss.beacon_interval as u32, bss.capability as u32);
+                    st.state = State::Connecting;
+                    st.joined = Some(idx as u8);
+                    st.failure = Failure::None;
+                    pages.write(&st);
+                    println!("[modemd] wifi: joining a {} network on channel {ch} ({} dBm), beacon interval {bi}", if net.protected { "WPA2" } else { "open" }, net.signal);
+                    hd.mgmt.clear();
+                    hd.evs.clear();
+                    let _ = htt_drain!();
+                    // the station interface on the access point's channel (legacy rates: no HT yet)
+                    let mode = if ch > 14 { wmi::MODE_11A } else { wmi::MODE_11G };
+                    for (id, v) in [(wmi::vdev::TX_ENCAP_TYPE, wmi::vdev::TXRX_NATIVE_WIFI), (wmi::vdev::RTS_THRESHOLD, 0xFFFF_FFFF), (wmi::vdev::BEACON_INTERVAL, bi)] {
+                        let n = wmi::vdev_set_param(&mut msg, 0, id, v).ok_or("VDEV_SET_PARAM")?;
+                        wmi_send!(&msg[..n], alloc::format!("VDEV_SET_PARAM {id:#x} = {v:#x}"));
+                    }
+                    let n = wmi::vdev_start(&mut msg, 0, wmi::chan_mhz(ch as u32), mode, bi, 1, 40).ok_or("VDEV_START")?;
+                    wmi_send!(&msg[..n], alloc::format!("VDEV_START (channel {ch})"));
+                    let resp = wait_ev!(wmi::ev::VDEV_START_RESP, 2000).as_deref().and_then(wmi::vdev_start_resp);
+                    println!("[modemd] wifi: VDEV_START answered {resp:?}");
+                    if resp.is_none_or(|r| r.status != 0) {
+                        break 'join Err(Failure::Driver);
+                    }
+                    started = true;
+                    let n = wmi::peer_create(&mut msg, 0, &bssid, 0).ok_or("PEER_CREATE")?;
+                    wmi_send!(&msg[..n], "PEER_CREATE (the access point)");
+                    peer = true;
+                    pump!(200, |_: &Heard| false);
+                    let _ = htt_drain!();
+                    // the station: authentication, association, the 4-way handshake (its nonce from the kernel's generator)
+                    let pmk_pass = net.protected.then_some(&pass[..]);
+                    let Some(cfg) = sta::Config::new(net.ssid(), pmk_pass, mac) else { break 'join Err(Failure::Driver) };
+                    pass.fill(0);
+                    let rnd = svc(43, 0, 0, 0, 0, 0);
+                    if rnd[0] != 0 {
+                        println!("[modemd] wifi: no random numbers ({}): no join", rnd[0] as i64);
+                        break 'join Err(Failure::Driver);
+                    }
+                    let mut snonce = [0u8; 32];
+                    for (i, w) in rnd[1..5].iter().enumerate() {
+                        snonce[8 * i..8 * i + 8].copy_from_slice(&w.to_le_bytes());
+                    }
+                    let mut sta = alloc::boxed::Box::new(Station::new(cfg));
+                    let mut out = [0u8; sta::OUT_MIN];
+                    let t0 = ticks_us();
+                    let mut o = match sta.join(t0 / 1000, &beacon, net.signal, ch, snonce, &mut out) {
+                        Ok(o) => o,
+                        Err(_) => break 'join Err(Failure::NotFound),
+                    };
+                    let mut assoc_done = false;
+                    let result: Result<Option<metallium_wifi::wpa::Keys>, Failure> = loop {
+                        // what the station asked for: a frame out (management through WMI, data through HTT), an event
+                        if let Some(n) = o.send {
+                            if out[0] & 0x0C == 0 {
+                                mgmt_tx!(&out[..n]);
+                            } else {
+                                data_tx!(&out[..n], true);
+                            }
+                        }
+                        match o.event {
+                            Some(sta::Event::Connected { keys, aid, .. }) => {
+                                println!("[modemd] wifi: associated (aid {aid}){}", if keys.is_some() { ", 4-way handshake done" } else { "" });
+                                break Ok(keys);
+                            }
+                            Some(sta::Event::Failed(f)) => {
+                                println!("[modemd] wifi: the join failed: {f:?}");
+                                break Err(match f {
+                                    sta::Failure::NoNetwork => Failure::NotFound,
+                                    sta::Failure::AuthTimeout | sta::Failure::AssocTimeout => Failure::Timeout,
+                                    sta::Failure::HandshakeTimeout | sta::Failure::WrongPassphrase => Failure::Handshake,
+                                    _ => Failure::Refused,
+                                });
+                            }
+                            Some(sta::Event::Disconnected(r)) => {
+                                println!("[modemd] wifi: deauthenticated while joining (reason {r})");
+                                break Err(Failure::Refused);
+                            }
+                            None => {}
+                        }
+                        o = sta::Output::default();
+                        if ticks_us() - t0 > 20_000_000 {
+                            break Err(Failure::Timeout);
+                        }
+                        // the next thing heard: a management frame, then a data frame (EAPOL), else the station's timers
+                        if let Some((f, dbm)) = (!hd.mgmt.is_empty()).then(|| hd.mgmt.remove(0)) {
+                            let now = ticks_us() / 1000;
+                            if !assoc_done {
+                                if let Ok((0, aid)) = metallium_wifi::frame::assoc_response(&f, &bssid) {
+                                    // associated: the access point as an associated peer, the interface up, before the handshake's first message
+                                    assoc_done = true;
+                                    let rates: Vec<u8> = if ch > 14 { &[60u32, 90, 120, 180, 240, 360, 480, 540][..] } else { &[10u32, 20, 55, 110, 60, 90, 120, 180, 240, 360, 480, 540][..] }.iter().map(|&r| wmi::legacy_rate(r)).collect();
+                                    let flags = wmi::peer_flags::AUTH | if net.protected { wmi::peer_flags::NEED_PTK_4_WAY } else { 0 };
+                                    let a = wmi::PeerAssoc { mac: bssid, vdev: 0, new_assoc: true, aid: (aid & 0x3FFF) as u32, flags, caps: cap, listen_interval: 1, ht_caps: 0, max_mpdu: 0, mpdu_density: 0, rate_caps: 0, nss: 1, phy_mode: mode, legacy_rates: &rates, ht_rates: &[] };
+                                    let n = wmi::peer_assoc(&mut msg, &a).ok_or("PEER_ASSOC")?;
+                                    wmi_send!(&msg[..n], "PEER_ASSOC (legacy rates)");
+                                    let n = wmi::vdev_up(&mut msg, 0, (aid & 0x3FFF) as u32, &bssid).ok_or("VDEV_UP")?;
+                                    wmi_send!(&msg[..n], "VDEV_UP");
+                                    up = true;
+                                }
+                            }
+                            o = sta.rx(now, &f, dbm.clamp(-128, 0) as i8, &mut out);
+                            continue;
+                        }
+                        let (frames, _) = htt_drain!();
+                        let now = ticks_us() / 1000;
+                        if let Some(f) = frames.first() {
+                            println!("[modemd] wifi: data frame of {} bytes received", f.len());
+                            o = sta.rx(now, f, net.signal, &mut out);
+                            continue;
+                        }
+                        if sta.next_timer().is_some_and(|t| now >= t) {
+                            o = sta.poll(now, &mut out);
+                            continue;
+                        }
+                        pump!(10, |h: &Heard| !h.mgmt.is_empty() || !h.htt.is_empty());
+                        serve();
+                    };
+                    let keys = match result {
+                        Ok(k) => k,
+                        Err(f) => break 'join Err(f),
+                    };
+                    // the keys: the handshake's last message has gone out unencrypted; then the pairwise key, the peer authorized, the group key
+                    pump!(100, |_: &Heard| false);
+                    match keys {
+                        Some(k) => {
+                            let n = wmi::install_key(&mut msg, 0, &bssid, 0, wmi::KEY_PAIRWISE, wmi::CIPHER_AES_CCM, &k.ptk.tk).ok_or("INSTALL_KEY")?;
+                            wmi_send!(&msg[..n], "VDEV_INSTALL_KEY (pairwise)");
+                            let a = wait_ev!(wmi::ev::VDEV_INSTALL_KEY_COMPLETE, 1000);
+                            println!("[modemd] wifi: pairwise key installed: {}", a.is_some());
+                            let n = wmi::peer_set_param(&mut msg, 0, &bssid, wmi::peer::AUTHORIZE, 1).ok_or("PEER_SET_PARAM")?;
+                            wmi_send!(&msg[..n], "PEER_SET_PARAM authorize");
+                            let n = wmi::install_key(&mut msg, 0, &bssid, k.gtk_id as u32, wmi::KEY_GROUP, wmi::CIPHER_AES_CCM, &k.gtk[..k.gtk_len.min(32)]).ok_or("INSTALL_KEY")?;
+                            wmi_send!(&msg[..n], alloc::format!("VDEV_INSTALL_KEY (group, id {})", k.gtk_id));
+                            let b = wait_ev!(wmi::ev::VDEV_INSTALL_KEY_COMPLETE, 1000);
+                            println!("[modemd] wifi: group key installed: {}", b.is_some());
+                        }
+                        None => {
+                            let n = wmi::peer_set_param(&mut msg, 0, &bssid, wmi::peer::AUTHORIZE, 1).ok_or("PEER_SET_PARAM")?;
+                            wmi_send!(&msg[..n], "PEER_SET_PARAM authorize (open network)");
+                        }
+                    }
+                    Ok((sta, bssid))
+                };
+                pass.fill(0);
+                match outcome {
+                    Ok((sta, bssid)) => {
+                        println!("[modemd] wifi: connected (the address comes with stage 4)");
+                        link = Some((sta, bssid));
+                        st.state = State::Connected;
+                        st.failure = Failure::None;
+                    }
+                    Err(f) => {
+                        println!("[modemd] wifi: not connected: {f:?}");
+                        if let Some((_, n)) = pick {
+                            teardown!(n.bssid, up, peer, started);
+                        }
+                        st.state = State::Idle;
+                        st.joined = None;
+                        st.failure = f;
+                    }
+                }
             }
             wp::Op::Disconnect => {
+                if let Some((mut sta, bssid)) = link.take() {
+                    let mut out = [0u8; sta::OUT_MIN];
+                    if let Some(n) = sta.disconnect(&mut out).send {
+                        mgmt_tx!(&out[..n]);
+                    }
+                    teardown!(bssid, true, true, true);
+                    println!("[modemd] wifi: disconnected");
+                }
                 st.state = State::Idle;
                 st.joined = None;
                 st.failure = Failure::None;
