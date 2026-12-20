@@ -970,6 +970,12 @@ pub const OBJ_PWR_CCI: u16 = PLATFORM_EXT_FIRST + 61;
 pub const OBJ_PWR_PINS_CAM: u16 = PLATFORM_EXT_FIRST + 62;
 /// The EAST tile's pin registers of GPIO 8..=28 (21 pages; only the pins that tile has answer): the sensors' reset and supply enables.
 pub const OBJ_PWR_PINS_CAME: u16 = PLATFORM_EXT_FIRST + 63;
+/// Single pins of the other two sensors (vendor wiring): GPIO 23 (SOUTH: rear 1's reset), 78 (EAST: its analogue enable), 79 (NORTH: its digital enable), 104 and 117 (NORTH: the front sensor's).
+pub const OBJ_PWR_PIN_S23: u16 = PLATFORM_EXT_FIRST + 64;
+pub const OBJ_PWR_PIN_E78: u16 = PLATFORM_EXT_FIRST + 65;
+pub const OBJ_PWR_PIN_N79: u16 = PLATFORM_EXT_FIRST + 66;
+pub const OBJ_PWR_PIN_N104: u16 = PLATFORM_EXT_FIRST + 67;
+pub const OBJ_PWR_PIN_N117: u16 = PLATFORM_EXT_FIRST + 68;
 pub const OBJ_DSI_PKT: u16 = PLATFORM_EXT_FIRST + 1;
 pub const DSI0: usize = 0x0AE9_4000;
 pub const DSI_PKT_OFF: usize = 0x200_0000;
@@ -1052,6 +1058,11 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
         grant(24, Kind::Memory, OBJ_PWR_CCI, R_MAP | R_WRITE | R_INFO);
         grant(25, Kind::Memory, OBJ_PWR_PINS_CAM, R_MAP | R_WRITE | R_INFO);
         grant(26, Kind::Memory, OBJ_PWR_PINS_CAME, R_MAP | R_WRITE | R_INFO);
+        grant(27, Kind::Memory, OBJ_PWR_PIN_S23, R_MAP | R_WRITE | R_INFO);
+        grant(28, Kind::Memory, OBJ_PWR_PIN_E78, R_MAP | R_WRITE | R_INFO);
+        grant(29, Kind::Memory, OBJ_PWR_PIN_N79, R_MAP | R_WRITE | R_INFO);
+        grant(30, Kind::Memory, OBJ_PWR_PIN_N104, R_MAP | R_WRITE | R_INFO);
+        grant(31, Kind::Memory, OBJ_PWR_PIN_N117, R_MAP | R_WRITE | R_INFO);
     }
     if role == 4 && option_env!("FAJITA_UFS").is_some() {
         grant(8, Kind::Memory, OBJ_UFS_GCC, R_MAP | R_WRITE | R_INFO);
@@ -1351,6 +1362,11 @@ pub fn probe_devices() {
     set(OBJ_PWR_CCI, ObjKind::Mmio, 0x0AC4_A000, 4, 0);
     set(OBJ_PWR_PINS_CAM, ObjKind::Mmio, 0x0340_0000 + 0x0090_0000 + 0x1000 * 13, 8, 0);
     set(OBJ_PWR_PINS_CAME, ObjKind::Mmio, 0x0340_0000 + 0x0010_0000 + 0x1000 * 8, 21, 0);
+    set(OBJ_PWR_PIN_S23, ObjKind::Mmio, 0x0340_0000 + 0x0090_0000 + 0x1000 * 23, 1, 0);
+    set(OBJ_PWR_PIN_E78, ObjKind::Mmio, 0x0340_0000 + 0x0010_0000 + 0x1000 * 78, 1, 0);
+    set(OBJ_PWR_PIN_N79, ObjKind::Mmio, 0x0340_0000 + 0x0050_0000 + 0x1000 * 79, 1, 0);
+    set(OBJ_PWR_PIN_N104, ObjKind::Mmio, 0x0340_0000 + 0x0050_0000 + 0x1000 * 104, 1, 0);
+    set(OBJ_PWR_PIN_N117, ObjKind::Mmio, 0x0340_0000 + 0x0050_0000 + 0x1000 * 117, 1, 0);
     set(OBJ_UFS_GCC, ObjKind::Mmio, 0x0010_0000 + 0x77000, 1, 0);
     set(OBJ_UFS_HC, ObjKind::Mmio, 0x01D8_4000, 3, 0);
     set(OBJ_UFS_PHY, ObjKind::Mmio, 0x01D8_7000, 1, 0);
