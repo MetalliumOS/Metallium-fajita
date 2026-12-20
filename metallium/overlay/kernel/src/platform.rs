@@ -976,6 +976,10 @@ pub const OBJ_PWR_PIN_E78: u16 = PLATFORM_EXT_FIRST + 65;
 pub const OBJ_PWR_PIN_N79: u16 = PLATFORM_EXT_FIRST + 66;
 pub const OBJ_PWR_PIN_N104: u16 = PLATFORM_EXT_FIRST + 67;
 pub const OBJ_PWR_PIN_N117: u16 = PLATFORM_EXT_FIRST + 68;
+/// The camera's receive side, first chain: CSID 0 (1 page at 0x0ACB_3000), CSI PHY 0 (1 page at 0x0AC6_5000) and VFE 0 (4 pages at 0x0ACA_F000).
+pub const OBJ_CAM_CSID0: u16 = PLATFORM_EXT_FIRST + 69;
+pub const OBJ_CAM_CSIPHY0: u16 = PLATFORM_EXT_FIRST + 70;
+pub const OBJ_CAM_VFE0: u16 = PLATFORM_EXT_FIRST + 71;
 pub const OBJ_DSI_PKT: u16 = PLATFORM_EXT_FIRST + 1;
 pub const DSI0: usize = 0x0AE9_4000;
 pub const DSI_PKT_OFF: usize = 0x200_0000;
@@ -1068,7 +1072,7 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
     }
     if role == 28 {
         grant(0, Kind::Endpoint, crate::ipc::EP_POWERD, R_SEND); // the power service: the sensors' I/O rail
-        for (slot, obj) in [(1, OBJ_PWR_CAMCC), (2, OBJ_PWR_GCC_G0B), (3, OBJ_PWR_CCI), (4, OBJ_PWR_PINS_CAM), (5, OBJ_PWR_PINS_CAME), (6, OBJ_PWR_PIN_S23), (7, OBJ_PWR_PIN_E78), (8, OBJ_PWR_PIN_N79), (9, OBJ_PWR_PIN_N104), (10, OBJ_PWR_PIN_N117)] {
+        for (slot, obj) in [(1, OBJ_PWR_CAMCC), (2, OBJ_PWR_GCC_G0B), (3, OBJ_PWR_CCI), (4, OBJ_PWR_PINS_CAM), (5, OBJ_PWR_PINS_CAME), (6, OBJ_PWR_PIN_S23), (7, OBJ_PWR_PIN_E78), (8, OBJ_PWR_PIN_N79), (9, OBJ_PWR_PIN_N104), (10, OBJ_PWR_PIN_N117), (11, OBJ_CAM_CSID0), (12, OBJ_CAM_CSIPHY0), (13, OBJ_CAM_VFE0)] {
             grant(slot, Kind::Memory, obj, R_MAP | R_WRITE | R_INFO);
         }
     }
@@ -1366,6 +1370,9 @@ pub fn probe_devices() {
     set(OBJ_PWR_PIN_E78, ObjKind::Mmio, 0x0340_0000 + 0x0010_0000 + 0x1000 * 78, 1, 0);
     set(OBJ_PWR_PIN_N79, ObjKind::Mmio, 0x0340_0000 + 0x0050_0000 + 0x1000 * 79, 1, 0);
     set(OBJ_PWR_PIN_N104, ObjKind::Mmio, 0x0340_0000 + 0x0050_0000 + 0x1000 * 104, 1, 0);
+    set(OBJ_CAM_CSID0, ObjKind::Mmio, 0x0ACB_3000, 1, 0);
+    set(OBJ_CAM_CSIPHY0, ObjKind::Mmio, 0x0AC6_5000, 1, 0);
+    set(OBJ_CAM_VFE0, ObjKind::Mmio, 0x0ACA_F000, 4, 0);
     set(OBJ_PWR_PIN_N117, ObjKind::Mmio, 0x0340_0000 + 0x0050_0000 + 0x1000 * 117, 1, 0);
     set(OBJ_UFS_GCC, ObjKind::Mmio, 0x0010_0000 + 0x77000, 1, 0);
     set(OBJ_UFS_HC, ObjKind::Mmio, 0x01D8_4000, 3, 0);

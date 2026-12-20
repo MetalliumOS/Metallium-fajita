@@ -16,6 +16,12 @@ const SVC_CCI: u64 = 3;
 const SVC_PINS_CAM: u64 = 4;
 const SVC_PINS_CAME: u64 = 5;
 const SVC_PIN_CAM1: [u64; 5] = [6, 7, 8, 9, 10];
+const SVC_CSID0: u64 = 11;
+const SVC_CSIPHY0: u64 = 12;
+const SVC_VFE0: u64 = 13;
+const CSID0_VA: usize = 0x8028_0000;
+const CSIPHY0_VA: usize = 0x8029_0000;
+const VFE0_VA: usize = 0x802A_0000; // 4 pages
 const CAMCC_VA: usize = 0xB240_0000; // 16 pages: a big handle
 const PINS_CAME_VA: usize = 0xB250_0000; // 21 pages: a big handle
 const GCC_G0B_VA: usize = 0x8020_0000;
@@ -53,6 +59,10 @@ struct Cam {
     pins_came: usize,
     /// GPIO 23, 78, 79, 104, 117 (single pages): the other two sensors' reset and supply enables.
     pin_cam1: [usize; 5],
+    /// The first receive chain: CSID 0, CSI PHY 0, VFE 0.
+    csid0: usize,
+    csiphy0: usize,
+    vfe0: usize,
 }
 
 impl Cam {
@@ -353,6 +363,45 @@ impl Cam {
 }
 
 
+// ---- the receive side, first chain (Linux `camcc-sdm845.c`: IFE0 GDSC 0x9004; RCGs cphy_rx 0x9060, ife_0 0x900C, ife_0_csid 0x9038, csi0phytimer 0x5004; branches csiphy0 0x5020,
+// csi0phytimer 0x501C, ife_0 0x9024, ife_0_axi 0x907C, ife_0_csid 0x9050, ife_0_cphy_rx 0x9078; `camss.c` `csiphy_res_845` / `csid_res_845` / `vfe_res_845` for which clocks each block takes) ----
+impl Cam {
+    /// A root clock generator set to the crystal (source 0, divider 1), through the update handshake.
+    fn rcg_xo(&self, rcg: usize) -> bool {
+        wr(self.camcc, rcg + 4, 0);
+        wr(self.camcc, rcg, rd(self.camcc, rcg) | 1);
+        spin(|| rd(self.camcc, rcg) & 1 == 0)
+    }
+
+    /// Read-only look at the first receive chain: IFE 0's power domain on, its clocks and the PHY's from the crystal, then the first registers of CSID 0, CSI PHY 0 and VFE 0 (nothing in them
+    /// is written). The crystal's 19.2 MHz is far below what a real image needs, and enough to make the blocks answer.
+    fn camera_csi(&self) {
+        if self.csid0 == 0 || self.csiphy0 == 0 || self.vfe0 == 0 {
+            println!("[camerad] csi: windows missing");
+            return;
+        }
+        let g = rd(self.camcc, CAMCC_IFE0_GDSCR);
+        let keep = g & !(0xFFF << 12 | 1 << 2 | 1 << 1);
+        wr(self.camcc, CAMCC_IFE0_GDSCR, keep | 2 << 20 | 2 << 16 | 8 << 12);
+        wr(self.camcc, CAMCC_IFE0_GDSCR, (keep | 2 << 20 | 2 << 16 | 8 << 12) & !GDSC_SW_COLLAPSE);
+        let on = spin(|| rd(self.camcc, CAMCC_IFE0_GDSCR) & GDSC_PWR_ON != 0);
+        println!("[camerad] csi: IFE 0 domain {} (GDSCR {:#x})", if on { "on" } else { "did not come on" }, rd(self.camcc, CAMCC_IFE0_GDSCR));
+        if !on {
+            return;
+        }
+        for (name, rcg) in [("cphy_rx", 0x9060), ("ife_0", 0x900C), ("ife_0_csid", 0x9038), ("csi0phytimer", 0x5004)] {
+            println!("[camerad] csi: {name} source {}", if self.rcg_xo(rcg) { "set" } else { "did not update" });
+        }
+        for (name, off) in [("csiphy0", 0x5020), ("csi0phytimer", 0x501C), ("ife_0", 0x9024), ("ife_0_axi", 0x907C), ("ife_0_csid", 0x9050), ("ife_0_cphy_rx", 0x9078)] {
+            let ok = self.branch(self.camcc, off, false);
+            println!("[camerad] csi: {name} clock {} (CBCR {:#x})", if ok { "on" } else { "did not start" }, rd(self.camcc, off));
+        }
+        for (name, base) in [("CSID 0", self.csid0), ("CSI PHY 0", self.csiphy0), ("VFE 0", self.vfe0)] {
+            println!("[camerad] csi: {name}: {:#x} {:#x} {:#x} {:#x}", rd(base, 0), rd(base, 4), rd(base, 8), rd(base, 0xC));
+        }
+    }
+}
+
 pub fn camerad() -> ! {
     println!("[camerad] service starting");
     let map = |slot: u64, at: usize| if cap_info(slot).0 >= 0 && mem_map(slot, at, true) == 0 { va(at) } else { 0 };
@@ -363,12 +412,19 @@ pub fn camerad() -> ! {
         pins_cam: map(SVC_PINS_CAM, PINS_CAM_VA),
         pins_came: map(SVC_PINS_CAME, PINS_CAME_VA),
         pin_cam1: core::array::from_fn(|i| map(SVC_PIN_CAM1[i], PIN_CAM1_VA + 0x10000 * i)),
+        csid0: map(SVC_CSID0, CSID0_VA),
+        csiphy0: map(SVC_CSIPHY0, CSIPHY0_VA),
+        vfe0: map(SVC_VFE0, VFE0_VA),
     };
     // (debug builds only; see the module comment)
     if let Some(mode) = option_env!("FAJITA_CAMERA_PROBE") {
         c.camera_probe();
         if matches!(mode, "cci" | "sensor") {
             c.camera_cci();
+        }
+        if matches!(mode, "csi") {
+            c.camera_cci();
+            c.camera_csi();
         }
         if mode == "sensor" {
             c.camera_sensors();
