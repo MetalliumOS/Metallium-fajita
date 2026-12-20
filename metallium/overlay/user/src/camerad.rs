@@ -8,6 +8,8 @@ use crate::powerd::{ask, OP_CAMERA_RAIL};
 use crate::*;
 use core::ptr::{read_volatile, write_volatile};
 
+include!("camerad_tables.rs");
+
 /// Capability slots (granted by the platform) and where each window is mapped; the big ones (more than 16 pages) use big handles.
 const SLOT_POWERD: u64 = 0;
 const SVC_CAMCC: u64 = 1;
@@ -161,6 +163,8 @@ const CCI_IRQ_STATUS_0: usize = 0xC0C;
 /// One sensor as the vendor tree wires it: CCI master, master clock (camcc RCG and branch offsets, the clock's pin), and the reset and the two supply enables.
 struct CamSensor {
     name: &'static str,
+    /// 7-bit I2C address on its CCI master.
+    addr: u32,
     master: usize,
     mclk_rcg: usize,
     mclk_cbcr: usize,
@@ -171,9 +175,9 @@ struct CamSensor {
 }
 
 const CAM_SENSORS: [CamSensor; 3] = [
-    CamSensor { name: "rear 0", master: 0, mclk_rcg: 0x4004, mclk_cbcr: 0x401C, mclk_pin: 13, reset: 28, vana: 27, vdig: 8 },
-    CamSensor { name: "rear 1", master: 1, mclk_rcg: 0x4044, mclk_cbcr: 0x405C, mclk_pin: 15, reset: 23, vana: 78, vdig: 79 },
-    CamSensor { name: "front", master: 0, mclk_rcg: 0x4024, mclk_cbcr: 0x403C, mclk_pin: 14, reset: 9, vana: 104, vdig: 117 },
+    CamSensor { name: "rear 0", addr: 0x1A, master: 0, mclk_rcg: 0x4004, mclk_cbcr: 0x401C, mclk_pin: 13, reset: 28, vana: 27, vdig: 8 },
+    CamSensor { name: "rear 1", addr: 0x10, master: 1, mclk_rcg: 0x4044, mclk_cbcr: 0x405C, mclk_pin: 15, reset: 23, vana: 78, vdig: 79 },
+    CamSensor { name: "front", addr: 0x10, master: 0, mclk_rcg: 0x4024, mclk_cbcr: 0x403C, mclk_pin: 14, reset: 9, vana: 104, vdig: 117 },
 ];
 
 impl Cam {
@@ -298,14 +302,39 @@ impl Cam {
     /// Power one sensor as the vendor tree wires it (I/O rail `vsa1`, analogue and digital enables, 19.2 MHz master clock, reset released last), read the model id of what answers on its
     /// CCI master, and switch everything off again. The BOB rail is the system's and stays as it is.
     fn camera_sensor(&self, s: &CamSensor) {
-        println!("[camerad] sensor {}: powering up (CCI master {}, clock pin {})", s.name, s.master, s.mclk_pin);
-        if [s.reset, s.vana, s.vdig].iter().any(|&n| self.cam_pin(n) == 0) || self.cam_pin(s.mclk_pin) == 0 {
-            println!("[camerad] sensor {}: a pin window is missing", s.name);
+        if !self.camera_sensor_on(s, false) {
             return;
         }
-        wr(self.camcc, s.mclk_rcg + 4, 0);
-        wr(self.camcc, s.mclk_rcg, rd(self.camcc, s.mclk_rcg) | 1);
-        let upd = spin(|| rd(self.camcc, s.mclk_rcg) & 1 == 0);
+        let mut found = 0;
+        for addr in 0x08..=0x77u32 {
+            if let Some(b) = self.cci_read(s.master, addr, 1) {
+                found += 1;
+                println!("[camerad] sensor {}: address {addr:#x} answers a read ({:#x})", s.name, b[0]);
+                // a Sony sensor's model id is at register 0x0016 (16-bit register address, big-endian value)
+                if self.cci_write(s.master, addr, &[0x00, 0x16]) {
+                    if let Some(id) = self.cci_read(s.master, addr, 2) {
+                        println!("[camerad] sensor {}: address {addr:#x} register 0x0016 = {:#x}", s.name, u16::from_be_bytes([id[0], id[1]]));
+                    }
+                }
+            }
+        }
+        println!("[camerad] sensor {}: scan done, {found} answered", s.name);
+        self.camera_sensor_off(s);
+    }
+
+    fn power_ok(&self, s: &CamSensor) -> bool {
+        self.cci != 0 && self.pins_cam != 0 && self.pins_came != 0 && [s.reset, s.vana, s.vdig, s.mclk_pin].iter().all(|&n| self.cam_pin(n) != 0)
+    }
+
+    /// Power one sensor (I/O rail, analogue and digital enables, master clock, reset released last); `mclk24` runs the master clock at 24 MHz from PLL2 (the PLLs must be up) instead of the
+    /// crystal's 19.2 MHz. The CCI must have been reset (`cci_init`).
+    fn camera_sensor_on(&self, s: &CamSensor, mclk24: bool) -> bool {
+        println!("[camerad] sensor {}: powering up (CCI master {}, clock pin {})", s.name, s.master, s.mclk_pin);
+        if !self.power_ok(s) {
+            println!("[camerad] sensor {}: a pin window is missing", s.name);
+            return false;
+        }
+        let upd = if mclk24 { self.rcg_set(s.mclk_rcg, 1, 19, Some((1, 2))) } else { self.rcg_xo(s.mclk_rcg) };
         let mclk = upd && self.branch(self.camcc, s.mclk_cbcr, false);
         println!("[camerad] sensor {}: master clock {} (CBCR {:#x})", s.name, if mclk { "on" } else { "did not start" }, rd(self.camcc, s.mclk_cbcr));
         for n in [s.reset, s.vana, s.vdig] {
@@ -322,20 +351,10 @@ impl Cam {
         sleep_us(2_000);
         self.cam_gpio(s.reset, true);
         sleep_us(10_000);
-        let mut found = 0;
-        for addr in 0x08..=0x77u32 {
-            if let Some(b) = self.cci_read(s.master, addr, 1) {
-                found += 1;
-                println!("[camerad] sensor {}: address {addr:#x} answers a read ({:#x})", s.name, b[0]);
-                // a Sony sensor's model id is at register 0x0016 (16-bit register address, big-endian value)
-                if self.cci_write(s.master, addr, &[0x00, 0x16]) {
-                    if let Some(id) = self.cci_read(s.master, addr, 2) {
-                        println!("[camerad] sensor {}: address {addr:#x} register 0x0016 = {:#x}", s.name, u16::from_be_bytes([id[0], id[1]]));
-                    }
-                }
-            }
-        }
-        println!("[camerad] sensor {}: scan done, {found} answered", s.name);
+        true
+    }
+
+    fn camera_sensor_off(&self, s: &CamSensor) {
         self.cam_gpio(s.reset, false);
         wr(self.cam_pin(s.mclk_pin), 0, 1 << 2 | 1); // pull-down
         self.cam_gpio(s.vdig, false);
@@ -457,6 +476,132 @@ impl Cam {
     }
 }
 
+// ---- the sensor link: IMX519 (rear 0) -> CSI PHY 0 -> CSID 0, checked through the CSID's interrupt status (no DMA) ----
+const CSIPHY_COMMON: usize = 0x800; // the common registers CTRLn at +0x800 + 4 n
+const CSID_RST_STROBES: usize = 0x10;
+const CSID_RX_IRQ_STATUS: usize = 0x20;
+const CSID_RX_IRQ_MASK: usize = 0x24;
+const CSID_RX_IRQ_CLEAR: usize = 0x28;
+const CSID_TOP_IRQ_STATUS: usize = 0x70;
+const CSID_TOP_IRQ_MASK: usize = 0x74;
+const CSID_TOP_IRQ_CLEAR: usize = 0x78;
+const CSID_IRQ_CMD: usize = 0x80;
+const CSID_RX_CFG0: usize = 0x100;
+const CSID_RX_CFG1: usize = 0x104;
+/// CSID 0 is the full version: RDI n's registers are at 0x300 + 0x100 n and its interrupt registers at 0x40 + 0x10 n.
+const fn csid_rdi_cfg0(n: usize) -> usize {
+    0x300 + 0x100 * n
+}
+
+impl Cam {
+    fn sensor_write(&self, s: &CamSensor, reg: u16, val: u8) -> bool {
+        self.cci_write(s.master, s.addr, &[(reg >> 8) as u8, reg as u8, val])
+    }
+
+    fn sensor_table(&self, s: &CamSensor, t: &[(u16, u8)]) -> usize {
+        t.iter().filter(|&&(r, v)| !self.sensor_write(s, r, v)).count()
+    }
+
+    fn sensor_read16(&self, s: &CamSensor, reg: u16) -> Option<u16> {
+        if !self.cci_write(s.master, s.addr, &[(reg >> 8) as u8, reg as u8]) {
+            return None;
+        }
+        self.cci_read(s.master, s.addr, 2).map(|b| u16::from_be_bytes([b[0], b[1]]))
+    }
+
+    /// CSI PHY 0 for two data lanes (`csiphy_lanes_enable`, gen2 lane table, settle count from the 408 MHz link and the 240 MHz timer clock).
+    fn csiphy0_on(&self) {
+        let p = self.csiphy0;
+        let ctl = |n: usize| CSIPHY_COMMON + 4 * n;
+        wr(p, ctl(0), 1); // reset
+        sleep_us(8_000);
+        wr(p, ctl(0), 0);
+        // t_hs_settle = 85 ns + 6 UI (UI = half the bit period); settle = t_hs_settle / timer period - 6
+        let ui = 1_000_000_000_000u64 / 408_000_000 / 2;
+        let settle = ((85_000 + 6 * ui) / (1_000_000_000_000u64 / 240_000_000) - 6) as u32;
+        wr(p, ctl(5), 1 << 7 | 1 << 0 | 1 << 2); // clock enable, data lanes 0 and 1 (bit 2 x lane)
+        wr(p, ctl(6), 1);
+        wr(p, ctl(7), 2);
+        wr(p, ctl(0), 0);
+        for &(reg, val, kind) in CSIPHY_LANE_SDM845 {
+            match kind {
+                2 => {}
+                1 => wr(p, reg as usize, settle & 0xFF),
+                _ => wr(p, reg as usize, val as u32),
+            }
+        }
+        for i in 11..22 {
+            wr(p, ctl(i), 0); // all interrupts off
+        }
+        println!("[camerad] link: CSI PHY 0 lanes on, settle count {settle}");
+    }
+
+    /// CSID 0 (`csid_reset`, `__csid_configure_rx`, `__csid_configure_rdi_stream`): two lanes from PHY 0, RDI 0 taking RAW10 (data type 0x2B) of virtual channel 0, payload only.
+    fn csid0_on(&self) {
+        let c = self.csid0;
+        wr(c, CSID_TOP_IRQ_CLEAR, 1);
+        wr(c, CSID_IRQ_CMD, 1);
+        wr(c, CSID_TOP_IRQ_MASK, 1);
+        wr(c, CSID_IRQ_CMD, 1);
+        wr(c, CSID_RST_STROBES, 0x1E);
+        let done = spin(|| rd(c, CSID_TOP_IRQ_STATUS) & 1 != 0);
+        wr(c, CSID_TOP_IRQ_CLEAR, 1);
+        wr(c, CSID_IRQ_CMD, 1);
+        println!("[camerad] link: CSID 0 reset {}", if done { "done" } else { "did not finish" });
+        wr(c, CSID_RX_CFG0, 1 | 0x10 << 4); // two active lanes, lane assignment 0 then 1, PHY 0, D-PHY
+        wr(c, CSID_RX_CFG1, 1 << 0 | 1 << 6); // ECC correction, MISR
+        wr(c, CSID_RX_IRQ_MASK, 0xFFFF_FFFF);
+        wr(c, 0x44, 0xFFFF_FFFF); // RDI 0's interrupt mask
+        let cfg = 1 << 0 | 1 << 1 | 1 << 2 | 0xF << 12 | 0x2B << 16;
+        wr(c, csid_rdi_cfg0(0), cfg);
+        wr(c, csid_rdi_cfg0(0) + 4, 2);
+        for (off, v) in [(0x0C, 0), (0x10, 1), (0x14, 0), (0x18, 1), (0x24, 0), (0x28, 1), (0x2C, 0), (0x30, 1)] {
+            wr(c, csid_rdi_cfg0(0) + off, v);
+        }
+        wr(c, csid_rdi_cfg0(0) + 8, 0);
+        wr(c, csid_rdi_cfg0(0), cfg | 1 << 31);
+        wr(c, csid_rdi_cfg0(0) + 8, 1); // resume at a frame boundary
+    }
+
+    /// The link test: rear 0 powered, programmed for 1280x720 with the colour-bar pattern, streaming for 300 ms; the CSID's raw status registers are read and cleared along the way.
+    fn camera_link(&self) {
+        let s = &CAM_SENSORS[0];
+        if self.csid0 == 0 || self.csiphy0 == 0 || !self.power_ok(s) {
+            println!("[camerad] link: windows missing");
+            return;
+        }
+        self.camera_sensor_on(s, true);
+        let id = self.sensor_read16(s, 0x0016);
+        println!("[camerad] link: sensor model id {id:x?}");
+        if id == Some(0x0519) {
+            self.csiphy0_on();
+            self.csid0_on();
+            let bad = self.sensor_table(s, IMX519_COMMON) + self.sensor_table(s, IMX519_1280X720);
+            println!("[camerad] link: {bad} sensor registers were not acknowledged");
+            let _ = self.sensor_write(s, 0x0600, 2); // test pattern: colour bars
+            let _ = self.sensor_write(s, 0x0100, 1); // stream on
+            let (mut rx, mut rdi, mut top) = (0u32, 0u32, 0u32);
+            for _ in 0..60 {
+                sleep_us(5_000);
+                let (a, b, t) = (rd(self.csid0, CSID_RX_IRQ_STATUS), rd(self.csid0, 0x40), rd(self.csid0, CSID_TOP_IRQ_STATUS));
+                wr(self.csid0, CSID_RX_IRQ_CLEAR, a);
+                wr(self.csid0, 0x48, b);
+                wr(self.csid0, CSID_TOP_IRQ_CLEAR, t);
+                wr(self.csid0, CSID_IRQ_CMD, 1);
+                rx |= a;
+                rdi |= b;
+                top |= t;
+            }
+            println!("[camerad] link: CSID 0 status seen while streaming: RX {rx:#x}, RDI 0 {rdi:#x}, top {top:#x}");
+            let _ = self.sensor_write(s, 0x0100, 0); // stream off
+            wr(self.csid0, csid_rdi_cfg0(0), 0);
+            wr(self.csiphy0, CSIPHY_COMMON + 4 * 5, 0);
+            wr(self.csiphy0, CSIPHY_COMMON + 4 * 6, 0);
+        }
+        self.camera_sensor_off(s);
+    }
+}
+
 pub fn camerad() -> ! {
     println!("[camerad] service starting");
     let map = |slot: u64, at: usize| if cap_info(slot).0 >= 0 && mem_map(slot, at, true) == 0 { va(at) } else { 0 };
@@ -480,6 +625,14 @@ pub fn camerad() -> ! {
         if matches!(mode, "csi") {
             c.camera_cci();
             c.camera_csi(false);
+        }
+        if mode == "link" {
+            c.camera_cci();
+            c.camera_plls();
+            c.camera_csi(true);
+            if c.cci_init() {
+                c.camera_link();
+            }
         }
         if mode == "pll" {
             c.camera_cci();
