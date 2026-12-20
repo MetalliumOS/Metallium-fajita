@@ -1,0 +1,380 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! The OnePlus 6T's camera service (role 28): the camera clock controller, the CCI (the sensors' I2C master), the sensors' pins, their power-up and the sensor probe. The kernel gives it only the
+//! camera's register windows (its own task: the power service has no capability slots left); the one thing it asks the power service for is the sensors' 1.8 V I/O rail (RPMh resource
+//! `vsa1`, `OP_CAMERA_RAIL`: the power service owns the RPMh channel). Debug builds run what `FAJITA_CAMERA_PROBE` names: `1` the clock controller only, `cci` also the CCI clock and pins,
+//! `sensor` also each sensor's power-up and I2C scan (read only; everything is switched off again). Linux `gcc-sdm845.c`, `camcc-sdm845.c`, `i2c-qcom-cci.c`, `pinctrl-sdm845.c` and the
+//! vendor tree's `fajita.dtsi` (see `HARDWARE-NOTES.md`, *Camera*).
+use crate::powerd::{ask, OP_CAMERA_RAIL};
+use crate::*;
+use core::ptr::{read_volatile, write_volatile};
+
+/// Capability slots (granted by the platform) and where each window is mapped; the big ones (more than 16 pages) use big handles.
+const SLOT_POWERD: u64 = 0;
+const SVC_CAMCC: u64 = 1;
+const SVC_GCC_G0B: u64 = 2;
+const SVC_CCI: u64 = 3;
+const SVC_PINS_CAM: u64 = 4;
+const SVC_PINS_CAME: u64 = 5;
+const SVC_PIN_CAM1: [u64; 5] = [6, 7, 8, 9, 10];
+const CAMCC_VA: usize = 0xB240_0000; // 16 pages: a big handle
+const PINS_CAME_VA: usize = 0xB250_0000; // 21 pages: a big handle
+const GCC_G0B_VA: usize = 0x8020_0000;
+const CCI_VA: usize = 0x8021_0000; // 4 pages
+const PINS_CAM_VA: usize = 0x8022_0000; // 8 pages
+const PIN_CAM1_VA: usize = 0x8023_0000; // five single pages, 0x10000 apart (small windows live below 0x8040_0000)
+
+const CBCR_ENABLE: u32 = 1;
+const CBCR_OFF: u32 = 1 << 31;
+const GDSC_PWR_ON: u32 = 1 << 31;
+const GDSC_SW_COLLAPSE: u32 = 1;
+
+fn rd(base: usize, off: usize) -> u32 {
+    // SAFETY: `base` is the address of a device window mapped by `camerad` (or 0 for a missing one, which no caller reads), `off` inside it; volatile because it is device memory.
+    unsafe { read_volatile((base + off) as *const u32) }
+}
+
+fn wr(base: usize, off: usize, v: u32) {
+    // SAFETY: as `rd`.
+    unsafe { write_volatile((base + off) as *mut u32, v) }
+}
+
+fn spin(mut done: impl FnMut() -> bool) -> bool {
+    (0..2_000_000).any(|_| done())
+}
+
+/// The camera's windows (0: the kernel gave none).
+struct Cam {
+    camcc: usize,
+    g0b: usize,
+    cci: usize,
+    /// GPIO 13..=20 (SOUTH tile): the sensors' master clocks and the two CCI buses.
+    pins_cam: usize,
+    /// GPIO 8..=28 (EAST tile): the sensors' reset and supply enables.
+    pins_came: usize,
+    /// GPIO 23, 78, 79, 104, 117 (single pages): the other two sensors' reset and supply enables.
+    pin_cam1: [usize; 5],
+}
+
+impl Cam {
+    /// A clock branch: enable it and (unless its status bit is a vote) wait for it to run.
+    fn branch(&self, base: usize, off: usize, voted: bool) -> bool {
+        wr(base, off, rd(base, off) | CBCR_ENABLE);
+        voted || spin(|| rd(base, off) & CBCR_OFF == 0)
+    }
+}
+
+// ---- the camera's clock side (Linux `gcc-sdm845.c`: gcc_camera_ahb 0xB008, gcc_camera_axi 0xB020 (voted), gcc_camera_xo 0xB02C; `camcc-sdm845.c`: titan_top GDSC 0xB134, IFE0 0x9004,
+// IFE1 0xA004, PLL0 at 0x0 (Fabia)) ----
+const CAMCC_TITAN_GDSCR: usize = 0xB134;
+const CAMCC_IFE0_GDSCR: usize = 0x9004;
+const CAMCC_IFE1_GDSCR: usize = 0xA004;
+
+impl Cam {
+    /// Read-only look at the camera clock controller: the three GCC branches it needs, then a few of its registers (nothing in camcc is written).
+    fn camera_probe(&self) {
+        if self.camcc == 0 || self.g0b == 0 {
+            println!("[camerad] camera probe: no windows");
+            return;
+        }
+        for (off, voted) in [(0x008, false), (0x02C, false), (0x020, true)] {
+            let ok = self.branch(self.g0b, off, voted);
+            println!("[camerad] camera: GCC branch {:#x} {} (CBCR {:#x})", 0xB000 + off, if ok { "on" } else { "did not start" }, rd(self.g0b, off));
+        }
+        for (name, off) in [("PLL0 mode", 0x0), ("titan_top GDSCR", CAMCC_TITAN_GDSCR), ("IFE0 GDSCR", CAMCC_IFE0_GDSCR), ("IFE1 GDSCR", CAMCC_IFE1_GDSCR)] {
+            println!("[camerad] camera: camcc {name} = {:#x}", rd(self.camcc, off));
+        }
+    }
+}
+
+const CAMCC_CCI_CBCR: usize = 0xB0F0;
+const CAMCC_CCI_RCG: usize = 0xB0D8;
+const CAMCC_BRANCHES: [(&str, usize); 3] = [("camnoc_axi", 0xB124), ("soc_ahb", 0xB13C), ("cpas_ahb", 0xB11C)];
+/// The camera control interface's registers: hardware version at +0.
+const CCI_HW_VERSION: usize = 0x0;
+
+impl Cam {
+    /// The CCI's two buses: GPIO 17 and 18 (bus 0), 19 and 20 (bus 1), function `cci_i2c` (1), pull-up, 2 mA (`sdm845.dtsi` cci0/cci1 default states; `pinctrl-sdm845.c`).
+    fn camera_cci_pins(&self) {
+        if self.pins_cam == 0 {
+            println!("[camerad] camera: no pin window");
+            return;
+        }
+        for n in 17..=20 {
+            wr(self.pins_cam, 0x1000 * (n - 13), 1 << 2 | 3);
+        }
+        println!("[camerad] camera: CCI pins set (GPIO 17 CFG {:#x}, 20 CFG {:#x})", rd(self.pins_cam, 0x1000 * 4), rd(self.pins_cam, 0x1000 * 7));
+    }
+
+    /// The camera's top power domain and the CCI's clock (from the crystal: the RCG's reset source, divider 1), then the CCI's version register.
+    fn camera_cci(&self) {
+        if self.cci == 0 {
+            println!("[camerad] camera: no CCI window");
+            return;
+        }
+        // titan_top (`POLL_CFG_GDSCR`: the status is GDSCR bit 31): wait times as `gdsc_init`, then the collapse bit cleared
+        let g = rd(self.camcc, CAMCC_TITAN_GDSCR);
+        let keep = g & !(0xFFF << 12 | 1 << 2 | 1 << 1);
+        wr(self.camcc, CAMCC_TITAN_GDSCR, keep | 2 << 20 | 2 << 16 | 8 << 12);
+        wr(self.camcc, CAMCC_TITAN_GDSCR, (keep | 2 << 20 | 2 << 16 | 8 << 12) & !GDSC_SW_COLLAPSE);
+        let on = spin(|| rd(self.camcc, CAMCC_TITAN_GDSCR) & GDSC_PWR_ON != 0);
+        println!("[camerad] camera: titan_top {} (GDSCR {:#x})", if on { "on" } else { "did not come on" }, rd(self.camcc, CAMCC_TITAN_GDSCR));
+        if !on {
+            return;
+        }
+        for (name, off) in CAMCC_BRANCHES {
+            let ok = self.branch(self.camcc, off, false);
+            println!("[camerad] camera: camcc {name} {} (CBCR {:#x})", if ok { "on" } else { "did not start" }, rd(self.camcc, off));
+        }
+        // the CCI's source: crystal (source 0), no divider, through the update handshake
+        wr(self.camcc, CAMCC_CCI_RCG + 4, 0);
+        wr(self.camcc, CAMCC_CCI_RCG, rd(self.camcc, CAMCC_CCI_RCG) | 1);
+        let upd = spin(|| rd(self.camcc, CAMCC_CCI_RCG) & 1 == 0);
+        let ok = upd && self.branch(self.camcc, CAMCC_CCI_CBCR, false);
+        println!("[camerad] camera: CCI clock {} (CBCR {:#x})", if ok { "on" } else { "did not start" }, rd(self.camcc, CAMCC_CCI_CBCR));
+        if ok {
+            println!("[camerad] camera: CCI hardware version {:#x}", rd(self.cci, CCI_HW_VERSION));
+            self.camera_cci_pins();
+        }
+    }
+}
+
+// ---- the CCI masters and the three sensors (Linux `drivers/i2c/busses/i2c-qcom-cci.c`; `camcc-sdm845.c` mclk RCGs and branches; the vendor `fajita.dtsi` for the wiring) ----
+const CCI_RESET_CMD: usize = 0x004;
+const CCI_QUEUE_START: usize = 0x008;
+const CCI_HALT_REQ: usize = 0x034;
+const CCI_IRQ_GLOBAL_CLEAR: usize = 0xC00;
+const CCI_IRQ_MASK_0: usize = 0xC04;
+const CCI_IRQ_CLEAR_0: usize = 0xC08;
+const CCI_IRQ_STATUS_0: usize = 0xC0C;
+
+
+/// One sensor as the vendor tree wires it: CCI master, master clock (camcc RCG and branch offsets, the clock's pin), and the reset and the two supply enables.
+struct CamSensor {
+    name: &'static str,
+    master: usize,
+    mclk_rcg: usize,
+    mclk_cbcr: usize,
+    mclk_pin: usize,
+    reset: usize,
+    vana: usize,
+    vdig: usize,
+}
+
+const CAM_SENSORS: [CamSensor; 3] = [
+    CamSensor { name: "rear 0", master: 0, mclk_rcg: 0x4004, mclk_cbcr: 0x401C, mclk_pin: 13, reset: 28, vana: 27, vdig: 8 },
+    CamSensor { name: "rear 1", master: 1, mclk_rcg: 0x4044, mclk_cbcr: 0x405C, mclk_pin: 15, reset: 23, vana: 78, vdig: 79 },
+    CamSensor { name: "front", master: 0, mclk_rcg: 0x4024, mclk_cbcr: 0x403C, mclk_pin: 14, reset: 9, vana: 104, vdig: 117 },
+];
+
+impl Cam {
+    /// The address of GPIO `n`'s CFG register in the camera's windows (0: none; GPIO 13..=20 are SOUTH tile, 23 SOUTH, 8..=28 EAST, 78 EAST, 79/104/117 NORTH).
+    fn cam_pin(&self, n: usize) -> usize {
+        match n {
+            13..=20 if self.pins_cam != 0 => self.pins_cam + 0x1000 * (n - 13),
+            23 => self.pin_cam1[0],
+            8..=28 if self.pins_came != 0 => self.pins_came + 0x1000 * (n - 8),
+            78 => self.pin_cam1[1],
+            79 => self.pin_cam1[2],
+            104 => self.pin_cam1[3],
+            117 => self.pin_cam1[4],
+            _ => 0,
+        }
+    }
+
+    fn cam_gpio(&self, n: usize, level: bool) {
+        let a = self.cam_pin(n);
+        if a != 0 {
+            wr(a, 4, (level as u32) << 1);
+            wr(a, 0, 1 << 9); // function gpio, output, no pull, 2 mA
+        }
+    }
+
+    fn cci_status_wait(&self, mask: u32) -> Option<u32> {
+        let mut st = 0;
+        let ok = spin(|| {
+            st = rd(self.cci, CCI_IRQ_STATUS_0);
+            st & mask != 0
+        });
+        wr(self.cci, CCI_IRQ_CLEAR_0, st);
+        wr(self.cci, CCI_IRQ_GLOBAL_CLEAR, 1);
+        ok.then_some(st)
+    }
+
+    /// Reset the controller and set both masters' timing for fast mode at the crystal's 19.2 MHz (the driver's table).
+    fn cci_init(&self) -> bool {
+        wr(self.cci, CCI_IRQ_MASK_0, 0x0011_1111 | 1 << 24 | 3 << 25 | 0x18000ee6 | 0x60ee6000);
+        wr(self.cci, CCI_RESET_CMD, 0x0f73f3f7);
+        if self.cci_status_wait(1 << 24).is_none() {
+            return false;
+        }
+        for m in 0..2 {
+            // thigh 20, tlow 28, tsu_sto 21, tsu_sta 21, thd_dat 13, thd_sta 18, tbuf 32, trdhld 6, tsp 3
+            wr(self.cci, 0x100 + 0x100 * m, 20 << 16 | 28);
+            wr(self.cci, 0x104 + 0x100 * m, 21 << 16 | 21);
+            wr(self.cci, 0x108 + 0x100 * m, 13 << 16 | 18);
+            wr(self.cci, 0x10C + 0x100 * m, 32);
+            wr(self.cci, 0x110 + 0x100 * m, 1 << 8 | 6 << 4 | 3);
+        }
+        true
+    }
+
+    /// After a NACK or an error: halt master `m`, wait for the acknowledgement and reset it, as the driver does.
+    fn cci_recover(&self, m: usize) {
+        wr(self.cci, CCI_HALT_REQ, 1 << m);
+        let _ = self.cci_status_wait(1 << (25 + m));
+        wr(self.cci, CCI_RESET_CMD, if m == 0 { 0x3f1 } else { 0x3f001 });
+        let _ = self.cci_status_wait(1 << 24);
+    }
+
+    /// One read of `len` (1..=3) bytes from 7-bit `addr` on master `m`, queue 1: a NACK or an error returns None.
+    fn cci_read(&self, m: usize, addr: u32, len: u32) -> Option<[u8; 4]> {
+        let (q, load) = (1usize, 0x310 + 0x200 * m + 0x100);
+        wr(self.cci, load, 1 | (addr & 0x7F) << 4);
+        wr(self.cci, load, 10 | len << 4);
+        let cur = rd(self.cci, 0x304 + 0x200 * m + 0x100 * q);
+        wr(self.cci, 0x300 + 0x200 * m + 0x100 * q, cur);
+        wr(self.cci, CCI_QUEUE_START, 1 << (m * 2 + q));
+        let (done, err) = (1u32 << (12 * m) | 1 << (12 * m + 8), if m == 0 { 0x18000ee6 } else { 0x60ee6000 });
+        let st = self.cci_status_wait(done | err)?;
+        if st & err != 0 {
+            self.cci_recover(m);
+            return None;
+        }
+        let words = rd(self.cci, 0x11C + 0x100 * m);
+        let mut out = [0u8; 4];
+        let (mut idx, mut first) = (0, true);
+        for _ in 0..words {
+            let v = rd(self.cci, 0x118 + 0x100 * m);
+            for i in 0..4 {
+                if first {
+                    first = false; // the first byte of the first word is not data
+                    continue;
+                }
+                if idx < 4 && idx < len as usize {
+                    out[idx] = (v >> (i * 8)) as u8;
+                    idx += 1;
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// One write of `data` (up to 8 bytes) to 7-bit `addr` on master `m`, queue 0: true when acknowledged.
+    fn cci_write(&self, m: usize, addr: u32, data: &[u8]) -> bool {
+        let load_reg = 0x310 + 0x200 * m;
+        let mut load = [0u8; 12];
+        load[0] = 9 | (data.len() as u8) << 4;
+        load[1..1 + data.len()].copy_from_slice(data);
+        wr(self.cci, load_reg, 1 | (addr & 0x7F) << 4);
+        for c in load[..1 + data.len()].chunks(4) {
+            let mut w = [0u8; 4];
+            w[..c.len()].copy_from_slice(c);
+            wr(self.cci, load_reg, u32::from_le_bytes(w));
+        }
+        wr(self.cci, load_reg, 8 | 1 << 8);
+        let cur = rd(self.cci, 0x304 + 0x200 * m);
+        wr(self.cci, 0x300 + 0x200 * m, cur);
+        wr(self.cci, CCI_QUEUE_START, 1 << (m * 2));
+        let (done, err) = (1u32 << (12 * m + 4), if m == 0 { 0x18000ee6 } else { 0x60ee6000 });
+        match self.cci_status_wait(done | err) {
+            Some(st) if st & err == 0 => true,
+            _ => {
+                self.cci_recover(m);
+                false
+            }
+        }
+    }
+
+    /// Power one sensor as the vendor tree wires it (I/O rail `vsa1`, analogue and digital enables, 19.2 MHz master clock, reset released last), read the model id of what answers on its
+    /// CCI master, and switch everything off again. The BOB rail is the system's and stays as it is.
+    fn camera_sensor(&self, s: &CamSensor) {
+        println!("[camerad] sensor {}: powering up (CCI master {}, clock pin {})", s.name, s.master, s.mclk_pin);
+        if [s.reset, s.vana, s.vdig].iter().any(|&n| self.cam_pin(n) == 0) || self.cam_pin(s.mclk_pin) == 0 {
+            println!("[camerad] sensor {}: a pin window is missing", s.name);
+            return;
+        }
+        wr(self.camcc, s.mclk_rcg + 4, 0);
+        wr(self.camcc, s.mclk_rcg, rd(self.camcc, s.mclk_rcg) | 1);
+        let upd = spin(|| rd(self.camcc, s.mclk_rcg) & 1 == 0);
+        let mclk = upd && self.branch(self.camcc, s.mclk_cbcr, false);
+        println!("[camerad] sensor {}: master clock {} (CBCR {:#x})", s.name, if mclk { "on" } else { "did not start" }, rd(self.camcc, s.mclk_cbcr));
+        for n in [s.reset, s.vana, s.vdig] {
+            self.cam_gpio(n, false);
+        }
+        let r = ask(SLOT_POWERD, OP_CAMERA_RAIL, 1);
+        println!("[camerad] sensor {}: I/O rail (vsa1) 1800 mV on: {r:?}", s.name);
+        sleep_us(2_000);
+        self.cam_gpio(s.vana, true);
+        sleep_us(2_000);
+        self.cam_gpio(s.vdig, true);
+        sleep_us(2_000);
+        wr(self.cam_pin(s.mclk_pin), 0, 1 << 2); // cam_mclk, no pull, 2 mA
+        sleep_us(2_000);
+        self.cam_gpio(s.reset, true);
+        sleep_us(10_000);
+        let mut found = 0;
+        for addr in 0x08..=0x77u32 {
+            if let Some(b) = self.cci_read(s.master, addr, 1) {
+                found += 1;
+                println!("[camerad] sensor {}: address {addr:#x} answers a read ({:#x})", s.name, b[0]);
+                // a Sony sensor's model id is at register 0x0016 (16-bit register address, big-endian value)
+                if self.cci_write(s.master, addr, &[0x00, 0x16]) {
+                    if let Some(id) = self.cci_read(s.master, addr, 2) {
+                        println!("[camerad] sensor {}: address {addr:#x} register 0x0016 = {:#x}", s.name, u16::from_be_bytes([id[0], id[1]]));
+                    }
+                }
+            }
+        }
+        println!("[camerad] sensor {}: scan done, {found} answered", s.name);
+        self.cam_gpio(s.reset, false);
+        wr(self.cam_pin(s.mclk_pin), 0, 1 << 2 | 1); // pull-down
+        self.cam_gpio(s.vdig, false);
+        self.cam_gpio(s.vana, false);
+        let r = ask(SLOT_POWERD, OP_CAMERA_RAIL, 0);
+        wr(self.camcc, s.mclk_cbcr, rd(self.camcc, s.mclk_cbcr) & !CBCR_ENABLE);
+        println!("[camerad] sensor {}: off ({r:?})", s.name);
+    }
+
+    /// The three sensors one after the other.
+    fn camera_sensors(&self) {
+        if self.cci == 0 || self.pins_cam == 0 || self.pins_came == 0 {
+            println!("[camerad] sensor: windows missing");
+            return;
+        }
+        if !self.cci_init() {
+            println!("[camerad] sensor: the CCI did not reset");
+            return;
+        }
+        println!("[camerad] sensor: CCI reset, both masters' timing set");
+        for s in &CAM_SENSORS {
+            self.camera_sensor(s);
+        }
+    }
+}
+
+
+pub fn camerad() -> ! {
+    println!("[camerad] service starting");
+    let map = |slot: u64, at: usize| if cap_info(slot).0 >= 0 && mem_map(slot, at, true) == 0 { va(at) } else { 0 };
+    let c = Cam {
+        camcc: map(SVC_CAMCC, CAMCC_VA),
+        g0b: map(SVC_GCC_G0B, GCC_G0B_VA),
+        cci: map(SVC_CCI, CCI_VA),
+        pins_cam: map(SVC_PINS_CAM, PINS_CAM_VA),
+        pins_came: map(SVC_PINS_CAME, PINS_CAME_VA),
+        pin_cam1: core::array::from_fn(|i| map(SVC_PIN_CAM1[i], PIN_CAM1_VA + 0x10000 * i)),
+    };
+    // (debug builds only; see the module comment)
+    if let Some(mode) = option_env!("FAJITA_CAMERA_PROBE") {
+        c.camera_probe();
+        if matches!(mode, "cci" | "sensor") {
+            c.camera_cci();
+        }
+        if mode == "sensor" {
+            c.camera_sensors();
+        }
+    }
+    loop {
+        sleep(60_000);
+    }
+}

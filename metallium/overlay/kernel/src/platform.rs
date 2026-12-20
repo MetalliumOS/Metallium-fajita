@@ -1053,16 +1053,6 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
         grant(18, Kind::Memory, OBJ_PWR_GCC_G8A, R_MAP | R_WRITE | R_INFO);
         grant(19, Kind::Memory, OBJ_PWR_GCC_G34, R_MAP | R_WRITE | R_INFO);
         grant(20, Kind::Memory, OBJ_PWR_GCC_G38, R_MAP | R_WRITE | R_INFO);
-        grant(22, Kind::Memory, OBJ_PWR_CAMCC, R_MAP | R_WRITE | R_INFO);
-        grant(23, Kind::Memory, OBJ_PWR_GCC_G0B, R_MAP | R_WRITE | R_INFO);
-        grant(24, Kind::Memory, OBJ_PWR_CCI, R_MAP | R_WRITE | R_INFO);
-        grant(25, Kind::Memory, OBJ_PWR_PINS_CAM, R_MAP | R_WRITE | R_INFO);
-        grant(26, Kind::Memory, OBJ_PWR_PINS_CAME, R_MAP | R_WRITE | R_INFO);
-        grant(27, Kind::Memory, OBJ_PWR_PIN_S23, R_MAP | R_WRITE | R_INFO);
-        grant(28, Kind::Memory, OBJ_PWR_PIN_E78, R_MAP | R_WRITE | R_INFO);
-        grant(29, Kind::Memory, OBJ_PWR_PIN_N79, R_MAP | R_WRITE | R_INFO);
-        grant(30, Kind::Memory, OBJ_PWR_PIN_N104, R_MAP | R_WRITE | R_INFO);
-        grant(31, Kind::Memory, OBJ_PWR_PIN_N117, R_MAP | R_WRITE | R_INFO);
     }
     if role == 4 && option_env!("FAJITA_UFS").is_some() {
         grant(8, Kind::Memory, OBJ_UFS_GCC, R_MAP | R_WRITE | R_INFO);
@@ -1075,6 +1065,12 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
         grant(2, Kind::Memory, OBJ_UFS_HC, R_MAP | R_WRITE | R_INFO);
         grant(3, Kind::Memory, OBJ_UFS_PHY, R_MAP | R_WRITE | R_INFO);
         grant(4, Kind::Memory, OBJ_UFS_DMA, R_MAP | R_WRITE | R_INFO);
+    }
+    if role == 28 {
+        grant(0, Kind::Endpoint, crate::ipc::EP_POWERD, R_SEND); // the power service: the sensors' I/O rail
+        for (slot, obj) in [(1, OBJ_PWR_CAMCC), (2, OBJ_PWR_GCC_G0B), (3, OBJ_PWR_CCI), (4, OBJ_PWR_PINS_CAM), (5, OBJ_PWR_PINS_CAME), (6, OBJ_PWR_PIN_S23), (7, OBJ_PWR_PIN_E78), (8, OBJ_PWR_PIN_N79), (9, OBJ_PWR_PIN_N104), (10, OBJ_PWR_PIN_N117)] {
+            grant(slot, Kind::Memory, obj, R_MAP | R_WRITE | R_INFO);
+        }
     }
     if role == 26 && FW_UP.load(Relaxed) {
         grant(0, Kind::Endpoint, crate::ipc::EP_FWD, R_RECV);
@@ -1152,6 +1148,10 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
 
 pub fn spawn_extra_tasks() {
     crate::task::spawn(24, "powerd", metallium_sched::Class::Interactive, true);
+    // the camera's task (FAJITA_CAMERA=1 at build time): only debug builds run it for now
+    if option_env!("FAJITA_CAMERA").is_some() {
+        crate::task::spawn(28, "camerad", metallium_sched::Class::Interactive, true);
+    }
     // the modem's task (FAJITA_MODEM=1 at build time): until it has a purpose in every image it starts only where asked
     if option_env!("FAJITA_MODEM").is_some() {
         let tid = crate::task::spawn(25, "modemd", metallium_sched::Class::Interactive, true);

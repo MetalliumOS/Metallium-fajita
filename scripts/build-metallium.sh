@@ -190,8 +190,8 @@ fi
 # The touchscreen (user/src/touch.rs, this overlay's): a pointer source for the general input driver (role 14), which already turns absolute
 # pointer events into what the lock screen's on-screen keyboard reads. Four hooks, each checked: the module, polling it with the other devices,
 # counting it as a device, and reporting "has a pointer".
-patch "$STAGE/user/src/main.rs" '^mod kbd;$' 'mod kbd;\nmod touch; \/\/ (the phone'"'"'s touchscreen: metallium-fajita overlay)\nmod buttons; \/\/ (its volume and power keys: the same)\nmod i2c;\nmod gauge; \/\/ (its battery gauge)\nmod power; \/\/ (the battery status for other tasks)\nmod haptics; \/\/ (its vibration motor)\nmod ufsd; \/\/ (its UFS storage)' 1
-patch "$STAGE/user/src/main.rs" '^        26 => fwd::fwd(),$' '        26 => fwd::fwd(),\n        27 => ufsd::ufsd(),' 1
+patch "$STAGE/user/src/main.rs" '^mod kbd;$' 'mod kbd;\nmod touch; \/\/ (the phone'"'"'s touchscreen: metallium-fajita overlay)\nmod buttons; \/\/ (its volume and power keys: the same)\nmod i2c;\nmod gauge; \/\/ (its battery gauge)\nmod power; \/\/ (the battery status for other tasks)\nmod haptics; \/\/ (its vibration motor)\nmod ufsd; \/\/ (its UFS storage)\nmod camerad; \/\/ (its camera service)' 1
+patch "$STAGE/user/src/main.rs" '^        26 => fwd::fwd(),$' '        26 => fwd::fwd(),\n        27 => ufsd::ufsd(),\n        28 => camerad::camerad(),' 1
 # the network driver is the Wi-Fi's (the phone has no virtio-net): wlan-net moves frames between netd and modemd
 patch "$STAGE/user/src/main.rs" '^mod ufsd; \/\/ (its UFS storage)$' 'mod ufsd; \/\/ (its UFS storage)\nmod wlannet; \/\/ (its network driver: the Wi-Fi, through modemd)' 1
 patch "$STAGE/user/src/main.rs" '^        18 => netdrv::net_driver(),$' '        18 => wlannet::wlannet(),' 1

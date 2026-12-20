@@ -14,6 +14,8 @@ fn main() {
         "FAJITA_GPU3D_BLIT",
         "FAJITA_GPU3D_DISPLAY",
         "FAJITA_MODEM",
+        "FAJITA_CAMERA",
+        "FAJITA_CAMERA_PROBE",
         "FAJITA_MODEM_LOAD",
         "FAJITA_MODEM_SSR",
         "FAJITA_MODEM_EARLY",
