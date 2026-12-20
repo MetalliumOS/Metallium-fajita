@@ -1891,12 +1891,73 @@ struct Heard {
 struct WifiPages {
     status: usize,
     cmd: usize,
+    /// The frame exchange with the network driver (`metallium_wifi::page::frames`), after the command page.
+    frames: usize,
     seq: u32,
     /// The number of the last command taken.
     last: u32,
 }
 
 impl WifiPages {
+    fn rd(&self, at: usize) -> u32 {
+        // SAFETY: `at` is one of the exchange's word offsets, inside its mapped pages
+        unsafe { read_volatile((self.frames + at) as *const u32) }
+    }
+    fn wr(&self, at: usize, v: u32) {
+        // SAFETY: as `rd`
+        unsafe { write_volatile((self.frames + at) as *mut u32, v) }
+    }
+
+    /// The link for the network driver: up with the station's address (it then tells netd, which asks DHCP), or down.
+    fn link(&self, up: bool, mac: &[u8; 6]) {
+        use metallium_wifi::page::frames as fx;
+        self.wr(fx::LINK, 0);
+        dsb_st();
+        if up {
+            for (i, b) in mac.iter().enumerate() {
+                // SAFETY: the address bytes lie in the exchange's words page
+                unsafe { write_volatile((self.frames + fx::MAC + i) as *mut u8, *b) };
+            }
+            // (frames to send from before are stale)
+            self.wr(fx::TX_TAIL, self.rd(fx::TX_HEAD));
+            dsb_st();
+            self.wr(fx::LINK, 1);
+        }
+    }
+
+    /// A received frame (Ethernet) for the network driver, if its ring has room.
+    fn push_rx(&self, eth: &[u8]) -> bool {
+        use metallium_wifi::page::frames as fx;
+        let (head, tail) = (self.rd(fx::RX_HEAD), self.rd(fx::RX_TAIL));
+        if fx::waiting(head, tail) >= fx::SLOTS || eth.len() > fx::MAX_FRAME {
+            return false;
+        }
+        let at = self.frames + fx::rx_slot(head as usize);
+        // SAFETY: the slot lies inside the exchange's mapped pages (length bounded above)
+        unsafe { core::ptr::copy_nonoverlapping(eth.as_ptr(), (at + 4) as *mut u8, eth.len()) };
+        // SAFETY: as above
+        unsafe { write_volatile(at as *mut u32, eth.len() as u32) };
+        dsb_st();
+        self.wr(fx::RX_HEAD, head.wrapping_add(1));
+        true
+    }
+
+    /// The next frame (Ethernet) the network driver wants sent, copied into `out`: its length.
+    fn pop_tx(&self, out: &mut [u8]) -> Option<usize> {
+        use metallium_wifi::page::frames as fx;
+        let (head, tail) = (self.rd(fx::TX_HEAD), self.rd(fx::TX_TAIL));
+        if fx::waiting(head, tail) == 0 {
+            return None;
+        }
+        let at = self.frames + fx::tx_slot(tail as usize);
+        // SAFETY: the slot lies inside the exchange's mapped pages
+        let n = (unsafe { read_volatile(at as *const u32) } as usize).min(fx::MAX_FRAME).min(out.len());
+        // SAFETY: as above
+        unsafe { core::ptr::copy_nonoverlapping((at + 4) as *const u8, out.as_mut_ptr(), n) };
+        self.wr(fx::TX_TAIL, tail.wrapping_add(1));
+        Some(n)
+    }
+
     fn open() -> Option<WifiPages> {
         let r = mem_map(SLOT_WIFI, WIFI_VA, true);
         if r != 0 {
@@ -1906,7 +1967,7 @@ impl WifiPages {
         let (status, cmd) = (va(WIFI_VA), va(WIFI_VA) + metallium_wifi::page::PAGE);
         // SAFETY: the command page is mapped at `cmd`
         let last = unsafe { read_volatile(cmd as *const u32) };
-        Some(WifiPages { status, cmd, seq: 0, last })
+        Some(WifiPages { status, cmd, frames: cmd + metallium_wifi::page::PAGE, seq: 0, last })
     }
 
     fn write(&mut self, st: &metallium_wifi::page::Status) {
@@ -2208,7 +2269,7 @@ fn wlan_wmi(
     use metallium_qcom::htt;
     use metallium_wifi::sta::{self, Station};
     const MGMT_BUF: usize = 0xA0000;
-    const DATA_BUF: usize = 0xA4000;
+    const DATA_BUF: usize = 0xA4000; // (32 x 2 KiB: a frame's buffer is reused only after 31 others, long after the chip has read it)
     let mut ring = [0u64; 64];
     for (i, a) in ring.iter_mut().enumerate() {
         *a = pa + 0x60000 + (i as u64) * htt::RX_BUF as u64;
@@ -2321,7 +2382,7 @@ fn wlan_wmi(
     macro_rules! data_tx {
         ($f:expr, $plain:expr) => {{
             let f: &[u8] = $f;
-            let id = tx_id % 4;
+            let id = tx_id % 32;
             tx_id = tx_id.wrapping_add(1);
             let fo = DATA_BUF + id as usize * 0x800;
             // SAFETY: inside the mapped DMA window
@@ -2337,7 +2398,11 @@ fn wlan_wmi(
             let bn = htt::tx_frm(&mut body, &tf, f).unwrap_or(0);
             let ok = bn > 0 && send_on(&mut src4, 1, seq_htt, 0, &body[..bn]);
             seq_htt = seq_htt.wrapping_add(1);
-            println!("[modemd] wifi: data frame of {} bytes sent through HTT (msdu {id}): {ok}", f.len());
+            if !$plain && !ok {
+                println!("[modemd] wifi: a data frame of {} bytes was not taken by the chip", f.len());
+            } else if $plain {
+                println!("[modemd] wifi: data frame of {} bytes sent through HTT (msdu {id}): {ok}", f.len());
+            }
             ok
         }};
     }
@@ -2377,15 +2442,46 @@ fn wlan_wmi(
             let _ = htt_drain!();
             hd.mgmt.clear();
             hd.evs.clear();
+            pages.link(false, &mac);
         }};
     }
+    let (mut data_seq, mut rx_frames, mut tx_frames, mut stat_at) = (0u16, 0u32, 0u32, ticks_us());
+    // (the data path's frame buffers, once, on the heap: this function's stack frame sits deep in a 64 KiB stack)
+    let mut eth = alloc::vec![0u8; 1600];
+    let mut wf = alloc::vec![0u8; 1700];
     loop {
-        pump!(50, |_: &Heard| false);
+        // (a link up is polled often: the frames between netd and the access point wait on this loop)
+        if link.is_some() {
+            pump!(2, |h: &Heard| !h.htt.is_empty());
+        } else {
+            pump!(50, |_: &Heard| false);
+        }
         serve();
-        // (received data is not used before stage 4, but its buffers go back to the chip; a deauthentication ends the link)
-        let _ = htt_drain!();
+        // data from the access point: as Ethernet frames to the network driver (without a link, the buffers only go back to the chip)
+        let (frames, _) = htt_drain!();
+        if link.is_some() {
+            for f in &frames {
+                if let Ok(n) = metallium_wifi::frame::data_to_ethernet(f, &mut eth) {
+                    if pages.push_rx(&eth[..n]) {
+                        rx_frames += 1;
+                    }
+                }
+            }
+        }
         if let Some((sta, bssid)) = link.as_mut() {
             let bssid = *bssid;
+            // frames netd wants sent: to the access point as native wifi data, encrypted by the chip with the pairwise key
+            while let Some(n) = pages.pop_tx(&mut eth) {
+                data_seq = (data_seq + 1) & 0xFFF;
+                if let Ok((_, t)) = metallium_wifi::frame::ethernet_to_data(&eth[..n], &bssid, &mac, true, data_seq, &mut wf) {
+                    data_tx!(&wf[..t], false);
+                    tx_frames += 1;
+                }
+            }
+            if ticks_us() - stat_at > 30_000_000 {
+                stat_at = ticks_us();
+                println!("[modemd] wifi: {rx_frames} frames received, {tx_frames} sent so far");
+            }
             let mut out = [0u8; sta::OUT_MIN];
             let mut gone = hd.evs.iter().any(|e| e.0 == wmi::ev::PEER_STA_KICKOUT);
             for (f, dbm) in core::mem::take(&mut hd.mgmt) {
@@ -2595,7 +2691,8 @@ fn wlan_wmi(
                 pass.fill(0);
                 match outcome {
                     Ok((sta, bssid)) => {
-                        println!("[modemd] wifi: connected (the address comes with stage 4)");
+                        println!("[modemd] wifi: connected: the network driver is told (netd asks DHCP next)");
+                        pages.link(true, &mac);
                         link = Some((sta, bssid));
                         st.state = State::Connected;
                         st.failure = Failure::None;

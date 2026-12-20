@@ -843,8 +843,12 @@ static WLAN_DMA_UP: AtomicBool = AtomicBool::new(false);
 /// (window service `op::WIFI`), slots 27 and 28.
 pub const OBJ_WIFI_STATUS: u16 = PLATFORM_EXT_FIRST + 55;
 pub const OBJ_WIFI_CMD: u16 = PLATFORM_EXT_FIRST + 56;
-/// Both pages as one object (status, then commands), for the modem task: its capability table has no two slots to spare.
+/// Both pages as one object (status, then commands), for the modem task: its capability table has no two slots to spare. The frame exchange follows them
+/// (`metallium_wifi::page::frames`, 9 pages: Ethernet frames between modemd and the network driver), in the same object for modemd and as `OBJ_WIFI_FRAMES`
+/// for the network driver (role 18, `wlan-net`), which serves `netd` as a virtio-net driver would.
 pub const OBJ_WIFI_BOTH: u16 = PLATFORM_EXT_FIRST + 57;
+pub const OBJ_WIFI_FRAMES: u16 = PLATFORM_EXT_FIRST + 58;
+const WIFI_FRAME_PAGES: usize = 9;
 static WIFI_PAGES_UP: AtomicBool = AtomicBool::new(false);
 pub const IPA_DMA_PAGES: usize = 64;
 /// The storage controller task's windows (role 27, `FAJITA_UFS`): the clock controller's UFS page (0x77: the UFS clocks' and power domain's status words), the host controller (3 pages at
@@ -995,6 +999,15 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
         grant(26, Kind::Memory, OBJ_MDP_PIPE, R_MAP | R_WRITE | R_INFO);
         grant(27, Kind::Memory, OBJ_FRONT2, R_MAP | R_WRITE | R_INFO);
     }
+    if role == 18 && WIFI_PAGES_UP.load(Relaxed) {
+        // the network driver for the Wi-Fi (`wlan-net`): netd's endpoint, its packet buffers, its ring, its kick, and the frames modemd exchanges (the slots
+        // of the virtio-net driver, which this machine does not have)
+        grant(0, Kind::Endpoint, crate::ipc::EP_NET, R_SEND);
+        grant(4, Kind::Memory, OBJ_NET_BUFS, R_MAP | R_WRITE);
+        grant(5, Kind::Memory, OBJ_NET_RING, R_MAP | R_WRITE);
+        grant(6, Kind::Irq, IRQ_NET, R_RECV);
+        grant(7, Kind::Memory, OBJ_WIFI_FRAMES, R_MAP | R_WRITE);
+    }
     if role == 13 && WIFI_PAGES_UP.load(Relaxed) {
         grant(27, Kind::Memory, OBJ_WIFI_STATUS, R_MAP | R_GRANT); // (only to give on, read only, to the Settings app)
         grant(28, Kind::Memory, OBJ_WIFI_CMD, R_MAP | R_WRITE | R_GRANT);
@@ -1128,6 +1141,11 @@ pub fn spawn_extra_tasks() {
     if AUDIO_UP.load(Relaxed) {
         crate::task::spawn(20, "audiod", metallium_sched::Class::Interactive, true);
     }
+    if WIFI_PAGES_UP.load(Relaxed) {
+        // the network: the Wi-Fi's network driver and the network service (DHCP, TCP/IP) behind it
+        crate::task::spawn(18, "wlan-net", metallium_sched::Class::Interactive, true);
+        crate::task::spawn(19, "netd", metallium_sched::Class::Interactive, true);
+    }
 }
 
 /// The display driver's view of the screen, written by the kernel into its command page at `HANDOVER_INFO` (u32 words): magic "FJTA",
@@ -1220,17 +1238,24 @@ pub fn probe_devices() {
                 }
                 None => kprintln!("[wlan] no contiguous memory for the copy engines' rings"),
             }
-            match mem::alloc_contig(2, mem::OWNER_KERNEL) {
-                Some(pa) => {
+            let pages = 2 + WIFI_FRAME_PAGES;
+            let net = (mem::alloc_contig(NET_BUF_PAGES, mem::OWNER_KERNEL), mem::alloc(mem::OWNER_KERNEL));
+            match (mem::alloc_contig(pages, mem::OWNER_KERNEL), net) {
+                (Some(pa), (Some(bufs), Some(ring))) => {
                     // SAFETY: kernel-owned pages just allocated, in the direct map
-                    unsafe { core::ptr::write_bytes(crate::frame::phys::va(pa) as *mut u8, 0, 2 * mem::PAGE) };
-                    crate::cache::clean(pa, 2 * mem::PAGE);
+                    unsafe { core::ptr::write_bytes(crate::frame::phys::va(pa) as *mut u8, 0, pages * mem::PAGE) };
+                    crate::cache::clean(pa, pages * mem::PAGE);
                     set(OBJ_WIFI_STATUS, ObjKind::Dma, pa, 1, 0);
                     set(OBJ_WIFI_CMD, ObjKind::Dma, pa + mem::PAGE, 1, 0);
-                    set(OBJ_WIFI_BOTH, ObjKind::Dma, pa, 2, 0);
+                    set(OBJ_WIFI_BOTH, ObjKind::Dma, pa, pages, 0);
+                    set(OBJ_WIFI_FRAMES, ObjKind::Dma, pa + 2 * mem::PAGE, WIFI_FRAME_PAGES, 0);
+                    // the network service's ring and packet buffers (as a virtio-net device's: `devices::setup_net`), and the programs' network sessions
+                    set(OBJ_NET_BUFS, ObjKind::Dma, bufs, NET_BUF_PAGES, 0);
+                    set(OBJ_NET_RING, ObjKind::Ram, ring, 1, 0);
+                    crate::obj::make_sessions(OBJ_SHM_NET_REGION, OBJ_SHM_NET_PROG0, 1);
                     WIFI_PAGES_UP.store(true, Relaxed);
                 }
-                None => kprintln!("[wlan] no pages for the Wi-Fi status and commands"),
+                _ => kprintln!("[wlan] no pages for the Wi-Fi status, commands, frames and the network service"),
             }
         }
         if option_env!("FAJITA_IPA_START").is_some() {
