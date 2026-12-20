@@ -513,7 +513,7 @@ impl Cam {
     }
 
     /// CSI PHY 0 for two data lanes (`csiphy_lanes_enable`, gen2 lane table, settle count from the 408 MHz link and the 240 MHz timer clock).
-    fn csiphy0_on(&self) {
+    fn csiphy0_on(&self, settle_override: Option<u32>) {
         let p = self.csiphy0;
         let ctl = |n: usize| CSIPHY_COMMON + 4 * n;
         wr(p, ctl(0), 1); // reset
@@ -521,9 +521,9 @@ impl Cam {
         wr(p, ctl(0), 0);
         // t_hs_settle = 85 ns + 6 UI (UI = half the bit period); settle = t_hs_settle / timer period - 6
         let ui = 1_000_000_000_000u64 / 408_000_000 / 2;
-        let settle = ((85_000 + 6 * ui) / (1_000_000_000_000u64 / 240_000_000) - 6) as u32;
+        let settle = settle_override.unwrap_or(((85_000 + 6 * ui) / (1_000_000_000_000u64 / 240_000_000) - 6) as u32);
         let mut lanes = 1 << 7; // clock enable, then data lane n at bit 2 n
-        for n in 0..LINK_LANES {
+        for n in 0..4 {
             lanes |= 1 << (2 * n);
         }
         wr(p, ctl(5), lanes);
@@ -571,6 +571,39 @@ impl Cam {
         wr(c, csid_rdi_cfg0(0) + 8, 1); // resume at a frame boundary
     }
 
+    /// The CSID's own test pattern generator (no PHY, no sensor): does the receiver, its clocks and its status registers work at all?
+    fn camera_tpg(&self) {
+        if self.csid0 == 0 {
+            return;
+        }
+        let c = self.csid0;
+        self.csid0_on();
+        wr(c, 0x604, 1 << 10); // virtual channel 0, one shot
+        wr(c, 0x608, 0x740 | 0x3ff << 12);
+        wr(c, 0x60C, 0x1234_5678);
+        wr(c, 0x610, 720 | 1280 << 16);
+        wr(c, 0x614, 0x2B);
+        wr(c, 0x618, 0 | 0xBE << 4 | 2 << 16); // incrementing payload, 10-bit
+        wr(c, 0x640, 0);
+        wr(c, 0x644, 0);
+        wr(c, 0x600, 1 | 1 << 1 | 1 << 2 | (LINK_LANES - 1) << 4 | 0x64 << 8 | 0xA << 20);
+        let (mut rx, mut rdi, mut top) = (0u32, 0u32, 0u32);
+        for _ in 0..60 {
+            sleep_us(5_000);
+            let (a, b, t) = (rd(c, CSID_RX_IRQ_STATUS), rd(c, 0x40), rd(c, CSID_TOP_IRQ_STATUS));
+            wr(c, CSID_RX_IRQ_CLEAR, a);
+            wr(c, 0x48, b);
+            wr(c, CSID_TOP_IRQ_CLEAR, t);
+            wr(c, CSID_IRQ_CMD, 1);
+            rx |= a;
+            rdi |= b;
+            top |= t;
+        }
+        println!("[camerad] tpg: CSID 0 test pattern status: RX {rx:#x}, RDI 0 {rdi:#x}, top {top:#x}");
+        wr(c, 0x600, 0);
+        wr(c, csid_rdi_cfg0(0), 0);
+    }
+
     /// The link test: rear 0 powered, programmed for 1280x720 with the colour-bar pattern, streaming for 300 ms; the CSID's raw status registers are read and cleared along the way.
     fn camera_link(&self) {
         let s = &CAM_SENSORS[0];
@@ -583,27 +616,49 @@ impl Cam {
         let id = self.sensor_read16(s, 0x0016);
         println!("[camerad] link: sensor model id {id:x?}");
         if id == Some(0x0519) {
-            self.csiphy0_on();
+            self.csiphy0_on(None);
             self.csid0_on();
             let mut bad = self.sensor_table(s, IMX519_COMMON) + self.sensor_table(s, IMX519_1280X720);
             if LINK_LANES == 4 {
                 bad += self.sensor_write(s, 0x0114, 3) as usize ^ 1; // CSI_LANE_MODE: four lanes
             }
             println!("[camerad] link: {bad} sensor registers were not acknowledged");
+            let phy_status = |this: &Self| {
+                let mut v = [0u32; 11];
+                for (i, x) in v.iter_mut().enumerate() {
+                    *x = rd(this.csiphy0, CSIPHY_COMMON + 0xB0 + 4 * i);
+                }
+                v
+            };
+            println!("[camerad] link: PHY status before streaming {:x?}, sensor 0x0114 {:x?} 0x0808 {:x?} 0x0136 {:x?}", phy_status(self), self.sensor_read16(s, 0x0114), self.sensor_read16(s, 0x0808), self.sensor_read16(s, 0x0136));
             let _ = self.sensor_write(s, 0x0600, 2); // test pattern: colour bars
             let _ = self.sensor_write(s, 0x0100, 1); // stream on
             let (mut rx, mut rdi, mut top) = (0u32, 0u32, 0u32);
-            for _ in 0..60 {
-                sleep_us(5_000);
-                let (a, b, t) = (rd(self.csid0, CSID_RX_IRQ_STATUS), rd(self.csid0, 0x40), rd(self.csid0, CSID_TOP_IRQ_STATUS));
-                wr(self.csid0, CSID_RX_IRQ_CLEAR, a);
-                wr(self.csid0, 0x48, b);
-                wr(self.csid0, CSID_TOP_IRQ_CLEAR, t);
-                wr(self.csid0, CSID_IRQ_CMD, 1);
-                rx |= a;
-                rdi |= b;
-                top |= t;
+            // sweep which PHY lanes the receiver reads (the board may wire the sensor's lanes to other PHY lanes)
+            for first in 0..4u32 {
+                for second in 0..4u32 {
+                    if first == second {
+                        continue;
+                    }
+                    wr(self.csid0, CSID_RX_CFG0, (LINK_LANES - 1) | (first | second << 4 | 2 << 8 | 3 << 12) << 4);
+                    let (mut r1, mut r2) = (0u32, 0u32);
+                    for _ in 0..8 {
+                        sleep_us(5_000);
+                        let (a, b, t) = (rd(self.csid0, CSID_RX_IRQ_STATUS), rd(self.csid0, 0x40), rd(self.csid0, CSID_TOP_IRQ_STATUS));
+                        wr(self.csid0, CSID_RX_IRQ_CLEAR, a);
+                        wr(self.csid0, 0x48, b);
+                        wr(self.csid0, CSID_TOP_IRQ_CLEAR, t);
+                        wr(self.csid0, CSID_IRQ_CMD, 1);
+                        r1 |= a;
+                        r2 |= b;
+                        top |= t;
+                    }
+                    println!("[camerad] link: sweep lanes {first},{second}: RX {r1:#x} RDI {r2:#x}");
+                    rx |= r1;
+                    rdi |= r2;
+                }
             }
+            println!("[camerad] link: PHY readback ctl5 {:#x} ctl6 {:#x} ctl7 {:#x} 0x410 {:#x} 0x438 {:#x} 0x604 {:#x} 0x700 {:#x} 0x704 {:#x} version {:#x}", rd(self.csiphy0, CSIPHY_COMMON + 20), rd(self.csiphy0, CSIPHY_COMMON + 24), rd(self.csiphy0, CSIPHY_COMMON + 28), rd(self.csiphy0, 0x410), rd(self.csiphy0, 0x438), rd(self.csiphy0, 0x604), rd(self.csiphy0, 0x700), rd(self.csiphy0, 0x704), rd(self.csiphy0, 0));
             let mut ph = [0u32; 11];
             for (i, v) in ph.iter_mut().enumerate() {
                 *v = rd(self.csiphy0, CSIPHY_COMMON + 0xB0 + 4 * i);
@@ -611,6 +666,8 @@ impl Cam {
             println!("[camerad] link: CSI PHY 0 status {ph:x?}");
             println!("[camerad] link: CSID 0 cfg {:#x} {:#x} rdi cfg {:#x} ctrl {:#x}, camcc csi0 CBCRs ife_0_csid {:#x} cphy_rx {:#x} csiphy0 {:#x}", rd(self.csid0, CSID_RX_CFG0), rd(self.csid0, CSID_RX_CFG1), rd(self.csid0, csid_rdi_cfg0(0)), rd(self.csid0, csid_rdi_cfg0(0) + 8), rd(self.camcc, 0x9050), rd(self.camcc, 0x9078), rd(self.camcc, 0x5020));
             println!("[camerad] link: CSID 0 status seen while streaming: RX {rx:#x}, RDI 0 {rdi:#x}, top {top:#x}");
+            let fc: [Option<u16>; 3] = [self.sensor_read16(s, 0x0004), self.sensor_read16(s, 0x0100), self.sensor_read16(s, 0x0005)];
+            println!("[camerad] link: sensor registers 0x0004 {:x?} 0x0100 {:x?} 0x0005 (frame counter, high byte) {:x?}", fc[0], fc[1], fc[2]);
             let _ = self.sensor_write(s, 0x0100, 0); // stream off
             wr(self.csid0, csid_rdi_cfg0(0), 0);
             wr(self.csiphy0, CSIPHY_COMMON + 4 * 5, 0);
@@ -644,6 +701,12 @@ pub fn camerad() -> ! {
         if matches!(mode, "csi") {
             c.camera_cci();
             c.camera_csi(false);
+        }
+        if mode == "tpg" {
+            c.camera_cci();
+            c.camera_plls();
+            c.camera_csi(true);
+            c.camera_tpg();
         }
         if mode == "link" {
             c.camera_cci();
