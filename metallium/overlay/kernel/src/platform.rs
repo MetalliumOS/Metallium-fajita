@@ -275,8 +275,9 @@ pub const BANNER_SUFFIX: &str = " on OnePlus 6T (SDM845)";
 pub const SEED_SOURCE: &str = "ABL kaslr-seed ";
 /// The SDM845's application SMMU belongs to the hypervisor's set-up; the kernel does not drive it.
 pub const HAS_SMMU: bool = false;
-pub const SWAP_POOL_BYTES: usize = 8 * 1024 * 1024;
-pub const SWAP_SLOTS: usize = 8192;
+/// The compressed swap store: 256 MiB (5% of the phone's 5 GiB; it holds about three times as many pages as it takes), 200,000 pages at most.
+pub const SWAP_POOL_BYTES: usize = 256 * 1024 * 1024;
+pub const SWAP_SLOTS: usize = 200_000;
 pub const CONSOLE_HEAP_PAGES: usize = 40000; // (a full-screen window's two buffers are 4936 pages of the console's own memory)
 
 pub fn device_secret() -> Option<[u8; 32]> {
