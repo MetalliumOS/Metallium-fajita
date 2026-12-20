@@ -71,6 +71,10 @@ const SLOT_WLAN_DMA: u64 = 26;
 const WLAN_CE_VA: usize = 0xAF00_0000;
 const WLAN_SHADOW_VA: usize = 0xB600_0000;
 const WLAN_DMA_VA: usize = 0xB700_0000;
+/// The Wi-Fi pages shared with the Settings app (kernel FAJITA_WLAN; `metallium_wifi::page`): status (written here) and commands (read here).
+/// Both in one slot, status page first (the table is nearly full: the firmware store's images take the free slots from the top).
+const SLOT_WIFI: u64 = 30;
+const WIFI_VA: usize = 0x8029_0000;
 const WLAN_DMA_BYTES: usize = 0x10_0000;
 const WINDOWS: [(usize, usize); 12] = [
     (WLAN_CE_VA, metallium_qcom::ce::WINDOW_BYTES),
@@ -1713,7 +1717,6 @@ impl metallium_qcom::ce::Regs for CeWin {
 /// CE5 +0xF000, CE7 +0x11000, CE8 +0x12000, CE9 +0x13000, CE10 +0x15000, CE11 +0x17000; receive buffers from +0x20000, 2 KiB each.
 fn wlan_ce_start(s: &mut metallium_qcom::Session, node: &mut metallium_qcom::qrtr::Node) -> Result<(), &'static str> {
     use metallium_qcom::ce;
-    let _ = (s, node);
     let r = coproc_start(6);
     println!("[modemd] wlan: the chip's streams through the SMMU: {r}");
     if r != 0 {
@@ -1854,7 +1857,85 @@ fn wlan_ce_start(s: &mut metallium_qcom::Session, node: &mut metallium_qcom::qrt
     }
     let sent = send(&mut src0, 0, seq, &ce::setup_complete());
     println!("[modemd] wlan: HTC setup complete sent: {sent}");
-    wlan_wmi(&mut rings, &mut bufs64, &mut poll, &send_on, ready.credits as u32, pa, dma, &m)
+    // (while the Wi-Fi service runs, the modem's services are still answered: its WLAN domain needs the remote file system and the locator)
+    let mut serve = || {
+        node.run(s, 2, |_| false);
+    };
+    wlan_wmi(&mut rings, &mut bufs64, &mut poll, &send_on, ready.credits as u32, pa, dma, &m, &mut serve)
+}
+
+/// The Wi-Fi status page (`metallium_wifi::page`), mapped: written under its sequence word (odd while writing).
+struct WifiPages {
+    status: usize,
+    cmd: usize,
+    seq: u32,
+    /// The number of the last command taken.
+    last: u32,
+}
+
+impl WifiPages {
+    fn open() -> Option<WifiPages> {
+        let r = mem_map(SLOT_WIFI, WIFI_VA, true);
+        if r != 0 {
+            println!("[modemd] wifi: no pages for Settings ({r}): the kernel was built without them");
+            return None;
+        }
+        let (status, cmd) = (va(WIFI_VA), va(WIFI_VA) + metallium_wifi::page::PAGE);
+        // SAFETY: the command page is mapped at `cmd`
+        let last = unsafe { read_volatile(cmd as *const u32) };
+        Some(WifiPages { status, cmd, seq: 0, last })
+    }
+
+    fn write(&mut self, st: &metallium_wifi::page::Status) {
+        let mut page = alloc::vec![0u8; metallium_wifi::page::PAGE];
+        metallium_wifi::page::encode_status(st, &mut page);
+        let seq_at = (self.status + metallium_wifi::page::SEQ_AT) as *mut u32;
+        self.seq = self.seq.wrapping_add(1) | 1;
+        // SAFETY: the status page is mapped writable at `status`, a page long; the sequence word odd while it is written, even after
+        unsafe {
+            write_volatile(seq_at, self.seq);
+            dsb_st();
+            for (i, w) in page.chunks_exact(4).enumerate() {
+                if i * 4 != metallium_wifi::page::SEQ_AT {
+                    write_volatile((self.status + 4 * i) as *mut u32, u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
+                }
+            }
+            dsb_st();
+            self.seq = self.seq.wrapping_add(1);
+            write_volatile(seq_at, self.seq);
+        }
+    }
+
+    /// A new command, if Settings wrote one (its passphrase wiped from the page at once).
+    fn take(&mut self) -> Option<metallium_wifi::page::Command> {
+        // SAFETY: the command page is mapped at `cmd`
+        let n = unsafe { read_volatile(self.cmd as *const u32) };
+        if n == self.last {
+            return None;
+        }
+        self.last = n;
+        let mut page = alloc::vec![0u8; metallium_wifi::page::PAGE];
+        for (i, b) in page.iter_mut().enumerate() {
+            // SAFETY: as above
+            *b = unsafe { read_volatile((self.cmd + i) as *const u8) };
+        }
+        let c = metallium_wifi::page::decode_command(&page);
+        for i in metallium_wifi::page::PASS_AT {
+            // SAFETY: as above (writable)
+            unsafe { write_volatile((self.cmd + i) as *mut u8, 0) };
+        }
+        page.fill(0);
+        c
+    }
+}
+
+/// Whether WPA2 takes `p` as a passphrase (8 to 63 printable characters) or as the key itself (64 hexadecimal digits).
+fn wpa_passphrase_ok(p: &[u8]) -> bool {
+    match p.len() {
+        8..=63 => p.iter().all(|&b| (0x20..0x7F).contains(&b)),
+        64 => p.iter().all(u8::is_ascii_hexdigit),
+        _ => false,
+    }
 }
 
 /// WMI over the HTC endpoint 2 (pipe 3 up, pipe 2 down), credit-counted (each command one credit; the chip returns them in message trailers): SERVICE_READY (its
@@ -1870,6 +1951,7 @@ fn wlan_wmi(
     pa: u64,
     dma: usize,
     m: &CeWin,
+    serve: &mut dyn FnMut(),
 ) -> Result<(), &'static str> {
     use alloc::vec::Vec;
     use metallium_qcom::{ce, wmi};
@@ -2067,7 +2149,66 @@ fn wlan_wmi(
         let name = core::str::from_utf8(ssid).ok().filter(|s| !s.is_empty() && s.bytes().all(|b| b >= 0x20)).unwrap_or("(hidden)");
         println!("[modemd] wlan:   {name:<32} channel {ch:>3}  {dbm:>4} dBm  {}  (heard {seen}x)", if *prot { "secured" } else { "open" });
     }
-    Ok(())
+    // The Wi-Fi service for Settings: what was heard goes on the status page; commands are taken from the command page. Scans stay passive (listen only). Joining
+    // (stage 3: authentication, association, the 4-way handshake; the user agreed to the radio sending then, on Connect only) is not built yet: a Connect is
+    // answered "unsupported" and nothing is sent.
+    use metallium_wifi::page::{self as wp, Failure, State};
+    let Some(mut pages) = WifiPages::open() else { return Ok(()) };
+    let to_page = |nets: &Vec<(Vec<u8>, [u8; 6], u8, i32, bool, u32)>, st: &mut wp::Status| {
+        st.count = nets.len().min(wp::MAX_NETS) as u8;
+        for (i, (ssid, bssid, ch, dbm, prot, _)) in nets.iter().take(wp::MAX_NETS).enumerate() {
+            let mut n = wp::Net { ssid_len: ssid.len().min(32) as u8, bssid: *bssid, channel: *ch, signal: (*dbm).clamp(-128, 0) as i8, protected: *prot, ..wp::Net::default() };
+            n.ssid[..n.ssid_len as usize].copy_from_slice(&ssid[..n.ssid_len as usize]);
+            st.nets[i] = n;
+        }
+    };
+    let mut st = wp::Status { state: State::Idle, mac, ..wp::Status::default() };
+    to_page(&nets, &mut st);
+    pages.write(&st);
+    println!("[modemd] wifi: serving Settings ({} networks on the status page)", st.count);
+    loop {
+        pump!(50, |_: &Option<Vec<u8>>, _: &Option<wmi::Ready>, _: &Option<wmi::ScanEvent>, _| false);
+        serve();
+        let Some(mut c) = pages.take() else { continue };
+        st.done = c.seq;
+        match c.op {
+            wp::Op::Scan => {
+                println!("[modemd] wifi: Settings asks for a scan (passive)");
+                st.state = State::Scanning;
+                st.failure = Failure::None;
+                pages.write(&st);
+                nets.clear();
+                scan_done = None;
+                let n = wmi::start_scan(&mut msg, 0, 0, &freqs, &[]).ok_or("START_SCAN")?;
+                wmi_send!(&msg[..n], "START_SCAN (passive, again)");
+                // (in pieces, so that the modem's services are answered meanwhile)
+                let t = ticks_us();
+                while scan_done.is_none() && ticks_us() - t < 25_000_000 {
+                    pump!(200, |_: &Option<Vec<u8>>, _: &Option<wmi::Ready>, d: &Option<wmi::ScanEvent>, _| d.is_some());
+                    serve();
+                }
+                nets.sort_by(|a, b| b.3.cmp(&a.3));
+                println!("[modemd] wifi: scan ended {scan_done:?} after {} ms: {} networks", (ticks_us() - t) / 1000, nets.len());
+                st.joined = None;
+                to_page(&nets, &mut st);
+                st.state = State::Idle;
+            }
+            wp::Op::Connect => {
+                let open = st.nets().iter().find(|n| n.ssid() == c.ssid()).is_some_and(|n| !n.protected);
+                st.failure = if !open && !wpa_passphrase_ok(c.pass()) { Failure::BadPassphrase } else { Failure::Unsupported };
+                println!("[modemd] wifi: Settings asks to join a network ({} bytes of name, a passphrase given: {}): {:?} (joining is stage 3; nothing sent)", c.ssid().len(), !c.pass().is_empty(), st.failure);
+                c.wipe();
+                st.state = State::Idle;
+            }
+            wp::Op::Disconnect => {
+                st.state = State::Idle;
+                st.joined = None;
+                st.failure = Failure::None;
+            }
+            wp::Op::None => {}
+        }
+        pages.write(&st);
+    }
 }
 
 

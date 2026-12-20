@@ -32,7 +32,7 @@ pub mod wdog;
 #[path = "platform/qemu_virt/gicv3.rs"]
 pub(crate) mod gicv3;
 
-use crate::cap::{Kind, Rights, R_INFO, R_MAP, R_RECV, R_SEND, R_WRITE};
+use crate::cap::{Kind, Rights, R_GRANT, R_INFO, R_MAP, R_RECV, R_SEND, R_WRITE};
 use crate::kprintln;
 use crate::obj::*;
 use crate::{irq, mem};
@@ -838,6 +838,14 @@ pub const OBJ_WLAN_DMA: u16 = PLATFORM_EXT_FIRST + 54;
 pub const WLAN_MEMBASE: usize = 0x1880_0000;
 pub const WLAN_DMA_PAGES: usize = 256;
 static WLAN_DMA_UP: AtomicBool = AtomicBool::new(false);
+/// The Wi-Fi driver's two pages for the Settings app (FAJITA_WLAN builds; Metallium-networking `metallium_wifi::page`): its status page (the driver writes, Settings reads) and
+/// the command page (Settings writes, the driver reads). The modem task (the driver, for now) maps both; the screen task holds them only to give them to Settings
+/// (window service `op::WIFI`), slots 27 and 28.
+pub const OBJ_WIFI_STATUS: u16 = PLATFORM_EXT_FIRST + 55;
+pub const OBJ_WIFI_CMD: u16 = PLATFORM_EXT_FIRST + 56;
+/// Both pages as one object (status, then commands), for the modem task: its capability table has no two slots to spare.
+pub const OBJ_WIFI_BOTH: u16 = PLATFORM_EXT_FIRST + 57;
+static WIFI_PAGES_UP: AtomicBool = AtomicBool::new(false);
 pub const IPA_DMA_PAGES: usize = 64;
 /// The storage controller task's windows (role 27, `FAJITA_UFS`): the clock controller's UFS page (0x77: the UFS clocks' and power domain's status words), the host controller (3 pages at
 /// 0x01D8_4000) and its PHY (one page at 0x01D8_7000). Read-only recon first: the boot loader has the controller running when it hands over, and a read of a gated block hangs the bus.
@@ -987,6 +995,10 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
         grant(26, Kind::Memory, OBJ_MDP_PIPE, R_MAP | R_WRITE | R_INFO);
         grant(27, Kind::Memory, OBJ_FRONT2, R_MAP | R_WRITE | R_INFO);
     }
+    if role == 13 && WIFI_PAGES_UP.load(Relaxed) {
+        grant(27, Kind::Memory, OBJ_WIFI_STATUS, R_MAP | R_GRANT); // (only to give on, read only, to the Settings app)
+        grant(28, Kind::Memory, OBJ_WIFI_CMD, R_MAP | R_WRITE | R_GRANT);
+    }
     if role == 13 && AUDIO_UP.load(Relaxed) {
         grant(10, Kind::Endpoint, crate::ipc::EP_AUDIO, R_SEND); // `play`
         grant(11, Kind::Memory, OBJ_AUDIO_RING, R_MAP | R_WRITE);
@@ -1068,6 +1080,9 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
                 grant(25, Kind::Memory, OBJ_WLAN_SHADOW, R_MAP | R_WRITE | R_INFO); // their shadow write indexes
                 if WLAN_DMA_UP.load(Relaxed) {
                     grant(26, Kind::Memory, OBJ_WLAN_DMA, R_MAP | R_WRITE | R_INFO); // the rings and buffers
+                }
+                if WIFI_PAGES_UP.load(Relaxed) {
+                    grant(30, Kind::Memory, OBJ_WIFI_BOTH, R_MAP | R_WRITE); // what Settings is told, then what it asks for (one slot: the firmware store's images need the rest)
                 }
             }
         }
@@ -1204,6 +1219,18 @@ pub fn probe_devices() {
                     WLAN_DMA_UP.store(true, Relaxed);
                 }
                 None => kprintln!("[wlan] no contiguous memory for the copy engines' rings"),
+            }
+            match mem::alloc_contig(2, mem::OWNER_KERNEL) {
+                Some(pa) => {
+                    // SAFETY: kernel-owned pages just allocated, in the direct map
+                    unsafe { core::ptr::write_bytes(crate::frame::phys::va(pa) as *mut u8, 0, 2 * mem::PAGE) };
+                    crate::cache::clean(pa, 2 * mem::PAGE);
+                    set(OBJ_WIFI_STATUS, ObjKind::Dma, pa, 1, 0);
+                    set(OBJ_WIFI_CMD, ObjKind::Dma, pa + mem::PAGE, 1, 0);
+                    set(OBJ_WIFI_BOTH, ObjKind::Dma, pa, 2, 0);
+                    WIFI_PAGES_UP.store(true, Relaxed);
+                }
+                None => kprintln!("[wlan] no pages for the Wi-Fi status and commands"),
             }
         }
         if option_env!("FAJITA_IPA_START").is_some() {
