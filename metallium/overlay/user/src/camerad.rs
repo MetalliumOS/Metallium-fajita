@@ -516,19 +516,24 @@ impl Cam {
     fn csiphy0_on(&self, settle_override: Option<u32>) {
         let p = self.csiphy0;
         let ctl = |n: usize| CSIPHY_COMMON + 4 * n;
-        wr(p, ctl(0), 1); // reset
-        sleep_us(8_000);
-        wr(p, ctl(0), 0);
         // t_hs_settle = 85 ns + 6 UI (UI = half the bit period); settle = t_hs_settle / timer period - 6
         let ui = 1_000_000_000_000u64 / 408_000_000 / 2;
         let settle = settle_override.unwrap_or(((85_000 + 6 * ui) / (1_000_000_000_000u64 / 240_000_000) - 6) as u32);
-        let mut lanes = 1 << 7; // clock enable, then data lane n at bit 2 n
+        // the vendor driver's order (`csiphy_common_reg_1_0`): lane enable, power, mode, then the reset pulse (1 ms), then the lanes' registers
+        let mut lanes = 1 << 7; // clock lane, then data lane n at bit 2 n
         for n in 0..4 {
             lanes |= 1 << (2 * n);
         }
+        wr(p, ctl(5), 0);
+        wr(p, ctl(6), 0);
+        wr(p, ctl(0), 1);
+        sleep_us(8_000);
+        wr(p, ctl(0), 0);
         wr(p, ctl(5), lanes);
         wr(p, ctl(6), 1);
         wr(p, ctl(7), 2);
+        wr(p, ctl(0), 1);
+        sleep_us(1_500);
         wr(p, ctl(0), 0);
         for &(reg, val, kind) in CSIPHY_LANE_SDM845 {
             match kind {
@@ -537,8 +542,9 @@ impl Cam {
                 _ => wr(p, reg as usize, val as u32),
             }
         }
-        for i in 11..22 {
-            wr(p, ctl(i), 0); // all interrupts off
+        // the interrupt masks as the vendor driver sets them (`csiphy_irq_reg_1_0`, 0x82C..0x854)
+        for (i, v) in [0xFFu32, 0xFF, 0xFB, 0xFF, 0x7F, 0xFF, 0xFF, 0xEF, 0xFF, 0xFF, 0xFF].into_iter().enumerate() {
+            wr(p, 0x82C + 4 * i, v);
         }
         println!("[camerad] link: CSI PHY 0 lanes on ({LINK_LANES} lanes), settle count {settle}");
     }
