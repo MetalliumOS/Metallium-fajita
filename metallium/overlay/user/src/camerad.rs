@@ -375,7 +375,7 @@ impl Cam {
 
     /// Read-only look at the first receive chain: IFE 0's power domain on, its clocks and the PHY's from the crystal, then the first registers of CSID 0, CSI PHY 0 and VFE 0 (nothing in them
     /// is written). The crystal's 19.2 MHz is far below what a real image needs, and enough to make the blocks answer.
-    fn camera_csi(&self) {
+    fn camera_csi(&self, fast: bool) {
         if self.csid0 == 0 || self.csiphy0 == 0 || self.vfe0 == 0 {
             println!("[camerad] csi: windows missing");
             return;
@@ -389,8 +389,14 @@ impl Cam {
         if !on {
             return;
         }
-        for (name, rcg) in [("cphy_rx", 0x9060), ("ife_0", 0x900C), ("ife_0_csid", 0x9038), ("csi0phytimer", 0x5004)] {
-            println!("[camerad] csi: {name} source {}", if self.rcg_xo(rcg) { "set" } else { "did not update" });
+        // (source indexes of `cam_cc_parent_map_0`: 0 crystal, 1 PLL2 even, 5 PLL3 even, 6 PLL0 even; divider field = 2 x divider - 1)
+        for (name, rcg, src, hid) in [("cphy_rx", 0x9060, 5, 1), ("ife_0", 0x900C, 1, 1), ("ife_0_csid", 0x9038, 5, 1), ("csi0phytimer", 0x5004, 1, 3)] {
+            let ok = if fast { self.rcg_set(rcg, src, hid, None) } else { self.rcg_xo(rcg) };
+            println!("[camerad] csi: {name} source {}", if ok { "set" } else { "did not update" });
+        }
+        if fast {
+            // the slow AHB clock 80 MHz (PLL2 even / 6) and master clock 0 at 24 MHz (PLL2 even / 10 x 1/2)
+            println!("[camerad] csi: slow_ahb {} , master clock 0 {}", if self.rcg_set(0x6054, 1, 11, None) { "80 MHz" } else { "did not update" }, if self.rcg_set(0x4004, 1, 19, Some((1, 2))) { "24 MHz" } else { "did not update" });
         }
         for (name, off) in [("csiphy0", 0x5020), ("csi0phytimer", 0x501C), ("ife_0", 0x9024), ("ife_0_axi", 0x907C), ("ife_0_csid", 0x9050), ("ife_0_cphy_rx", 0x9078)] {
             let ok = self.branch(self.camcc, off, false);
@@ -399,6 +405,55 @@ impl Cam {
         for (name, base) in [("CSID 0", self.csid0), ("CSI PHY 0", self.csiphy0), ("VFE 0", self.vfe0)] {
             println!("[camerad] csi: {name}: {:#x} {:#x} {:#x} {:#x}", rd(base, 0), rd(base, 4), rd(base, 8), rd(base, 0xC));
         }
+    }
+}
+
+// ---- the camera clock controller's PLLs (Linux `clk-alpha-pll.c` Fabia: L +0x04, USER_CTL +0x0C, OPMODE +0x2C, FRAC +0x38; MODE +0x00 bits OUTCTRL 0, RESET_N 2, UPDATE_BYPASS 23, LOCK_DET 31;
+// `camcc-sdm845.c` `probe`: PLL0 L 0x1F alpha 0x4000 (600 MHz), PLL1 L 0x2A alpha 0x1556 (808 MHz), PLL2 L 0x32 (960 MHz, "even" output divided by 2 = 480 MHz), PLL3 L 0x14 (384 MHz); the
+// "even" output's divider is USER_CTL bits 11:8: 0 divides by 1, 1 by 2) ----
+const PLL0: usize = 0x0000;
+const PLL1: usize = 0x1000;
+const PLL2: usize = 0x2000;
+const PLL3: usize = 0x3000;
+
+impl Cam {
+    /// Configure and start one Fabia PLL (`clk_fabia_pll_configure`, `alpha_pll_fabia_enable`): true once it reports lock.
+    fn pll_on(&self, base: usize, l: u32, alpha: u32, even_div: u32) -> bool {
+        let c = self.camcc;
+        wr(c, base + 0x04, l);
+        wr(c, base + 0x38, alpha);
+        wr(c, base + 0x0C, rd(c, base + 0x0C) & !(0xF << 8) | even_div << 8);
+        wr(c, base, rd(c, base) | 1 << 23); // UPDATE_BYPASS
+        wr(c, base, rd(c, base) | 1 << 2); // RESET_N
+        wr(c, base, rd(c, base) & !1); // output off while it starts
+        wr(c, base + 0x2C, 0); // standby
+        wr(c, base, rd(c, base) | 1 << 2);
+        wr(c, base + 0x2C, 1); // run
+        let lock = spin(|| rd(c, base) & 1 << 31 != 0);
+        if lock {
+            wr(c, base + 0x0C, rd(c, base + 0x0C) | 7);
+            wr(c, base, rd(c, base) | 1);
+        }
+        lock
+    }
+
+    fn camera_plls(&self) {
+        for (name, base, l, alpha, div) in [("PLL0 (600 MHz)", PLL0, 0x1F, 0x4000, 0), ("PLL2 (960 MHz, even 480 MHz)", PLL2, 0x32, 0, 1), ("PLL3 (384 MHz)", PLL3, 0x14, 0, 0)] {
+            let ok = self.pll_on(base, l, alpha, div);
+            println!("[camerad] pll: {name} {} (MODE {:#x})", if ok { "locked" } else { "did not lock" }, rd(self.camcc, base));
+        }
+    }
+
+    /// A root clock generator: source index `src`, divider field `hid` (2 x divider - 1), and for a fractional rate M and N (the registers hold M, ~(N - M) and ~N).
+    fn rcg_set(&self, rcg: usize, src: u32, hid: u32, mn: Option<(u32, u32)>) -> bool {
+        if let Some((m, n)) = mn {
+            wr(self.camcc, rcg + 8, m);
+            wr(self.camcc, rcg + 0xC, !(n - m) & 0xFF);
+            wr(self.camcc, rcg + 0x10, !n & 0xFF);
+        }
+        wr(self.camcc, rcg + 4, src << 8 | hid | if mn.is_some() { 2 << 12 } else { 0 });
+        wr(self.camcc, rcg, rd(self.camcc, rcg) | 1);
+        spin(|| rd(self.camcc, rcg) & 1 == 0)
     }
 }
 
@@ -424,7 +479,12 @@ pub fn camerad() -> ! {
         }
         if matches!(mode, "csi") {
             c.camera_cci();
-            c.camera_csi();
+            c.camera_csi(false);
+        }
+        if mode == "pll" {
+            c.camera_cci();
+            c.camera_plls();
+            c.camera_csi(true);
         }
         if mode == "sensor" {
             c.camera_sensors();
