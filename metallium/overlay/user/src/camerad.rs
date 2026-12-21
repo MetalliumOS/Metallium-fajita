@@ -1268,6 +1268,98 @@ impl Cam {
         println!("[camerad] stage3: both frames landed in the pool and nowhere else");
     }
 
+    /// The first real frames (`FAJITA_CAMERA_PROBE=real`, with `FAJITA_CAMERA_CPHY=1 FAJITA_CAMERA_LANES=3`): the sensor on (1280x720, its own colour bars), the C-PHY link, CSID 0 and RDI 0, the VFE's write
+    /// master 0 for 720 lines of 1600 bytes (1280 pixels of packed RAW10) into the pool; one frame per settle count, then what landed is looked at.
+    fn camera_real(&self) {
+        const WM: usize = 0x2200;
+        let s = &CAM_SENSORS[0];
+        let v = self.vfe0;
+        let (st, pa, _, _) = cap_info(SVC_POOL);
+        if self.csid0 == 0 || self.csiphy0 == 0 || !self.power_ok(s) || st < 0 || self.pool == 0 {
+            println!("[camerad] real: windows or pool missing");
+            return;
+        }
+        println!("[camerad] real: PHY supplies on: {:?}", ask(SLOT_POWERD, OP_CAMERA_RAIL, 2));
+        self.camera_sensor_on(s, true);
+        if self.sensor_read16(s, 0x0016) != Some(0x0519) {
+            println!("[camerad] real: no IMX519");
+            return;
+        }
+        let bad = self.sensor_table(s, IMX519_COMMON) + self.sensor_table(s, IMX519_1280X720) + (self.sensor_write(s, 0x0114, 2) as usize ^ 1) + (self.sensor_write(s, 0x0111, 3) as usize ^ 1);
+        println!("[camerad] real: {bad} sensor registers were not acknowledged");
+        let _ = self.sensor_write(s, 0x0600, 2); // colour bars
+        let _ = self.sensor_write(s, 0x0100, 1); // stream on
+        sleep_us(100_000);
+        let (w, lines, row) = (1280usize, 720usize, 1600usize);
+        let frame = row * lines;
+        let byte = |i: usize| -> u8 {
+            // SAFETY: `pool` is the mapped capture pool; the index stays inside the frame.
+            unsafe { read_volatile((self.pool + i) as *const u8) }
+        };
+        for settle in [4u32, 10, 16, 24, 32, 44] {
+            for i in 0..frame {
+                // SAFETY: inside the mapped pool (4 MiB, the frame is 1.1 MB).
+                unsafe { write_volatile((self.pool + i) as *mut u8, CANARY) };
+            }
+            self.csiphy0_on(Some(settle));
+            if !self.vfe_reset_program(pa as u32, lines as u32) {
+                println!("[camerad] real: the VFE did not reset");
+                break;
+            }
+            wr(v, WM + 0x1C, row as u32);
+            wr(v, WM + 0x28, row as u32);
+            wr(v, WM + 0x58, frame as u32);
+            self.csid0_on();
+            // the receiver's picture size for RDI 0 is the frame the sensor sends (RAW10: 1280 pixels a line)
+            for (reg, val) in [(0x5C, !0u32), (0x60, !0), (0x64, !0), (0x68, !0)] {
+                wr(v, reg, val);
+            }
+            wr(v, 0x58, 1);
+            for reg in [0x2044, 0x2048, 0x204C, 0x2050] {
+                wr(v, reg, !0);
+            }
+            wr(v, 0x2068, 1);
+            wr(v, WM + 0x08, 1 | 1 << 1);
+            wr(v, 0x4AC, 1 << 1);
+            let _ = rd(self.csid0, CSID_RX_IRQ_STATUS);
+            let a0 = rd(self.csid0, CSID_RX_IRQ_STATUS);
+            wr(self.csid0, CSID_RX_IRQ_CLEAR, a0);
+            wr(self.csid0, CSID_IRQ_CMD, 1);
+            sleep_us(150_000);
+            let (a, b) = (rd(self.csid0, CSID_RX_IRQ_STATUS), rd(self.csid0, 0x40));
+            let (b0, st0, st1) = (rd(v, 0x205C), rd(v, 0x6C), rd(v, 0x70));
+            wr(v, WM + 0x08, 1 << 1);
+            let (mut changed, mut first, mut last) = (0usize, usize::MAX, 0usize);
+            for i in 0..frame {
+                if byte(i) != CANARY {
+                    changed += 1;
+                    if first == usize::MAX {
+                        first = i;
+                    }
+                    last = i;
+                }
+            }
+            println!("[camerad] real: settle {settle}: CSID RX {a:#x} RDI {b:#x}, bus {b0:#x}, VFE {st0:#x} {st1:#x}: {changed} of {frame} bytes written, first {first:#x} last {last:#x}");
+            if changed > 0 {
+                let mut head = [0u8; 32];
+                for (k, x) in head.iter_mut().enumerate() {
+                    *x = byte(k);
+                }
+                println!("[camerad] real: settle {settle}: first 32 bytes {head:02x?}");
+                for line in [0usize, 1, 100, 360, lines - 1] {
+                    let mut r = [0u8; 20];
+                    for (k, x) in r.iter_mut().enumerate() {
+                        *x = byte(line * row + k * 40);
+                    }
+                    println!("[camerad] real: line {line} every 40th byte {r:02x?}");
+                }
+            }
+        }
+        let _ = self.sensor_write(s, 0x0100, 0);
+        let _ = w;
+        println!("[camerad] real: done");
+    }
+
     /// The link test: rear 0 powered, programmed for 1280x720 with the colour-bar pattern, streaming for 300 ms; the CSID's raw status registers are read and cleared along the way.
     fn camera_link(&self) {
         let s = &CAM_SENSORS[0];
@@ -1409,6 +1501,16 @@ pub fn camerad() -> ! {
                 c.camera_vfe_stage3();
             } else {
                 let _ = c.camera_vfe_stage2();
+            }
+        }
+        if mode == "real" {
+            sleep_us(8_000_000); // let the host open the log port first
+            c.camera_cci();
+            c.camera_plls();
+            c.camera_csi(true);
+            println!("[camerad] real: SMMU setup (COPROC_START 8): {}", coproc_start(8));
+            if c.cci_init() {
+                c.camera_real();
             }
         }
         if mode == "tpg" {
