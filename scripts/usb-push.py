@@ -54,17 +54,30 @@ while sent < len(data):
     sent += os.write(fd, memoryview(data)[sent:sent + 65536])
     seen += drain()
 print(f"{pid}: {len(pkg)} bytes sent in {time.time() - t0:.1f} s (CRC-32 {zlib.crc32(data):08x}), waiting for the phone")
-# the conductor looks every 200 ms; writing the package and the restart take a few seconds more
-end = time.time() + float(os.environ.get("PUSH_WAIT", "30"))
-done = False
+# the conductor looks every 200 ms; writing the package and the restart take a few seconds more, and much longer while the phone is busy (a photo being read, a compaction): so the wait
+# is long, and it is longer still once the phone has said it received the package (it is then only slow, and sending again would install twice)
+crc = f"{zlib.crc32(data):08x}"
+base_wait = float(os.environ.get("PUSH_WAIT", "90"))
+end = time.time() + base_wait
+done = received = False
 while time.time() < end and not done:
     seen += drain(0.2)
-    done = any(l.startswith(f"[push] {pid}:") or l.startswith("[push] refused") for l in seen.decode(errors="replace").splitlines())
+    lines = seen.decode(errors="replace").splitlines()
+    done = any(l.startswith(f"[push] {pid}:") or l.startswith("[push] refused") for l in lines)
+    got = [l for l in lines if "[usbdev] load:" in l and "bytes received" in l]
+    if got and not received:
+        received = True
+        end = max(end, time.time() + 4 * base_wait)
+        if crc not in got[-1]:
+            print(f"the phone's CRC differs from ours ({crc}): the transfer was damaged, nothing was installed; try again ({got[-1].strip()})")
+            sys.exit(1)
 seen += drain(1.5)  # (what the program says as it comes up)
 for line in seen.decode(errors="replace").splitlines():
     if line.startswith("[push]") or "[usbdev] load" in line or (line.startswith("[progmgr]") and pid in line):
         print("phone:", line)
 if not done:
-    sys.exit("no answer from the phone: is it a FAJITA_USB_PUSH build, with somebody logged in?")
+    if received:
+        sys.exit("the phone received the package (CRC matches) but has not said it installed it: it may still be busy, look at its log before pushing again")
+    sys.exit("no answer from the phone: it did not even receive the package (is it a FAJITA_USB_PUSH build, with somebody logged in?)")
 if not any(l.startswith(f"[push] {pid}:") and "started again (ok)" in l for l in seen.decode(errors="replace").splitlines()):
     sys.exit(1)

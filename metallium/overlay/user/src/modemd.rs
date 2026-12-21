@@ -3375,28 +3375,33 @@ fn deliver() {
     // SAFETY: the first page of the mapped staging buffer; aligned 32-bit volatile reads.
     let word = |i: usize| unsafe { read_volatile(hdr.add(i)) };
     println!("[modemd] load: waiting for the host (scripts/usb-load.py)");
-    let mut waited = 0u64;
-    while !(word(0) == 0x4441_4F4C && word(1) == 1) {
-        sleep_us(500_000);
-        waited += 1;
-        if waited % 40 == 0 {
-            println!("[modemd] load: still waiting ({} s)", waited / 2);
+    let total: u64 = segments().map(|(_, f, _)| f as u64).sum();
+    // (a `load` that is not the modem image, such as a program pushed over USB by `phone-push.sh` while this waits, is ignored: the buffer is shared, and the next load is waited for)
+    let mut skip = u32::MAX;
+    let (len, want, data, t0) = loop {
+        let mut waited = 0u64;
+        while !(word(0) == 0x4441_4F4C && word(1) == 1 && word(5) != skip) {
+            sleep_us(500_000);
+            waited += 1;
+            if waited % 40 == 0 {
+                println!("[modemd] load: still waiting ({} s)", waited / 2);
+            }
         }
-    }
-    let (len, want) = (word(2) as u64 | (word(3) as u64) << 32, word(4));
-    // SAFETY: the data after the header page, `len` bytes (the kernel checked the length against the buffer); read-only mapping.
-    let data = unsafe { core::slice::from_raw_parts((va(STAGE_VA) + 4096) as *const u8, len as usize) };
-    let t0 = ticks_us();
+        let (len, want) = (word(2) as u64 | (word(3) as u64) << 32, word(4));
+        if total != len {
+            println!("[modemd] load: {len} bytes staged, but the metadata's segments hold {total}: not the modem image (a pushed program?), still waiting");
+            skip = word(5);
+            continue;
+        }
+        // SAFETY: the data after the header page, `len` bytes (the kernel checked the length against the buffer); read-only mapping.
+        let data = unsafe { core::slice::from_raw_parts((va(STAGE_VA) + 4096) as *const u8, len as usize) };
+        break (len, want, data, ticks_us());
+    };
     let mut c = !0u32;
     for &b in data {
         c = crc_update(c, b);
     }
     println!("[modemd] load: {len} bytes staged, CRC-32 of the staged copy {:08x}, the kernel's {want:08x}: {}", !c, if !c == want { "same" } else { "DIFFERENT" });
-    let total: u64 = segments().map(|(_, f, _)| f as u64).sum();
-    if total != len {
-        println!("[modemd] load: the metadata's segments hold {total} bytes, the host sent {len}: not copying");
-        return;
-    }
     let (mut at, mut bad, mut n) = (0usize, 0, 0);
     for (pa, filesz, _) in segments() {
         if filesz == 0 {
