@@ -444,6 +444,7 @@ pub fn coproc_start(role: u8, id: u64) -> i64 {
         (20, 1) => audio::coproc_start as fn(u64) -> i64,
         (25, 3) => audio::ipa_coproc_start,
         (25, 6) if option_env!("FAJITA_WLAN").is_some() => |_| wlan_smmu_setup(),
+        (28, 7) if option_env!("FAJITA_CAMERA").is_some() => |_| camera_smmu_report(),
         (12, 2) if GPU3D_UP.load(Relaxed) => |_| gpu_sec::coproc_zap(),
         (20, _) | (12, _) | (25, _) => return crate::syscall::E_NOSYS,
         _ => return crate::syscall::E_PERM,
@@ -709,6 +710,49 @@ pub(crate) fn ipa_smmu_report() {
             kprintln!("[ipa] SMMU: none of {n} stream-match entries covers stream {sid:#x} (sCR0 {:#x}): the IPA's DMA would fault", usb::r(SMMU));
         }
     }
+}
+
+/// Camera stage 0 (`CAMERA-DMA-DESIGN.md`): what the apps SMMU does with the IFE's streams (mainline `iommus = <&apps_smmu 0x808 0x0>, <0x810 0x8>, <0xc08 0x0>, <0xc10 0x8>`, so 0x808, 0x810,
+/// 0x818, 0xC08, 0xC10, 0xC18) and what is free. **Reads only**: nothing is written, so no camera DMA is possible after it. `COPROC_START` 7 from the camera service (role 28).
+pub(crate) fn camera_smmu_report() -> i64 {
+    const SMMU: usize = 0x1500_0000;
+    let (id0, id1) = (usb::r(SMMU + 0x20), usb::r(SMMU + 0x24));
+    let n = (id0 & 0xFF) as usize;
+    let n_cb = (id1 & 0xFF) as usize;
+    let pgshift = if id1 & 1 << 31 != 0 { 16 } else { 12 };
+    let numpage = 1usize << (((id1 >> 28) & 7) + 1);
+    kprintln!("[camera] SMMU: sCR0 {:#x}, {n} stream-match entries, {n_cb} context banks (page {:#x}, {numpage} global pages), sGFSR {:#x}", usb::r(SMMU), 1usize << pgshift, usb::r(SMMU + 0x48));
+    let mut free = 0;
+    for i in 0..n {
+        if usb::r(SMMU + 0x800 + 4 * i) & 1 << 31 == 0 {
+            free += 1;
+        }
+    }
+    kprintln!("[camera] SMMU: {free} of {n} stream-match entries are free");
+    for sid in [0x808u32, 0x810, 0x818, 0xC08, 0xC10, 0xC18] {
+        let mut any = false;
+        for i in 0..n {
+            let smr = usb::r(SMMU + 0x800 + 4 * i);
+            if smr & 1 << 31 == 0 {
+                continue;
+            }
+            let (id, mask) = (smr & 0x7FFF, smr >> 16 & 0x7FFF);
+            if id & !mask == sid & !mask {
+                let s2cr = usb::r(SMMU + 0xC00 + 4 * i);
+                kprintln!("[camera] SMMU stream {sid:#x}: entry {i}: SMR {smr:#x}, S2CR {s2cr:#x} (type {}, context bank {})", s2cr >> 16 & 3, s2cr & 0xFF);
+                any = true;
+            }
+        }
+        if !any {
+            kprintln!("[camera] SMMU stream {sid:#x}: no entry covers it (a DMA from it would fault)");
+        }
+    }
+    if let Some(last) = n_cb.checked_sub(1) {
+        let cb = SMMU + ((numpage + last) << pgshift);
+        let cbar = usb::r(SMMU + (1 << pgshift) + 4 * last);
+        kprintln!("[camera] SMMU: last context bank {last}: CBAR {cbar:#x}, SCTLR {:#x} (the bank the bypass entries of USB, IPA and Wi-Fi use)", usb::r(cb));
+    }
+    0
 }
 
 /// Debug builds (FAJITA_WATCHDOG): the watchdog's bark is taken here and turned into a clean restart.
