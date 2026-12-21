@@ -498,6 +498,11 @@ const CSID_TOP_IRQ_CLEAR: usize = 0x78;
 const CSID_IRQ_CMD: usize = 0x80;
 const CSID_RX_CFG0: usize = 0x100;
 const CSID_RX_CFG1: usize = 0x104;
+/// Whether stage 3 insists on reading the pool address back before enabling the write master (it cannot: the register reads 0).
+fn std_gate() -> bool {
+    option_env!("FAJITA_CAMERA_FORCE").is_none()
+}
+
 /// CSID 0 is the full version: RDI n's registers are at 0x300 + 0x100 n and its interrupt registers at 0x40 + 0x10 n.
 const fn csid_rdi_cfg0(n: usize) -> usize {
     0x300 + 0x100 * n
@@ -644,12 +649,9 @@ impl Cam {
     }
 
     /// The CSID's own test pattern generator (no PHY, no sensor): does the receiver, its clocks and its status registers work at all?
-    fn camera_tpg(&self) {
-        if self.csid0 == 0 {
-            return;
-        }
+    /// CSID 0's test pattern: RAW10 720x1280, incrementing payload, one shot (a frame is sent when this is called and started).
+    fn tpg_start(&self) {
         let c = self.csid0;
-        self.csid0_on();
         wr(c, 0x604, 1 << 10); // virtual channel 0, one shot
         wr(c, 0x608, 0x740 | 0x3ff << 12);
         wr(c, 0x60C, 0x1234_5678);
@@ -659,6 +661,15 @@ impl Cam {
         wr(c, 0x640, 0);
         wr(c, 0x644, 0);
         wr(c, 0x600, 1 | 1 << 1 | 1 << 2 | (LINK_LANES - 1) << 4 | 0x64 << 8 | 0xA << 20);
+    }
+
+    fn camera_tpg(&self) {
+        if self.csid0 == 0 {
+            return;
+        }
+        let c = self.csid0;
+        self.csid0_on();
+        self.tpg_start();
         let (mut rx, mut rdi, mut top) = (0u32, 0u32, 0u32);
         for _ in 0..60 {
             sleep_us(5_000);
@@ -678,14 +689,14 @@ impl Cam {
 
     /// Camera stage 2 (`CAMERA-DMA-DESIGN.md`): VFE 0 reset and write master 0 (RDI 0) programmed for a 720x1280 RAW10 frame into the pool, but **not enabled** (WM_CFG bit 0 stays 0): the registers
     /// are read back, the pool's canary checked, nothing can write memory. The VFE's clocks (camera_csi) and the SMMU entries (COPROC_START 8) come first.
-    fn camera_vfe_stage2(&self) {
+    fn camera_vfe_stage2(&self) -> Option<usize> {
         const WM: usize = 0x2200; // write master 0
         let v = self.vfe0;
         let (pa, pages) = match cap_info(SVC_POOL) {
             (st, pa, pages, _) if st >= 0 && self.pool != 0 => (pa, pages),
             _ => {
                 println!("[camerad] vfe: no capture pool");
-                return;
+                return None;
             }
         };
         println!("[camerad] vfe: pool {pages} pages at {pa:#x}, VFE version {:#x}", rd(v, 0));
@@ -699,7 +710,7 @@ impl Cam {
         wr(v, 0x58, 1);
         println!("[camerad] vfe: global reset {}", if acked { "acknowledged" } else { "NOT acknowledged" });
         if !acked {
-            return;
+            return None;
         }
         let (w, h, stride) = (720u32, 1280u32, 900u32); // RAW10 packed: 720 * 10 / 8 bytes a line
         wr(v, 0x2084, 0x0F0F_0F0F); // WM_ADDR_NO_SYNC default
@@ -729,6 +740,91 @@ impl Cam {
             }
         }
         println!("[camerad] vfe: {bad} pool words differ from the canary (WM not enabled; expect 0), VFE status 0 {:#x} 1 {:#x} bus 0 {:#x}", rd(v, 0x6C), rd(v, 0x70), rd(v, 0x205C));
+        (bad == 0).then_some(pa as usize)
+    }
+
+    /// Camera stage 3 (`CAMERA-DMA-DESIGN.md`): one test-pattern frame from CSID 0 through RDI 0 into the pool. Phase A runs the frame with the write master **disabled** and reads back whether
+    /// the pool address was latched (IMAGE_ADDR); the write master is enabled only if it was. Then the frame is written, the pool is scanned (what was written, and that everything beyond the
+    /// frame is still canary), and the write master is switched off again.
+    fn camera_vfe_stage3(&self) {
+        const WM: usize = 0x2200;
+        let v = self.vfe0;
+        let Some(pa) = self.camera_vfe_stage2() else { return };
+        const FRAME: usize = 900 * 1280; // bytes
+        self.csid0_on();
+        // phase A: a frame with the write master off
+        wr(v, 0x5C, 1 << 31 | 1 << 5);
+        wr(v, 0x4AC, 1 << 1);
+        self.tpg_start();
+        let latched = spin(|| rd(v, 0x6C) & 1 << 5 != 0) ;
+        sleep_us(50_000);
+        let addr = rd(v, WM + 0x14);
+        println!("[camerad] stage3: phase A (write master off): register update {}, IMAGE_ADDR {addr:#x} (pool {pa:#x}), status0 {:#x}, CSID RDI 0 {:#x}", if latched { "seen" } else { "NOT seen" }, rd(v, 0x6C), rd(self.csid0, 0x40));
+        // which of the write master's registers read back what is written? (write master off; IMAGE_ADDR_OFFSET and HEADER_ADDR are not used by a plain RDI write)
+        let dump = |tag: &str| {
+            let mut w = [0u32; 28];
+            for (i, x) in w.iter_mut().enumerate() {
+                *x = rd(v, WM + 4 * i);
+            }
+            println!("[camerad] stage3: WM 0 registers {tag}: {w:x?}");
+        };
+        dump("after the frame");
+        wr(v, WM + 0x18, 0x1234_5000);
+        wr(v, WM + 0x0C, 0x1234_6000);
+        wr(v, WM + 0x14, pa as u32);
+        println!("[camerad] stage3: wrote IMAGE_ADDR_OFFSET 0x12345000, HEADER_ADDR 0x12346000, IMAGE_ADDR {pa:#x}; read back {:#x} {:#x} {:#x}", rd(v, WM + 0x18), rd(v, WM + 0x0C), rd(v, WM + 0x14));
+        wr(v, WM + 0x18, 0);
+        wr(v, WM + 0x0C, 0);
+        wr(self.csid0, 0x600, 0);
+        if std_gate() && addr != pa as u32 {
+            println!("[camerad] stage3: the pool address was not latched: the write master stays off");
+            return;
+        }
+        // phase B: enable the write master (bit 0), latch it, run a frame
+        wr(v, 0x64, !0);
+        wr(v, 0x58, 1);
+        wr(v, 0x2044, !0);
+        wr(v, 0x2050, !0);
+        wr(v, 0x2068, 1);
+        wr(v, WM + 0x08, 1 | 1 << 1);
+        wr(v, 0x4AC, 1 << 1);
+        sleep_us(2_000);
+        self.tpg_start();
+        let done = spin(|| rd(v, 0x205C) & (1 << 5 | 1 << 11 | 1 << 13 | 1 << 14) != 0 || rd(v, 0x2060) & 1 != 0);
+        sleep_us(20_000);
+        let (b0, b1, st0, st1) = (rd(v, 0x205C), rd(v, 0x2060), rd(v, 0x6C), rd(v, 0x70));
+        wr(v, WM + 0x08, 1 << 1); // off again, whatever happened
+        wr(self.csid0, 0x600, 0);
+        println!("[camerad] stage3: phase B: write master {} (bus status 0 {b0:#x} 1 {b1:#x}, VFE status 0 {st0:#x} 1 {st1:#x}, WM status {:#x} {:#x}), CSID RDI 0 {:#x}", if done { "finished" } else { "timed out" }, rd(v, WM), rd(v, WM + 4), rd(self.csid0, 0x40));
+        wr(v, 0x2050, !0);
+        wr(v, 0x2068, 1);
+        // scan: first and last byte that is not the canary, and everything beyond the frame
+        let bytes = POOL_PAGES * 4096;
+        let byte = |i: usize| -> u8 {
+            // SAFETY: `pool` is the mapped capture pool, `bytes` long; the index stays inside it.
+            unsafe { read_volatile((self.pool + i) as *const u8) }
+        };
+        let (mut first, mut last, mut changed, mut outside) = (usize::MAX, 0usize, 0usize, 0usize);
+        for i in 0..bytes {
+            if byte(i) != CANARY {
+                if first == usize::MAX {
+                    first = i;
+                }
+                last = i;
+                changed += 1;
+                if i >= FRAME {
+                    outside += 1;
+                }
+            }
+        }
+        println!("[camerad] stage3: pool scan: {changed} bytes differ from the canary, first at {first:#x}, last at {last:#x}, {outside} beyond the frame's {FRAME:#x} bytes");
+        for line in [0usize, 1, 2, 639, 1279] {
+            let mut row = [0u8; 16];
+            for (k, b) in row.iter_mut().enumerate() {
+                *b = byte(line * 900 + k);
+            }
+            println!("[camerad] stage3: line {line}: {row:02x?}");
+        }
     }
 
     /// The link test: rear 0 powered, programmed for 1280x720 with the colour-bar pattern, streaming for 300 ms; the CSID's raw status registers are read and cleared along the way.
@@ -862,7 +958,11 @@ pub fn camerad() -> ! {
             c.camera_plls();
             c.camera_csi(true);
             println!("[camerad] vfe: SMMU setup (COPROC_START 8): {}", coproc_start(8));
-            c.camera_vfe_stage2();
+            if option_env!("FAJITA_CAMERA_CAPTURE").is_some() {
+                c.camera_vfe_stage3();
+            } else {
+                let _ = c.camera_vfe_stage2();
+            }
         }
         if mode == "tpg" {
             c.camera_cci();
