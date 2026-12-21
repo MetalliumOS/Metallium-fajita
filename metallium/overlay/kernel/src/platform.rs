@@ -445,6 +445,7 @@ pub fn coproc_start(role: u8, id: u64) -> i64 {
         (25, 3) => audio::ipa_coproc_start,
         (25, 6) if option_env!("FAJITA_WLAN").is_some() => |_| wlan_smmu_setup(),
         (28, 7) if option_env!("FAJITA_CAMERA").is_some() => |_| camera_smmu_report(),
+        (28, 8) if option_env!("FAJITA_CAMERA").is_some() => |_| camera_smmu_setup(),
         (12, 2) if GPU3D_UP.load(Relaxed) => |_| gpu_sec::coproc_zap(),
         (20, _) | (12, _) | (25, _) => return crate::syscall::E_NOSYS,
         _ => return crate::syscall::E_PERM,
@@ -715,6 +716,13 @@ pub(crate) fn ipa_smmu_report() {
 /// Camera stage 0 (`CAMERA-DMA-DESIGN.md`): what the apps SMMU does with the IFE's streams (mainline `iommus = <&apps_smmu 0x808 0x0>, <0x810 0x8>, <0xc08 0x0>, <0xc10 0x8>`, so 0x808, 0x810,
 /// 0x818, 0xC08, 0xC10, 0xC18) and what is free. **Reads only**: nothing is written, so no camera DMA is possible after it. `COPROC_START` 7 from the camera service (role 28).
 pub(crate) fn camera_smmu_report() -> i64 {
+    camera_smmu_scan();
+    0
+}
+
+/// Prints the report and returns how many of the six camera streams no entry covers.
+fn camera_smmu_scan() -> usize {
+    let mut uncovered = 0;
     const SMMU: usize = 0x1500_0000;
     let (id0, id1) = (usb::r(SMMU + 0x20), usb::r(SMMU + 0x24));
     let n = (id0 & 0xFF) as usize;
@@ -745,6 +753,7 @@ pub(crate) fn camera_smmu_report() -> i64 {
         }
         if !any {
             kprintln!("[camera] SMMU stream {sid:#x}: no entry covers it (a DMA from it would fault)");
+            uncovered += 1;
         }
     }
     if let Some(last) = n_cb.checked_sub(1) {
@@ -752,6 +761,21 @@ pub(crate) fn camera_smmu_report() -> i64 {
         let cbar = usb::r(SMMU + (1 << pgshift) + 4 * last);
         kprintln!("[camera] SMMU: last context bank {last}: CBAR {cbar:#x}, SCTLR {:#x} (the bank the bypass entries of USB, IPA and Wi-Fi use)", usb::r(cb));
     }
+    uncovered
+}
+
+/// Camera stage 1 (`CAMERA-DMA-DESIGN.md`): entries for the IFE's six streams, routed through the firmware's bypass bank like USB's, the IPA's and Wi-Fi's (`smmu_pass`), then read back
+/// (`camera_smmu_scan`): 0 only if every stream is covered. Nothing in the camera is programmed to DMA yet. `COPROC_START` 8 from the camera service (role 28).
+pub(crate) fn camera_smmu_setup() -> i64 {
+    if let Err(e) = smmu_pass("camera", &[0x808, 0x810, 0x818, 0xC08, 0xC10, 0xC18]) {
+        kprintln!("[camera] SMMU: {e}");
+        return crate::syscall::E_FULL;
+    }
+    if camera_smmu_scan() != 0 {
+        kprintln!("[camera] SMMU: the readback does not show every stream covered");
+        return crate::syscall::E_FULL;
+    }
+    kprintln!("[camera] SMMU: all six streams covered (read back)");
     0
 }
 

@@ -779,6 +779,10 @@ pub fn camerad() -> ! {
             // stage 0 of CAMERA-DMA-DESIGN.md: the kernel prints what the apps SMMU does with the camera's streams; nothing is written
             sleep_us(8_000_000); // let the host open the log port first
             println!("[camerad] smmu: report (COPROC_START 7): {}", coproc_start(7));
+            if option_env!("FAJITA_CAMERA_SMMU_SETUP").is_some() {
+                println!("[camerad] smmu: setup (COPROC_START 8): {}", coproc_start(8));
+                println!("[camerad] smmu: report after setup (COPROC_START 7): {}", coproc_start(7));
+            }
         }
         if mode == "phys" {
             sleep_us(8_000_000); // let the host open the log port first
