@@ -650,12 +650,12 @@ impl Cam {
 
     /// The CSID's own test pattern generator (no PHY, no sensor): does the receiver, its clocks and its status registers work at all?
     /// CSID 0's test pattern: RAW10 720x1280, incrementing payload, one shot (a frame is sent when this is called and started).
-    fn tpg_start(&self) {
+    fn tpg_start(&self, lines: u32) {
         let c = self.csid0;
         wr(c, 0x604, 1 << 10); // virtual channel 0, one shot
         wr(c, 0x608, 0x740 | 0x3ff << 12);
         wr(c, 0x60C, 0x1234_5678);
-        wr(c, 0x610, 720 | 1280 << 16);
+        wr(c, 0x610, 720 | lines << 16);
         wr(c, 0x614, 0x2B);
         wr(c, 0x618, 0 | 0xBE << 4 | 2 << 16); // incrementing payload, 10-bit
         wr(c, 0x640, 0);
@@ -669,7 +669,7 @@ impl Cam {
         }
         let c = self.csid0;
         self.csid0_on();
-        self.tpg_start();
+        self.tpg_start(1280);
         let (mut rx, mut rdi, mut top) = (0u32, 0u32, 0u32);
         for _ in 0..60 {
             sleep_us(5_000);
@@ -750,12 +750,11 @@ impl Cam {
         const WM: usize = 0x2200;
         let v = self.vfe0;
         let Some(pa) = self.camera_vfe_stage2() else { return };
-        const FRAME: usize = 900 * 1280; // bytes
         self.csid0_on();
         // phase A: a frame with the write master off
         wr(v, 0x5C, 1 << 31 | 1 << 5);
         wr(v, 0x4AC, 1 << 1);
-        self.tpg_start();
+        self.tpg_start(1280);
         let latched = spin(|| rd(v, 0x6C) & 1 << 5 != 0) ;
         sleep_us(50_000);
         let addr = rd(v, WM + 0x14);
@@ -776,55 +775,66 @@ impl Cam {
         wr(v, WM + 0x18, 0);
         wr(v, WM + 0x0C, 0);
         wr(self.csid0, 0x600, 0);
-        if std_gate() && addr != pa as u32 {
-            println!("[camerad] stage3: the pool address was not latched: the write master stays off");
-            return;
-        }
-        // phase B: enable the write master (bit 0), latch it, run a frame
-        wr(v, 0x64, !0);
-        wr(v, 0x58, 1);
-        wr(v, 0x2044, !0);
-        wr(v, 0x2050, !0);
-        wr(v, 0x2068, 1);
-        wr(v, WM + 0x08, 1 | 1 << 1);
-        wr(v, 0x4AC, 1 << 1);
-        sleep_us(2_000);
-        self.tpg_start();
-        let done = spin(|| rd(v, 0x205C) & (1 << 5 | 1 << 11 | 1 << 13 | 1 << 14) != 0 || rd(v, 0x2060) & 1 != 0);
-        sleep_us(20_000);
-        let (b0, b1, st0, st1) = (rd(v, 0x205C), rd(v, 0x2060), rd(v, 0x6C), rd(v, 0x70));
-        wr(v, WM + 0x08, 1 << 1); // off again, whatever happened
-        wr(self.csid0, 0x600, 0);
-        println!("[camerad] stage3: phase B: write master {} (bus status 0 {b0:#x} 1 {b1:#x}, VFE status 0 {st0:#x} 1 {st1:#x}, WM status {:#x} {:#x}), CSID RDI 0 {:#x}", if done { "finished" } else { "timed out" }, rd(v, WM), rd(v, WM + 4), rd(self.csid0, 0x40));
-        wr(v, 0x2050, !0);
-        wr(v, 0x2068, 1);
-        // scan: first and last byte that is not the canary, and everything beyond the frame
+        println!("[camerad] stage3: IMAGE_ADDR cannot be read back (0): a 4-line frame is run first, a full one only if that lands in the pool and nowhere else");
         let bytes = POOL_PAGES * 4096;
         let byte = |i: usize| -> u8 {
             // SAFETY: `pool` is the mapped capture pool, `bytes` long; the index stays inside it.
             unsafe { read_volatile((self.pool + i) as *const u8) }
         };
-        let (mut first, mut last, mut changed, mut outside) = (usize::MAX, 0usize, 0usize, 0usize);
-        for i in 0..bytes {
-            if byte(i) != CANARY {
-                if first == usize::MAX {
-                    first = i;
-                }
-                last = i;
-                changed += 1;
-                if i >= FRAME {
-                    outside += 1;
+        for lines in [4usize, 1280] {
+            let frame = 900 * lines; // bytes
+            for i in 0..bytes {
+                // SAFETY: as `byte`: inside the mapped pool; refills the canary so this run is read on its own.
+                unsafe { write_volatile((self.pool + i) as *mut u8, CANARY) };
+            }
+            self.csid0_on();
+            wr(v, 0x64, !0);
+            wr(v, 0x58, 1);
+            wr(v, 0x2044, !0);
+            wr(v, 0x2050, !0);
+            wr(v, 0x2068, 1);
+            wr(v, WM + 0x20, lines as u32); // buffer height
+            wr(v, WM + 0x14, pa as u32);
+            wr(v, WM + 0x58, frame as u32); // frame increment
+            wr(v, WM + 0x08, 1 | 1 << 1); // enable
+            wr(v, 0x4AC, 1 << 1);
+            sleep_us(2_000);
+            self.tpg_start(lines as u32);
+            let done = spin(|| rd(v, 0x205C) & (1 << 5 | 1 << 11 | 1 << 13 | 1 << 14) != 0 || rd(v, 0x2060) & 1 != 0);
+            sleep_us(30_000);
+            let (b0, b1, st0, st1) = (rd(v, 0x205C), rd(v, 0x2060), rd(v, 0x6C), rd(v, 0x70));
+            wr(v, WM + 0x08, 1 << 1); // off again, whatever happened
+            wr(self.csid0, 0x600, 0);
+            println!("[camerad] stage3: {lines} lines: write master {} (bus status 0 {b0:#x} 1 {b1:#x}, VFE status 0 {st0:#x} 1 {st1:#x}, WM status {:#x} {:#x}), CSID RDI 0 {:#x}", if done { "finished" } else { "timed out" }, rd(v, WM), rd(v, WM + 4), rd(self.csid0, 0x40));
+            wr(v, 0x2050, !0);
+            wr(v, 0x2068, 1);
+            let (mut first, mut last, mut changed, mut outside) = (usize::MAX, 0usize, 0usize, 0usize);
+            for i in 0..bytes {
+                if byte(i) != CANARY {
+                    if first == usize::MAX {
+                        first = i;
+                    }
+                    last = i;
+                    changed += 1;
+                    if i >= frame {
+                        outside += 1;
+                    }
                 }
             }
-        }
-        println!("[camerad] stage3: pool scan: {changed} bytes differ from the canary, first at {first:#x}, last at {last:#x}, {outside} beyond the frame's {FRAME:#x} bytes");
-        for line in [0usize, 1, 2, 639, 1279] {
-            let mut row = [0u8; 16];
-            for (k, b) in row.iter_mut().enumerate() {
-                *b = byte(line * 900 + k);
+            println!("[camerad] stage3: {lines} lines: {changed} bytes differ from the canary, first at {first:#x}, last at {last:#x}, {outside} beyond the frame's {frame:#x} bytes");
+            for line in [0usize, 1, 2, lines / 2, lines - 1] {
+                let mut row = [0u8; 16];
+                for (k, b) in row.iter_mut().enumerate() {
+                    *b = byte(line * 900 + k);
+                }
+                println!("[camerad] stage3: line {line}: {row:02x?}");
             }
-            println!("[camerad] stage3: line {line}: {row:02x?}");
+            if changed == 0 || first != 0 || outside != 0 {
+                println!("[camerad] stage3: the {lines}-line frame did not land cleanly in the pool: stopping");
+                return;
+            }
         }
+        println!("[camerad] stage3: both frames landed in the pool and nowhere else");
     }
 
     /// The link test: rear 0 powered, programmed for 1280x720 with the colour-bar pattern, streaming for 300 ms; the CSID's raw status registers are read and cleared along the way.
