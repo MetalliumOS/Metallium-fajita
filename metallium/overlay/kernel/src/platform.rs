@@ -1051,6 +1051,11 @@ pub const OBJ_CAM_VFE0: u16 = PLATFORM_EXT_FIRST + 71;
 pub const OBJ_CAM_CSIPHY1: u16 = PLATFORM_EXT_FIRST + 72;
 pub const OBJ_CAM_CSIPHY2: u16 = PLATFORM_EXT_FIRST + 73;
 pub const OBJ_CAM_CSIPHY3: u16 = PLATFORM_EXT_FIRST + 74;
+/// Camera stage 2 (`CAMERA-DMA-DESIGN.md`): the capture pool, 2 MiB of contiguous kernel-owned memory below 4 GiB (the VFE's address registers are 32 bits), filled with the canary
+/// byte so a capture can show that nothing outside its frame was written. Camera builds only; the camera service's slot 19.
+pub const OBJ_CAM_POOL: u16 = PLATFORM_EXT_FIRST + 75;
+pub const CAM_POOL_PAGES: usize = 512;
+pub const CAM_CANARY: u8 = 0xA5;
 pub const OBJ_DSI_PKT: u16 = PLATFORM_EXT_FIRST + 1;
 pub const DSI0: usize = 0x0AE9_4000;
 pub const DSI_PKT_OFF: usize = 0x200_0000;
@@ -1145,6 +1150,9 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
         grant(0, Kind::Endpoint, crate::ipc::EP_POWERD, R_SEND); // the power service: the sensors' I/O rail
         for (slot, obj) in [(1, OBJ_PWR_CAMCC), (2, OBJ_PWR_GCC_G0B), (3, OBJ_PWR_CCI), (4, OBJ_PWR_PINS_CAM), (5, OBJ_PWR_PINS_CAME), (6, OBJ_PWR_PIN_S23), (7, OBJ_PWR_PIN_E78), (8, OBJ_PWR_PIN_N79), (9, OBJ_PWR_PIN_N104), (10, OBJ_PWR_PIN_N117), (11, OBJ_CAM_CSID0), (12, OBJ_CAM_CSIPHY0), (13, OBJ_CAM_VFE0), (16, OBJ_CAM_CSIPHY1), (17, OBJ_CAM_CSIPHY2), (18, OBJ_CAM_CSIPHY3)] {
             grant(slot, Kind::Memory, obj, R_MAP | R_WRITE | R_INFO);
+        }
+        if option_env!("FAJITA_CAMERA").is_some() {
+            grant(19, Kind::Memory, OBJ_CAM_POOL, R_MAP | R_WRITE | R_INFO); // the capture pool (slot 15 is the console)
         }
     }
     if role == 26 && FW_UP.load(Relaxed) {
@@ -1447,6 +1455,19 @@ pub fn probe_devices() {
     set(OBJ_CAM_CSIPHY1, ObjKind::Mmio, 0x0AC6_6000, 1, 0);
     set(OBJ_CAM_CSIPHY2, ObjKind::Mmio, 0x0AC6_7000, 1, 0);
     set(OBJ_CAM_CSIPHY3, ObjKind::Mmio, 0x0AC6_8000, 1, 0);
+    if option_env!("FAJITA_CAMERA").is_some() {
+        match mem::alloc_contig(CAM_POOL_PAGES, mem::OWNER_KERNEL) {
+            Some(pa) if pa + CAM_POOL_PAGES * mem::PAGE <= 1 << 32 => {
+                // SAFETY: kernel-owned memory just allocated, in the direct map; filled with the canary and written back so the device's writes and the task's uncached mapping start from it.
+                unsafe { core::ptr::write_bytes(crate::frame::phys::va(pa) as *mut u8, CAM_CANARY, CAM_POOL_PAGES * mem::PAGE) };
+                crate::cache::clean(pa, CAM_POOL_PAGES * mem::PAGE);
+                set(OBJ_CAM_POOL, ObjKind::Dma, pa, CAM_POOL_PAGES, crate::obj::AUX_WRITE_COMBINE);
+                kprintln!("[camera] capture pool: {} KiB at {pa:#x}", CAM_POOL_PAGES * mem::PAGE >> 10);
+            }
+            Some(pa) => kprintln!("[camera] the capture pool at {pa:#x} is above 4 GiB: not used"),
+            None => kprintln!("[camera] no contiguous memory for the capture pool"),
+        }
+    }
     set(OBJ_PWR_PIN_N117, ObjKind::Mmio, 0x0340_0000 + 0x0050_0000 + 0x1000 * 117, 1, 0);
     set(OBJ_UFS_GCC, ObjKind::Mmio, 0x0010_0000 + 0x77000, 1, 0);
     set(OBJ_UFS_HC, ObjKind::Mmio, 0x01D8_4000, 3, 0);

@@ -21,6 +21,10 @@ const SVC_PIN_CAM1: [u64; 5] = [6, 7, 8, 9, 10];
 const SVC_CSID0: u64 = 11;
 const SVC_CSIPHY0: u64 = 12;
 const SVC_VFE0: u64 = 13;
+const SVC_POOL: u64 = 19; // the capture pool (OBJ_CAM_POOL, 512 pages)
+const POOL_VA: usize = 0xB260_0000; // big handle
+const POOL_PAGES: usize = 512;
+const CANARY: u8 = 0xA5;
 const SVC_CSIPHY_N: u64 = 16; // CSI PHYs 1..3 at slots 16..18 (slot 15 is every task's console)
 const CSID0_VA: usize = 0x8028_0000;
 const CSIPHY0_VA: usize = 0x8029_0000;
@@ -69,6 +73,8 @@ struct Cam {
     /// CSI PHYs 1..3.
     csiphy_n: [usize; 3],
     vfe0: usize,
+    /// The capture pool (0: none).
+    pool: usize,
 }
 
 impl Cam {
@@ -670,6 +676,61 @@ impl Cam {
         wr(c, csid_rdi_cfg0(0), 0);
     }
 
+    /// Camera stage 2 (`CAMERA-DMA-DESIGN.md`): VFE 0 reset and write master 0 (RDI 0) programmed for a 720x1280 RAW10 frame into the pool, but **not enabled** (WM_CFG bit 0 stays 0): the registers
+    /// are read back, the pool's canary checked, nothing can write memory. The VFE's clocks (camera_csi) and the SMMU entries (COPROC_START 8) come first.
+    fn camera_vfe_stage2(&self) {
+        const WM: usize = 0x2200; // write master 0
+        let v = self.vfe0;
+        let (pa, pages) = match cap_info(SVC_POOL) {
+            (st, pa, pages, _) if st >= 0 && self.pool != 0 => (pa, pages),
+            _ => {
+                println!("[camerad] vfe: no capture pool");
+                return;
+            }
+        };
+        println!("[camerad] vfe: pool {pages} pages at {pa:#x}, VFE version {:#x}", rd(v, 0));
+        // global reset: mask everything but the reset ack, strobe, wait for the ack (IRQ status 0 bit 31)
+        wr(v, 0x5C, 1 << 31);
+        wr(v, 0x64, !0);
+        wr(v, 0x58, 1);
+        wr(v, 0x18, 0x3FFF & !(1 << 5) & !(1 << 6));
+        let acked = spin(|| rd(v, 0x6C) & 1 << 31 != 0);
+        wr(v, 0x64, !0);
+        wr(v, 0x58, 1);
+        println!("[camerad] vfe: global reset {}", if acked { "acknowledged" } else { "NOT acknowledged" });
+        if !acked {
+            return;
+        }
+        let (w, h, stride) = (720u32, 1280u32, 900u32); // RAW10 packed: 720 * 10 / 8 bytes a line
+        wr(v, 0x2084, 0x0F0F_0F0F); // WM_ADDR_NO_SYNC default
+        wr(v, 0x2080, 0);
+        wr(v, 0x200C, 0xFFFFF); // no clock gating at the bus input
+        wr(v, WM + 0x5C, 0xF); // burst limit
+        wr(v, WM + 0x1C, w * 10 / 8 / 4); // buffer width in words (the Linux default is 0xFF01 for RDI; the real width is set here)
+        wr(v, WM + 0x20, h);
+        wr(v, WM + 0x24, 0); // packer
+        wr(v, WM + 0x28, stride);
+        wr(v, WM + 0x14, pa as u32); // image address: start of the pool
+        wr(v, WM + 0x58, stride * h); // frame increment
+        wr(v, WM + 0x08, 1 << 1); // MIPI raw mode, enable bit 0 clear
+        println!("[camerad] vfe: WM 0 read back: CFG {:#x} IMAGE_ADDR {:#x} WIDTH {:#x} HEIGHT {:#x} PACKER {:#x} STRIDE {:#x} BURST {:#x} FRAME_INC {:#x}", rd(v, WM + 0x08), rd(v, WM + 0x14), rd(v, WM + 0x1C), rd(v, WM + 0x20), rd(v, WM + 0x24), rd(v, WM + 0x28), rd(v, WM + 0x5C), rd(v, WM + 0x58));
+        // the address registers are shadowed: a register update (RDI 0) latches them; the write master is still disabled
+        wr(v, 0x5C, 1 << 31 | 1 << 5); // unmask RDI 0's register-update done
+        wr(v, 0x4AC, 1 << 1);
+        let latched = spin(|| rd(v, 0x6C) & 1 << 5 != 0);
+        println!("[camerad] vfe: register update {} (status 0 {:#x}); IMAGE_ADDR now {:#x}, FRAME_INC {:#x}, CFG {:#x}", if latched { "done" } else { "NOT seen" }, rd(v, 0x6C), rd(v, WM + 0x14), rd(v, WM + 0x58), rd(v, WM + 0x08));
+        // the pool must still hold only the canary
+        let mut bad = 0usize;
+        for i in 0..POOL_PAGES * 4096 / 4 {
+            // SAFETY: `pool` is the mapped capture pool, POOL_PAGES pages; the index stays inside it.
+            let word = unsafe { read_volatile((self.pool + 4 * i) as *const u32) };
+            if word != u32::from_ne_bytes([CANARY; 4]) {
+                bad += 1;
+            }
+        }
+        println!("[camerad] vfe: {bad} pool words differ from the canary (WM not enabled; expect 0), VFE status 0 {:#x} 1 {:#x} bus 0 {:#x}", rd(v, 0x6C), rd(v, 0x70), rd(v, 0x205C));
+    }
+
     /// The link test: rear 0 powered, programmed for 1280x720 with the colour-bar pattern, streaming for 300 ms; the CSID's raw status registers are read and cleared along the way.
     fn camera_link(&self) {
         let s = &CAM_SENSORS[0];
@@ -764,6 +825,7 @@ pub fn camerad() -> ! {
         csiphy0: map(SVC_CSIPHY0, CSIPHY0_VA),
         csiphy_n: [map(SVC_CSIPHY_N, CSIPHY_N_VA), map(SVC_CSIPHY_N + 1, CSIPHY_N_VA + 0x1_0000), map(SVC_CSIPHY_N + 2, CSIPHY_N_VA + 0x2_0000)],
         vfe0: map(SVC_VFE0, VFE0_VA),
+        pool: map(SVC_POOL, POOL_VA),
     };
     // (debug builds only; see the module comment)
     if let Some(mode) = option_env!("FAJITA_CAMERA_PROBE") {
@@ -792,6 +854,15 @@ pub fn camerad() -> ! {
             if c.cci_init() {
                 c.camera_phy_search();
             }
+        }
+        if mode == "vfe" {
+            // stage 2 of CAMERA-DMA-DESIGN.md: needs the VFE's clocks, the SMMU entries, and the pool; the write master is programmed but not enabled
+            sleep_us(8_000_000); // let the host open the log port first
+            c.camera_cci();
+            c.camera_plls();
+            c.camera_csi(true);
+            println!("[camerad] vfe: SMMU setup (COPROC_START 8): {}", coproc_start(8));
+            c.camera_vfe_stage2();
         }
         if mode == "tpg" {
             c.camera_cci();
