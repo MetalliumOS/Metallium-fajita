@@ -121,6 +121,13 @@ impl Cam {
     }
 }
 
+/// The GCC's camera branches off again: the AHB and crystal branches (enable bit cleared) and the voted AXI branch (its vote withdrawn).
+fn gate_gcc(g0b: usize) {
+    for off in [0x008, 0x02C, 0x020] {
+        wr(g0b, off, rd(g0b, off) & !CBCR_ENABLE);
+    }
+}
+
 const CAMCC_CCI_CBCR: usize = 0xB0F0;
 const CAMCC_CCI_RCG: usize = 0xB0D8;
 const CAMCC_BRANCHES: [(&str, usize); 3] = [("camnoc_axi", 0xB124), ("soc_ahb", 0xB13C), ("cpas_ahb", 0xB11C)];
@@ -141,10 +148,10 @@ impl Cam {
     }
 
     /// The camera's top power domain and the CCI's clock (from the crystal: the RCG's reset source, divider 1), then the CCI's version register.
-    fn camera_cci(&self) {
+    fn camera_cci(&self) -> bool {
         if self.cci == 0 {
             println!("[camerad] camera: no CCI window");
-            return;
+            return false;
         }
         // titan_top (`POLL_CFG_GDSCR`: the status is GDSCR bit 31): wait times as `gdsc_init`, then the collapse bit cleared
         let g = rd(self.camcc, CAMCC_TITAN_GDSCR);
@@ -154,10 +161,12 @@ impl Cam {
         let on = spin(|| rd(self.camcc, CAMCC_TITAN_GDSCR) & GDSC_PWR_ON != 0);
         println!("[camerad] camera: titan_top {} (GDSCR {:#x})", if on { "on" } else { "did not come on" }, rd(self.camcc, CAMCC_TITAN_GDSCR));
         if !on {
-            return;
+            return false;
         }
+        let mut all = true;
         for (name, off) in CAMCC_BRANCHES {
             let ok = self.branch(self.camcc, off, false);
+            all &= ok;
             println!("[camerad] camera: camcc {name} {} (CBCR {:#x})", if ok { "on" } else { "did not start" }, rd(self.camcc, off));
         }
         // the CCI's source: crystal (source 0), no divider, through the update handshake
@@ -166,10 +175,12 @@ impl Cam {
         let upd = spin(|| rd(self.camcc, CAMCC_CCI_RCG) & 1 == 0);
         let ok = upd && self.branch(self.camcc, CAMCC_CCI_CBCR, false);
         println!("[camerad] camera: CCI clock {} (CBCR {:#x})", if ok { "on" } else { "did not start" }, rd(self.camcc, CAMCC_CCI_CBCR));
+        all &= ok;
         if ok {
             println!("[camerad] camera: CCI hardware version {:#x}", rd(self.cci, CCI_HW_VERSION));
             self.camera_cci_pins();
         }
+        all
     }
 }
 
@@ -417,10 +428,10 @@ impl Cam {
 
     /// Read-only look at the first receive chain: IFE 0's power domain on, its clocks and the PHY's from the crystal, then the first registers of CSID 0, CSI PHY 0 and VFE 0 (nothing in them
     /// is written). The crystal's 19.2 MHz is far below what a real image needs, and enough to make the blocks answer.
-    fn camera_csi(&self, fast: bool) {
+    fn camera_csi(&self, fast: bool) -> bool {
         if self.csid0 == 0 || self.csiphy0 == 0 || self.vfe0 == 0 {
             println!("[camerad] csi: windows missing");
-            return;
+            return false;
         }
         let g = rd(self.camcc, CAMCC_IFE0_GDSCR);
         let keep = g & !(0xFFF << 12 | 1 << 2 | 1 << 1);
@@ -429,11 +440,13 @@ impl Cam {
         let on = spin(|| rd(self.camcc, CAMCC_IFE0_GDSCR) & GDSC_PWR_ON != 0);
         println!("[camerad] csi: IFE 0 domain {} (GDSCR {:#x})", if on { "on" } else { "did not come on" }, rd(self.camcc, CAMCC_IFE0_GDSCR));
         if !on {
-            return;
+            return false;
         }
+        let mut all = true;
         // (source indexes of `cam_cc_parent_map_0`: 0 crystal, 1 PLL2 even, 5 PLL3 even, 6 PLL0 even; divider field = 2 x divider - 1)
         for (name, rcg, src, hid) in [("cphy_rx", 0x9060, 5, 1), ("ife_0", 0x900C, 1, 1), ("ife_0_csid", 0x9038, 5, 1), ("csi0phytimer", 0x5004, 1, 3)] {
             let ok = if fast { self.rcg_set(rcg, src, hid, None) } else { self.rcg_xo(rcg) };
+            all &= ok;
             println!("[camerad] csi: {name} source {}", if ok { "set" } else { "did not update" });
         }
         if fast {
@@ -442,11 +455,16 @@ impl Cam {
         }
         for (name, off) in [("csiphy0", 0x5020), ("csi0phytimer", 0x501C), ("ife_0", 0x9024), ("ife_0_axi", 0x907C), ("ife_0_csid", 0x9050), ("ife_0_cphy_rx", 0x9078)] {
             let ok = self.branch(self.camcc, off, false);
+            all &= ok;
             println!("[camerad] csi: {name} clock {} (CBCR {:#x})", if ok { "on" } else { "did not start" }, rd(self.camcc, off));
+        }
+        if !all {
+            return false; // (a block behind a dead clock must not be read: that stops the bus)
         }
         for (name, base) in [("CSID 0", self.csid0), ("CSI PHY 0", self.csiphy0), ("VFE 0", self.vfe0)] {
             println!("[camerad] csi: {name}: {:#x} {:#x} {:#x} {:#x}", rd(base, 0), rd(base, 4), rd(base, 8), rd(base, 0xC));
         }
+        true
     }
 }
 
@@ -825,6 +843,43 @@ impl Cam {
         done
     }
 
+    /// Everything `OPEN` switched on, off again, in the reverse order: the receive chain's clocks, IFE 0's power domain, the PLLs, the CCI's clocks, titan_top, and the GCC branches
+    /// (nothing in the camera is touched after its clock is gone: a register read of an unclocked block stops the bus). The sensors are never left on (`camera_sensor_off`), so this is all there is.
+    fn camera_off(&self) {
+        let c = self.camcc;
+        if c == 0 {
+            return;
+        }
+        let gate = |off: usize| wr(c, off, rd(c, off) & !CBCR_ENABLE);
+        // (the root clocks back on the crystal while their branches still run, so the update handshake completes: they must not sit on a PLL that is about to stop,
+        // or the next power-up finds branches (cpas_ahb) whose parent is dead and never starts)
+        for rcg in [0x6054, 0x9060, 0x900C, 0x9038, 0x5004, 0x4004] {
+            let _ = self.rcg_xo(rcg);
+        }
+        for off in [0x5020, 0x501C, 0x9024, 0x907C, 0x9050, 0x9078] {
+            gate(off);
+        }
+        let g = rd(c, CAMCC_IFE0_GDSCR);
+        wr(c, CAMCC_IFE0_GDSCR, g | GDSC_SW_COLLAPSE);
+        let ife_off = spin(|| rd(c, CAMCC_IFE0_GDSCR) & GDSC_PWR_ON == 0);
+        for base in [PLL0, PLL2, PLL3] {
+            wr(c, base, rd(c, base) & !1); // output off
+            wr(c, base + 0x2C, 0); // standby
+            wr(c, base, rd(c, base) & !(1 << 2)); // reset
+        }
+        gate(CAMCC_CCI_CBCR);
+        for (_, off) in CAMCC_BRANCHES {
+            gate(off);
+        }
+        let g = rd(c, CAMCC_TITAN_GDSCR);
+        wr(c, CAMCC_TITAN_GDSCR, g | GDSC_SW_COLLAPSE);
+        let titan_off = spin(|| rd(c, CAMCC_TITAN_GDSCR) & GDSC_PWR_ON == 0);
+        if self.g0b != 0 {
+            gate_gcc(self.g0b);
+        }
+        println!("[camerad] camera off (IFE 0 domain {}, titan_top {})", if ife_off { "off" } else { "still on" }, if titan_off { "off" } else { "still on" });
+    }
+
     /// The camera service (`Metallium-camera/CAMERA-SERVICE-DESIGN.md`, the direct variant): programs with `permission = camera` call `EP_CAMERA` (slot `SVC_EP`); one at a time may stream.
     /// The source is CSID 0's test pattern until the sensor link works. Frames are raw packed RAW10, 720x1280 (`900` bytes a row), in buffer `k` of the pool at `k * CAM_BUF_PITCH`; the
     /// client maps the pool read-only. The hardware is brought up at the first `OPEN` (clocks, PLLs, the SMMU entries).
@@ -848,10 +903,13 @@ impl Cam {
                         if !up {
                             // (the GCC camera branches first: the power domains below need their clocks; the probe builds had this from `camera_probe`)
                             self.camera_probe();
-                            self.camera_cci();
+                            let mut ok = self.camera_cci();
                             self.camera_plls();
-                            self.camera_csi(true);
-                            up = coproc_start(8) == 0;
+                            ok &= self.camera_csi(true);
+                            up = ok && coproc_start(8) == 0;
+                            if !up {
+                                self.camera_off();
+                            }
                         }
                         if up {
                             owner = Some(m.sender);
@@ -866,6 +924,11 @@ impl Cam {
                 CAM_CLOSE => {
                     owner = None;
                     busy = [false; CAM_BUFS];
+                    // (the hardware goes off with the last user: a viewfinder left in the background must not drain the battery; the next OPEN brings it all up again)
+                    if up {
+                        self.camera_off();
+                        up = false;
+                    }
                     [0, 0, 0]
                 }
                 CAM_NEXT => match (0..CAM_BUFS).map(|i| (seq as usize + i) % CAM_BUFS).find(|&k| !busy[k]) {
