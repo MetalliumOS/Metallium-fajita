@@ -540,7 +540,11 @@ const fn csid_rdi_cfg0(n: usize) -> usize {
 }
 
 /// Data lanes of the link test (build with `FAJITA_CAMERA_LANES=4`; the default is 2).
-const LINK_LANES: u32 = if option_env!("FAJITA_CAMERA_LANES").is_some() { 4 } else { 2 };
+const LINK_LANES: u32 = match option_env!("FAJITA_CAMERA_LANES") {
+    Some(v) if v.as_bytes()[0] == b'3' => 3, // the vendor module data says laneAssign 0x210 for the IMX519 (three data lanes at PHY positions 0, 1, 2)
+    Some(_) => 4,
+    None => 2,
+};
 
 impl Cam {
     fn sensor_write(&self, s: &CamSensor, reg: u16, val: u8) -> bool {
@@ -571,7 +575,7 @@ impl Cam {
         let settle = settle_override.unwrap_or(((85_000 + 6 * ui) / (1_000_000_000_000u64 / 240_000_000) - 6) as u32);
         // the vendor driver's order (`csiphy_common_reg_1_0`): lane enable, power, mode, then the reset pulse (1 ms), then the lanes' registers
         let mut lanes = 1 << 7; // clock lane, then data lane n at bit 2 n
-        for n in 0..4 {
+        for n in 0..(if LINK_LANES == 3 { 3 } else { 4 }) {
             lanes |= 1 << (2 * n);
         }
         wr(p, ctl(5), 0);
@@ -613,7 +617,7 @@ impl Cam {
         if !done {
             println!("[camerad] link: CSID 0 reset did not finish");
         }
-        let assign = if LINK_LANES == 4 { 0x3210 } else { 0x10 };
+        let assign = match LINK_LANES { 4 => 0x3210, 3 => 0x210, _ => 0x10 };
         wr(c, CSID_RX_CFG0, (LINK_LANES - 1) | assign << 4); // active lanes, lane assignment, PHY 0, D-PHY
         wr(c, CSID_RX_CFG1, 1 << 0 | 1 << 6); // ECC correction, MISR
         wr(c, CSID_RX_IRQ_MASK, 0xFFFF_FFFF);
@@ -1237,7 +1241,7 @@ impl Cam {
             self.csiphy0_on(None);
             self.csid0_on();
             let mut bad = self.sensor_table(s, IMX519_COMMON) + self.sensor_table(s, IMX519_1280X720);
-            if LINK_LANES == 4 {
+            if LINK_LANES >= 3 {
                 bad += self.sensor_write(s, 0x0114, 3) as usize ^ 1; // CSI_LANE_MODE: four lanes
             }
             println!("[camerad] link: {bad} sensor registers were not acknowledged");
