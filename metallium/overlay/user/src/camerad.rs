@@ -846,6 +846,8 @@ impl Cam {
                     Some(o) if o != m.sender && alive(o) => [CAM_BUSY, 0, 0],
                     _ => {
                         if !up {
+                            // (the GCC camera branches first: the power domains below need their clocks; the probe builds had this from `camera_probe`)
+                            self.camera_probe();
                             self.camera_cci();
                             self.camera_plls();
                             self.camera_csi(true);
