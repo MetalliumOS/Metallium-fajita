@@ -539,6 +539,16 @@ const fn csid_rdi_cfg0(n: usize) -> usize {
     0x300 + 0x100 * n
 }
 
+/// C-PHY (build with `FAJITA_CAMERA_CPHY=1 FAJITA_CAMERA_LANES=3`): the vendor's IMX519 tables write `0x0111 = 3` and `0x0114 = 2` (three lanes), its module data says `laneAssign 0x210`, and
+/// the vendor CSI PHY driver has a 3-phase (C-PHY) lane table (`csiphy_3ph_v1_0_reg`, GPL-2.0, LineageOS `android_kernel_oneplus_sdm845`).
+const LINK_CPHY: bool = option_env!("FAJITA_CAMERA_CPHY").is_some();
+
+/// The vendor's C-PHY lane table of lane 0 (`csiphy_3ph_v1_0_reg`): (offset, value, kind: 0 plain, 1 settle count low byte, 3 settle count high byte); lane n adds 0x200 n.
+const CSIPHY_3PH_LANE: [(u16, u8, u8); 19] = [
+    (0x015C, 0x43, 0), (0x0168, 0xA0, 0), (0x016C, 0x25, 0), (0x0104, 0x06, 0), (0x010C, 0x12, 1), (0x0108, 0x00, 3), (0x0114, 0x20, 0), (0x0150, 0x00, 0), (0x0118, 0x3E, 0),
+    (0x011C, 0x41, 0), (0x0120, 0x41, 0), (0x0124, 0x7F, 0), (0x0128, 0x00, 0), (0x012C, 0x00, 0), (0x0144, 0x12, 0), (0x0160, 0x02, 0), (0x01CC, 0x41, 0), (0x0164, 0x00, 0), (0x01DC, 0x51, 0),
+];
+
 /// Data lanes of the link test (build with `FAJITA_CAMERA_LANES=4`; the default is 2).
 const LINK_LANES: u32 = match option_env!("FAJITA_CAMERA_LANES") {
     Some(v) if v.as_bytes()[0] == b'3' => 3, // the vendor module data says laneAssign 0x210 for the IMX519 (three data lanes at PHY positions 0, 1, 2)
@@ -578,6 +588,9 @@ impl Cam {
         for n in 0..(if LINK_LANES == 3 { 3 } else { 4 }) {
             lanes |= 1 << (2 * n);
         }
+        if LINK_CPHY {
+            lanes = 0x2A; // C-PHY: trio n at bit 2 n + 1 (`cam_csiphy_config_dev`, lane mask 7)
+        }
         wr(p, ctl(5), 0);
         wr(p, ctl(6), 0);
         wr(p, ctl(0), 1);
@@ -589,7 +602,19 @@ impl Cam {
         wr(p, ctl(0), 1);
         sleep_us(1_500);
         wr(p, ctl(0), 0);
-        for &(reg, val, kind) in CSIPHY_LANE_SDM845 {
+        if LINK_CPHY {
+            for n in 0..3usize {
+                for &(reg, val, kind) in &CSIPHY_3PH_LANE {
+                    let at = reg as usize + 0x200 * n;
+                    match kind {
+                        1 => wr(p, at, settle & 0xFF),
+                        3 => wr(p, at, (settle >> 8) & 0xFF),
+                        _ => wr(p, at, val as u32),
+                    }
+                }
+            }
+        }
+        for &(reg, val, kind) in if LINK_CPHY { &[][..] } else { CSIPHY_LANE_SDM845 } {
             match kind {
                 2 => {}
                 1 => wr(p, reg as usize, settle & 0xFF),
@@ -618,7 +643,7 @@ impl Cam {
             println!("[camerad] link: CSID 0 reset did not finish");
         }
         let assign = match LINK_LANES { 4 => 0x3210, 3 => 0x210, _ => 0x10 };
-        wr(c, CSID_RX_CFG0, (LINK_LANES - 1) | assign << 4); // active lanes, lane assignment, PHY 0, D-PHY
+        wr(c, CSID_RX_CFG0, (LINK_LANES - 1) | assign << 4 | (LINK_CPHY as u32) << 24); // active lanes, lane assignment, PHY 0, D-PHY or C-PHY
         wr(c, CSID_RX_CFG1, 1 << 0 | 1 << 6); // ECC correction, MISR
         wr(c, CSID_RX_IRQ_MASK, 0xFFFF_FFFF);
         wr(c, 0x44, 0xFFFF_FFFF); // RDI 0's interrupt mask
@@ -1259,7 +1284,11 @@ impl Cam {
             self.csid0_on();
             let mut bad = self.sensor_table(s, IMX519_COMMON) + self.sensor_table(s, IMX519_1280X720);
             if LINK_LANES >= 3 {
-                bad += self.sensor_write(s, 0x0114, 3) as usize ^ 1; // CSI_LANE_MODE: four lanes
+                // CSI_LANE_MODE: four lanes (3), or three (2: what the vendor's mode table writes for this sensor, with its laneAssign 0x210)
+                bad += self.sensor_write(s, 0x0114, if LINK_LANES == 3 { 2 } else { 3 }) as usize ^ 1;
+                if LINK_CPHY {
+                    bad += self.sensor_write(s, 0x0111, 3) as usize ^ 1; // C-PHY (the vendor tables)
+                }
             }
             println!("[camerad] link: {bad} sensor registers were not acknowledged");
             let phy_status = |this: &Self| {
