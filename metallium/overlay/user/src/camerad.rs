@@ -1061,8 +1061,12 @@ impl Cam {
                 CAM_SET => {
                     if sensor_on {
                         let s = &CAM_SENSORS[0];
-                        let (lines, gain) = (a.clamp(1, 780) as u16, m.w[2].min(960) as u16);
-                        let _ = self.sensor_write(s, 0x0104, 1); // hold: the four registers take effect together at a frame boundary
+                        let (lines, gain) = (a.clamp(1, 6000) as u16, m.w[2].min(960) as u16);
+                        // the exposure cannot be longer than the frame less a margin of 10 lines (the sensor's rule): in the dark the frame is made longer, so fewer frames a second
+                        let frame = (lines + 16).max(820);
+                        let _ = self.sensor_write(s, 0x0104, 1); // hold: the registers take effect together at a frame boundary
+                        let _ = self.sensor_write(s, 0x0340, (frame >> 8) as u8);
+                        let _ = self.sensor_write(s, 0x0341, frame as u8);
                         for (reg, v) in [(0x0202u16, (lines >> 8) as u8), (0x0203, lines as u8), (0x0204, (gain >> 8) as u8), (0x0205, gain as u8)] {
                             let _ = self.sensor_write(s, reg, v);
                         }
