@@ -717,7 +717,7 @@ impl Cam {
         wr(v, 0x2080, 0);
         wr(v, 0x200C, 0xFFFFF); // no clock gating at the bus input
         wr(v, WM + 0x5C, 0xF); // burst limit
-        wr(v, WM + 0x1C, w * 10 / 8 / 4); // buffer width in words (the Linux default is 0xFF01 for RDI; the real width is set here)
+        wr(v, WM + 0x1C, w * 10 / 8); // buffer width: in bytes (225 here wrote only 225 of the 900 bytes of each line)
         wr(v, WM + 0x20, h);
         wr(v, WM + 0x24, 0); // packer
         wr(v, WM + 0x28, stride);
@@ -787,10 +787,19 @@ impl Cam {
                 // SAFETY: as `byte`: inside the mapped pool; refills the canary so this run is read on its own.
                 unsafe { write_volatile((self.pool + i) as *mut u8, CANARY) };
             }
+            if self.camera_vfe_stage2().is_none() {
+                println!("[camerad] stage3: the VFE did not reset: stopping");
+                return;
+            }
             self.csid0_on();
+            wr(v, 0x5C, !0);
+            wr(v, 0x60, !0);
             wr(v, 0x64, !0);
+            wr(v, 0x68, !0);
             wr(v, 0x58, 1);
             wr(v, 0x2044, !0);
+            wr(v, 0x2048, !0);
+            wr(v, 0x204C, !0);
             wr(v, 0x2050, !0);
             wr(v, 0x2068, 1);
             wr(v, WM + 0x20, lines as u32); // buffer height
@@ -800,9 +809,10 @@ impl Cam {
             wr(v, 0x4AC, 1 << 1);
             sleep_us(2_000);
             self.tpg_start(lines as u32);
-            let done = spin(|| rd(v, 0x205C) & (1 << 5 | 1 << 11 | 1 << 13 | 1 << 14) != 0 || rd(v, 0x2060) & 1 != 0);
+            let done = spin(|| rd(v, 0x6C) & (1 << 8 | 1 << 9) != 0); // image master ping-pong done (seen as bit 9 for write master 0 in the first runs)
             sleep_us(30_000);
             let (b0, b1, st0, st1) = (rd(v, 0x205C), rd(v, 0x2060), rd(v, 0x6C), rd(v, 0x70));
+            println!("[camerad] stage3: {lines} lines: bus status 2 {:#x}, violation {:#x}, WM status0/1 {:#x} {:#x}", rd(v, 0x2064), rd(v, 0x7C), rd(v, WM), rd(v, WM + 4));
             wr(v, WM + 0x08, 1 << 1); // off again, whatever happened
             wr(self.csid0, 0x600, 0);
             println!("[camerad] stage3: {lines} lines: write master {} (bus status 0 {b0:#x} 1 {b1:#x}, VFE status 0 {st0:#x} 1 {st1:#x}, WM status {:#x} {:#x}), CSID RDI 0 {:#x}", if done { "finished" } else { "timed out" }, rd(v, WM), rd(v, WM + 4), rd(self.csid0, 0x40));
@@ -822,6 +832,11 @@ impl Cam {
                 }
             }
             println!("[camerad] stage3: {lines} lines: {changed} bytes differ from the canary, first at {first:#x}, last at {last:#x}, {outside} beyond the frame's {frame:#x} bytes");
+            let mut head = [0u8; 48];
+            for (k, b) in head.iter_mut().enumerate() {
+                *b = byte(k);
+            }
+            println!("[camerad] stage3: {lines} lines: first 48 bytes {head:02x?}");
             for line in [0usize, 1, 2, lines / 2, lines - 1] {
                 let mut row = [0u8; 16];
                 for (k, b) in row.iter_mut().enumerate() {
@@ -829,6 +844,20 @@ impl Cam {
                 }
                 println!("[camerad] stage3: line {line}: {row:02x?}");
             }
+            // the test pattern as RAW10 packed: four bytes of the pixel values' top bits (the same for four pixels, +1 a group), then the low bits (0xe4); the count carries on from line to line (180 groups a line)
+            let mut wrong = 0usize;
+            for line in 0..lines {
+                for g in 0..180usize {
+                    let at = line * 900 + g * 5;
+                    let want = ((180 * line + g) & 0xFF) as u8;
+                    for k in 0..5 {
+                        if byte(at + k) != if k < 4 { want } else { 0xE4 } {
+                            wrong += 1;
+                        }
+                    }
+                }
+            }
+            println!("[camerad] stage3: {lines} lines: {wrong} of {frame} bytes differ from the expected packed RAW10 test pattern");
             if changed == 0 || first != 0 || outside != 0 {
                 println!("[camerad] stage3: the {lines}-line frame did not land cleanly in the pool: stopping");
                 return;
