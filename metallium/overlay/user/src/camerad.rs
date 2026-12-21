@@ -25,6 +25,19 @@ const SVC_POOL: u64 = 19; // the capture pool (OBJ_CAM_POOL, 512 pages)
 const POOL_VA: usize = 0xB260_0000; // big handle
 const POOL_PAGES: usize = 1024; // 4 MiB: three 1280-line frames
 const CANARY: u8 = 0xA5;
+/// The camera service's protocol (shared with `Metallium-kernel`'s SDK client, `programs/src/camera.rs`): op in `w[0]`, one argument in `w[1]`; the reply is [status, a, b].
+const CAM_EP: u64 = 20; // camerad's slot for EP_CAMERA (receive)
+const CAM_OPEN: u64 = 1;
+const CAM_CLOSE: u64 = 2;
+const CAM_NEXT: u64 = 3;
+const CAM_RELEASE: u64 = 4;
+const CAM_BUSY: u64 = 1; // another program is streaming
+const CAM_BAD: u64 = 2;
+const CAM_NO_BUFFER: u64 = 3; // all buffers are held by the client
+const CAM_HARDWARE: u64 = 4;
+const CAM_NOT_OPEN: u64 = 5;
+const CAM_BUFS: usize = 3;
+const CAM_BUF_PITCH: usize = 0x12_0000; // buffer k starts at k * pitch in the pool
 const SVC_CSIPHY_N: u64 = 16; // CSI PHYs 1..3 at slots 16..18 (slot 15 is every task's console)
 const CSID0_VA: usize = 0x8028_0000;
 const CSIPHY0_VA: usize = 0x8029_0000;
@@ -579,7 +592,9 @@ impl Cam {
         let done = spin(|| rd(c, CSID_TOP_IRQ_STATUS) & 1 != 0);
         wr(c, CSID_TOP_IRQ_CLEAR, 1);
         wr(c, CSID_IRQ_CMD, 1);
-        println!("[camerad] link: CSID 0 reset {}", if done { "done" } else { "did not finish" });
+        if !done {
+            println!("[camerad] link: CSID 0 reset did not finish");
+        }
         let assign = if LINK_LANES == 4 { 0x3210 } else { 0x10 };
         wr(c, CSID_RX_CFG0, (LINK_LANES - 1) | assign << 4); // active lanes, lane assignment, PHY 0, D-PHY
         wr(c, CSID_RX_CFG1, 1 << 0 | 1 << 6); // ECC correction, MISR
@@ -769,6 +784,108 @@ impl Cam {
         wr(v, WM + 0x58, 900 * lines);
         wr(v, WM + 0x08, 1 << 1);
         true
+    }
+
+    /// One test-pattern frame (720x1280 packed RAW10) from CSID 0 through RDI 0 into pool buffer `k` (stage 4's sequence): the VFE is reset and reprogrammed, the write master armed, the pattern
+    /// started; done when the frame's last byte has arrived. False if the VFE did not reset or no byte came in time.
+    fn capture_into(&self, k: usize) -> bool {
+        const WM: usize = 0x2200;
+        const LINES: usize = 1280;
+        let v = self.vfe0;
+        let (st, pa, _, _) = cap_info(SVC_POOL);
+        if st < 0 || self.pool == 0 || k >= CAM_BUFS {
+            return false;
+        }
+        let off = k * CAM_BUF_PITCH;
+        let last = (self.pool + off + 900 * LINES - 1) as *mut u8;
+        if !self.vfe_reset_program((pa as usize + off) as u32, LINES as u32) {
+            return false;
+        }
+        self.csid0_on();
+        // every VFE and bus interrupt unmasked and cleared (the write master stalls without the bus ones)
+        for (reg, val) in [(0x5C, !0u32), (0x60, !0), (0x64, !0), (0x68, !0)] {
+            wr(v, reg, val);
+        }
+        wr(v, 0x58, 1);
+        for reg in [0x2044, 0x2048, 0x204C, 0x2050] {
+            wr(v, reg, !0);
+        }
+        wr(v, 0x2068, 1);
+        // SAFETY: `last` is the last byte of buffer `k` of the mapped capture pool; the 0xE4 the receiver ends a row with is never a 0 (so a 0 there means not arrived).
+        unsafe { write_volatile(last, 0) };
+        wr(v, WM + 0x08, 1 | 1 << 1);
+        wr(v, 0x4AC, 1 << 1);
+        sleep_us(1_000);
+        self.tpg_start(LINES as u32);
+        // SAFETY: as above.
+        let done = spin(|| unsafe { read_volatile(last) } == 0xE4);
+        sleep_us(5_000);
+        wr(v, WM + 0x08, 1 << 1);
+        wr(self.csid0, 0x600, 0);
+        done
+    }
+
+    /// The camera service (`Metallium-camera/CAMERA-SERVICE-DESIGN.md`, the direct variant): programs with `permission = camera` call `EP_CAMERA` (slot `SVC_EP`); one at a time may stream.
+    /// The source is CSID 0's test pattern until the sensor link works. Frames are raw packed RAW10, 720x1280 (`900` bytes a row), in buffer `k` of the pool at `k * CAM_BUF_PITCH`; the
+    /// client maps the pool read-only. The hardware is brought up at the first `OPEN` (clocks, PLLs, the SMMU entries).
+    fn serve(&self) -> ! {
+        let mut owner: Option<u64> = None;
+        let mut up = false;
+        let mut busy = [false; CAM_BUFS];
+        let mut seq = 0u64;
+        let alive = |t: u64| !matches!(sysinfo_at(3, t)[3], 0 | 7);
+        println!("[camerad] camera service ready");
+        loop {
+            let m = recv(CAM_EP);
+            if !m.is_call {
+                continue;
+            }
+            let (op, a) = (m.w[0] & 0xFF, m.w[1]);
+            let r = match op {
+                CAM_OPEN => match owner {
+                    Some(o) if o != m.sender && alive(o) => [CAM_BUSY, 0, 0],
+                    _ => {
+                        if !up {
+                            self.camera_cci();
+                            self.camera_plls();
+                            self.camera_csi(true);
+                            up = coproc_start(8) == 0;
+                        }
+                        if up {
+                            owner = Some(m.sender);
+                            busy = [false; CAM_BUFS];
+                            [0, 720 | 1280 << 32, 900 * 1280 | (CAM_BUFS as u64) << 32]
+                        } else {
+                            [CAM_HARDWARE, 0, 0]
+                        }
+                    }
+                },
+                _ if owner != Some(m.sender) => [CAM_NOT_OPEN, 0, 0],
+                CAM_CLOSE => {
+                    owner = None;
+                    busy = [false; CAM_BUFS];
+                    [0, 0, 0]
+                }
+                CAM_NEXT => match (0..CAM_BUFS).map(|i| (seq as usize + i) % CAM_BUFS).find(|&k| !busy[k]) {
+                    None => [CAM_NO_BUFFER, 0, 0],
+                    Some(k) => {
+                        if self.capture_into(k) {
+                            busy[k] = true;
+                            seq += 1;
+                            [0, k as u64, seq]
+                        } else {
+                            [CAM_HARDWARE, 0, 0]
+                        }
+                    }
+                },
+                CAM_RELEASE if (a as usize) < CAM_BUFS => {
+                    busy[a as usize] = false;
+                    [0, 0, 0]
+                }
+                _ => [CAM_BAD, 0, 0],
+            };
+            reply(r);
+        }
     }
 
     /// Camera stage 4 (`CAMERA-DMA-DESIGN.md`): `FRAMES` test-pattern frames of 720x1280 RAW10, each into the next of three buffers in the pool (a ring), every one checked against the pattern and the
@@ -1201,6 +1318,9 @@ pub fn camerad() -> ! {
         if mode == "sensor" {
             c.camera_sensors();
         }
+    }
+    if option_env!("FAJITA_CAMERA_PROBE").is_none() {
+        c.serve();
     }
     loop {
         sleep(60_000);
