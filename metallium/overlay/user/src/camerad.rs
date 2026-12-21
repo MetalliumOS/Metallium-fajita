@@ -23,7 +23,7 @@ const SVC_CSIPHY0: u64 = 12;
 const SVC_VFE0: u64 = 13;
 const SVC_POOL: u64 = 19; // the capture pool (OBJ_CAM_POOL, 512 pages)
 const POOL_VA: usize = 0xB260_0000; // big handle
-const POOL_PAGES: usize = 512;
+const POOL_PAGES: usize = 1024; // 4 MiB: three 1280-line frames
 const CANARY: u8 = 0xA5;
 const SVC_CSIPHY_N: u64 = 16; // CSI PHYs 1..3 at slots 16..18 (slot 15 is every task's console)
 const CSID0_VA: usize = 0x8028_0000;
@@ -743,6 +743,180 @@ impl Cam {
         (bad == 0).then_some(pa as usize)
     }
 
+    /// VFE 0 global reset, then write master 0 programmed for `lines` lines of 720-pixel RAW10 at `addr` (still disabled). False if the reset was not acknowledged.
+    fn vfe_reset_program(&self, addr: u32, lines: u32) -> bool {
+        const WM: usize = 0x2200;
+        let v = self.vfe0;
+        wr(v, 0x5C, 1 << 31);
+        wr(v, 0x64, !0);
+        wr(v, 0x58, 1);
+        wr(v, 0x18, 0x3FFF & !(1 << 5) & !(1 << 6));
+        let acked = spin(|| rd(v, 0x6C) & 1 << 31 != 0);
+        wr(v, 0x64, !0);
+        wr(v, 0x58, 1);
+        if !acked {
+            return false;
+        }
+        wr(v, 0x2084, 0x0F0F_0F0F);
+        wr(v, 0x2080, 0);
+        wr(v, 0x200C, 0xFFFFF);
+        wr(v, WM + 0x5C, 0xF);
+        wr(v, WM + 0x1C, 900);
+        wr(v, WM + 0x20, lines);
+        wr(v, WM + 0x24, 0);
+        wr(v, WM + 0x28, 900);
+        wr(v, WM + 0x14, addr);
+        wr(v, WM + 0x58, 900 * lines);
+        wr(v, WM + 0x08, 1 << 1);
+        true
+    }
+
+    /// Camera stage 4 (`CAMERA-DMA-DESIGN.md`): `FRAMES` test-pattern frames of 720x1280 RAW10, each into the next of three buffers in the pool (a ring), every one checked against the pattern and the
+    /// bytes between the buffers against the canary; the time of each frame (start of the pattern to the done flag) and of the whole run is printed. The VFE is reset before every frame (stage 3).
+    fn camera_vfe_stage4(&self) {
+        const WM: usize = 0x2200;
+        const FRAMES: usize = 9;
+        const LINES: usize = 1280; // the frame size stage 3 verified: other heights (4, 400) came out with stretches of data repeated in the wrong place
+        const BUF: usize = 0x12_0000; // 1.125 MiB a buffer; a frame is 1,152,000 bytes
+        const BUFS: usize = 3;
+        let v = self.vfe0;
+        let (pa, pages) = match cap_info(SVC_POOL) {
+            (st, pa, pages, _) if st >= 0 && self.pool != 0 => (pa as usize, pages),
+            _ => {
+                println!("[camerad] stage4: no capture pool");
+                return;
+            }
+        };
+        let _ = pages;
+        let freq = {
+            let f: u64;
+            // SAFETY: reads the architectural counter frequency; no side effects.
+            unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) f) };
+            f
+        };
+        let now = || {
+            let c: u64;
+            // SAFETY: reads the virtual counter; no side effects.
+            unsafe { core::arch::asm!("isb", "mrs {}, cntvct_el0", out(reg) c) };
+            c
+        };
+        let byte = |i: usize| -> u8 {
+            // SAFETY: `pool` is the mapped capture pool; every index used stays inside it.
+            unsafe { read_volatile((self.pool + i) as *const u8) }
+        };
+        for i in 0..POOL_PAGES * 4096 {
+            // SAFETY: as `byte`; the canary fill.
+            unsafe { write_volatile((self.pool + i) as *mut u8, CANARY) };
+        }
+        let frame = 900 * LINES;
+        let (mut bad_frames, mut timeouts, mut worst) = (0usize, 0usize, 0u64);
+        let t_all = now();
+        for n in 0..FRAMES {
+            let off = (n % BUFS) * BUF;
+            for i in 0..frame {
+                // SAFETY: inside the pool (BUFS * BUF <= its size); refill so this frame is read on its own.
+                unsafe { write_volatile((self.pool + off + i) as *mut u8, CANARY) };
+            }
+            if !self.vfe_reset_program((pa + off) as u32, LINES as u32) {
+                println!("[camerad] stage4: frame {n}: the VFE did not reset: stopping");
+                return;
+            }
+            self.csid0_on();
+            // as stage 3 did before its frames that worked: every VFE and bus interrupt unmasked (the write master stalls without the bus ones), all cleared
+            wr(v, 0x5C, !0);
+            wr(v, 0x60, !0);
+            wr(v, 0x64, !0);
+            wr(v, 0x68, !0);
+            wr(v, 0x58, 1);
+            wr(v, 0x2044, !0);
+            wr(v, 0x2048, !0);
+            wr(v, 0x204C, !0);
+            wr(v, 0x2050, !0);
+            wr(v, 0x2068, 1);
+            wr(v, WM + 0x08, 1 | 1 << 1);
+            wr(v, 0x4AC, 1 << 1);
+            sleep_us(1_000);
+            let t0 = now();
+            self.tpg_start(LINES as u32);
+            // the VFE's ping-pong flag fires as soon as the write master is armed, before any pixel: done is when the frame's last byte (a 0xE4 low-bits byte, never the canary) has arrived
+            let done = spin(|| byte(off + frame - 1) == 0xE4);
+            let dt = now() - t0;
+            sleep_us(5_000);
+            wr(v, WM + 0x08, 1 << 1);
+            wr(self.csid0, 0x600, 0);
+            if !done {
+                timeouts += 1;
+            }
+            worst = worst.max(dt);
+            if n == 0 {
+                let (mut ch, mut last) = (0usize, 0usize);
+                for i in 0..frame {
+                    if byte(off + i) != CANARY {
+                        ch += 1;
+                        last = i;
+                    }
+                }
+                let mut head = [0u8; 24];
+                for (k, b) in head.iter_mut().enumerate() {
+                    *b = byte(off + k);
+                }
+                let mut tail = [0u8; 24];
+                for (k, b) in tail.iter_mut().enumerate() {
+                    *b = byte(off + last.saturating_sub(23) + k);
+                }
+                println!("[camerad] stage4: frame 0: {ch} bytes written, last at {last:#x} (line {}), head {head:02x?}, around the end {tail:02x?}, VFE status 0 {:#x} 1 {:#x}, bus {:#x} {:#x}, WM {:#x} {:#x}, CSID RDI {:#x} RX {:#x}", last / 900, rd(v, 0x6C), rd(v, 0x70), rd(v, 0x205C), rd(v, 0x2060), rd(v, WM), rd(v, WM + 4), rd(self.csid0, 0x40), rd(self.csid0, CSID_RX_IRQ_STATUS));
+            }
+            if n == 0 {
+                let mut first = None;
+                'scan: for line in 0..LINES {
+                    for g in 0..180usize {
+                        let at = off + line * 900 + g * 5;
+                        let want = ((180 * line + g) & 0xFF) as u8;
+                        for k in 0..5 {
+                            if byte(at + k) != if k < 4 { want } else { 0xE4 } {
+                                first = Some((line, g, k));
+                                break 'scan;
+                            }
+                        }
+                    }
+                }
+                if let Some((line, g, k)) = first {
+                    let at = off + line * 900 + g * 5;
+                    let mut w = [0u8; 40];
+                    for (i, b) in w.iter_mut().enumerate() {
+                        *b = byte(at + i - 10 * (at >= off + 10) as usize);
+                    }
+                    println!("[camerad] stage4: first wrong byte: line {line} group {g} byte {k} (wanted {:#x}); the 40 bytes from 10 before: {w:02x?}", (180 * line + g) & 0xFF);
+                }
+            }
+            let mut wrong = 0usize;
+            for line in 0..LINES {
+                for g in 0..180usize {
+                    let at = off + line * 900 + g * 5;
+                    let want = ((180 * line + g) & 0xFF) as u8;
+                    for k in 0..5 {
+                        if byte(at + k) != if k < 4 { want } else { 0xE4 } {
+                            wrong += 1;
+                        }
+                    }
+                }
+            }
+            let mut stray = 0usize;
+            for i in (off + frame)..(off + BUF) {
+                if byte(i) != CANARY {
+                    stray += 1;
+                }
+            }
+            if wrong != 0 || stray != 0 || !done {
+                bad_frames += 1;
+            }
+            println!("[camerad] stage4: frame {n} (buffer {}): {} in {} us, {wrong} wrong bytes, {stray} bytes written past the frame", n % BUFS, if done { "done" } else { "TIMED OUT" }, dt * 1_000_000 / freq, );
+        }
+        let total = now() - t_all;
+        let tail = (BUFS * BUF..POOL_PAGES * 4096).filter(|&i| byte(i) != CANARY).count();
+        println!("[camerad] stage4: {FRAMES} frames, {bad_frames} bad, {timeouts} timed out, slowest {} us, whole run {} ms (with the checks), {tail} bytes changed beyond the three buffers", worst * 1_000_000 / freq, total * 1000 / freq);
+    }
+
     /// Camera stage 3 (`CAMERA-DMA-DESIGN.md`): one test-pattern frame from CSID 0 through RDI 0 into the pool. Phase A runs the frame with the write master **disabled** and reads back whether
     /// the pool address was latched (IMAGE_ADDR); the write master is enabled only if it was. Then the frame is written, the pool is scanned (what was written, and that everything beyond the
     /// frame is still canary), and the write master is switched off again.
@@ -997,7 +1171,9 @@ pub fn camerad() -> ! {
             c.camera_plls();
             c.camera_csi(true);
             println!("[camerad] vfe: SMMU setup (COPROC_START 8): {}", coproc_start(8));
-            if option_env!("FAJITA_CAMERA_CAPTURE").is_some() {
+            if option_env!("FAJITA_CAMERA_FRAMES").is_some() {
+                c.camera_vfe_stage4();
+            } else if option_env!("FAJITA_CAMERA_CAPTURE").is_some() {
                 c.camera_vfe_stage3();
             } else {
                 let _ = c.camera_vfe_stage2();
