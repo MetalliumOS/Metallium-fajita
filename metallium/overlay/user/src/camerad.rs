@@ -37,6 +37,11 @@ const CAM_NO_BUFFER: u64 = 3; // all buffers are held by the client
 const CAM_HARDWARE: u64 = 4;
 const CAM_NOT_OPEN: u64 = 5;
 const CAM_BUFS: usize = 3;
+/// Frames from the real sensor (build with `FAJITA_CAMERA_SENSOR=1 FAJITA_CAMERA_LANES=3 FAJITA_CAMERA_CPHY=1`): 1280x720 packed RAW10 (1600 bytes a row) instead of the receiver's 720x1280 test pattern.
+const SENSOR_LIVE: bool = option_env!("FAJITA_CAMERA_SENSOR").is_some();
+const FRAME_W: usize = if SENSOR_LIVE { 1280 } else { 720 };
+const FRAME_H: usize = if SENSOR_LIVE { 720 } else { 1280 };
+const FRAME_ROW: usize = FRAME_W * 5 / 4;
 const CAM_BUF_PITCH: usize = 0x12_0000; // buffer k starts at k * pitch in the pool
 const SVC_CSIPHY_N: u64 = 16; // CSI PHYs 1..3 at slots 16..18 (slot 15 is every task's console)
 const CSID0_VA: usize = 0x8028_0000;
@@ -833,20 +838,57 @@ impl Cam {
         true
     }
 
+    /// The real sensor for the service (`SENSOR_LIVE`): rear 0 powered, 1280x720, three lanes of C-PHY, streaming; the PHY on. False if it does not answer.
+    fn live_on(&self) -> bool {
+        let s = &CAM_SENSORS[0];
+        if self.csid0 == 0 || self.csiphy0 == 0 || !self.power_ok(s) || !self.cci_init() {
+            return false;
+        }
+        let _ = ask(SLOT_POWERD, OP_CAMERA_RAIL, 2); // the PHY's supplies
+        self.camera_sensor_on(s, true);
+        if self.sensor_read16(s, 0x0016) != Some(0x0519) {
+            self.live_off();
+            return false;
+        }
+        let bad = self.sensor_table(s, IMX519_COMMON) + self.sensor_table(s, IMX519_1280X720) + (self.sensor_write(s, 0x0114, 2) as usize ^ 1) + (self.sensor_write(s, 0x0111, 3) as usize ^ 1);
+        if bad != 0 {
+            println!("[camerad] sensor: {bad} registers were not acknowledged");
+        }
+        self.csiphy0_on(Some(16));
+        if option_env!("FAJITA_CAMERA_BARS").is_some() {
+            let _ = self.sensor_write(s, 0x0601, 2); // the sensor's own colour bars (TEST_PATTERN_MODE is 16 bits wide at 0x0600: its low byte) (a check of the picture's geometry and colours)
+        }
+        let _ = self.sensor_write(s, 0x0100, 1); // stream on
+        sleep_us(100_000);
+        true
+    }
+
+    /// The real sensor off again (stream off, then its supplies and clock).
+    fn live_off(&self) {
+        let s = &CAM_SENSORS[0];
+        let _ = self.sensor_write(s, 0x0100, 0);
+        self.camera_sensor_off(s);
+    }
+
     /// One test-pattern frame (720x1280 packed RAW10) from CSID 0 through RDI 0 into pool buffer `k` (stage 4's sequence): the VFE is reset and reprogrammed, the write master armed, the pattern
     /// started; done when the frame's last byte has arrived. False if the VFE did not reset or no byte came in time.
     fn capture_into(&self, k: usize) -> bool {
         const WM: usize = 0x2200;
-        const LINES: usize = 1280;
+        const LINES: usize = FRAME_H;
         let v = self.vfe0;
         let (st, pa, _, _) = cap_info(SVC_POOL);
         if st < 0 || self.pool == 0 || k >= CAM_BUFS {
             return false;
         }
         let off = k * CAM_BUF_PITCH;
-        let last = (self.pool + off + 900 * LINES - 1) as *mut u8;
+        let last = (self.pool + off + FRAME_ROW * LINES - 1) as *mut u8;
         if !self.vfe_reset_program((pa as usize + off) as u32, LINES as u32) {
             return false;
+        }
+        if SENSOR_LIVE {
+            wr(v, WM + 0x1C, FRAME_ROW as u32);
+            wr(v, WM + 0x28, FRAME_ROW as u32);
+            wr(v, WM + 0x58, (FRAME_ROW * LINES) as u32);
         }
         self.csid0_on();
         // every VFE and bus interrupt unmasked and cleared (the write master stalls without the bus ones)
@@ -863,6 +905,14 @@ impl Cam {
         wr(v, WM + 0x08, 1 | 1 << 1);
         wr(v, 0x4AC, 1 << 1);
         sleep_us(1_000);
+        if SENSOR_LIVE {
+            // (the sensor streams all the time; the frame is whole when write master 0 reports its buffer done, status bit 9 as the first real frames showed)
+            let _ = last;
+            let done = spin(|| rd(v, 0x6C) & 1 << 9 != 0);
+            sleep_us(40_000);
+            wr(v, WM + 0x08, 1 << 1);
+            return done;
+        }
         self.tpg_start(LINES as u32);
         // SAFETY: as above.
         let done = spin(|| unsafe { read_volatile(last) } == 0xE4);
@@ -915,6 +965,7 @@ impl Cam {
     fn serve(&self) -> ! {
         let mut owner: Option<u64> = None;
         let mut up = false;
+        let mut sensor_on = false;
         let mut busy = [false; CAM_BUFS];
         let mut seq = 0u64;
         let alive = |t: u64| !matches!(sysinfo_at(3, t)[3], 0 | 7);
@@ -932,6 +983,10 @@ impl Cam {
                     println!("[camerad] the camera's user is gone: closing it");
                     owner = None;
                     busy = [false; CAM_BUFS];
+                    if sensor_on {
+                        self.live_off();
+                        sensor_on = false;
+                    }
                     self.camera_off();
                     up = false;
                     continue;
@@ -953,6 +1008,13 @@ impl Cam {
                             self.camera_plls();
                             ok &= self.camera_csi(true);
                             up = ok && coproc_start(8) == 0;
+                            if up && SENSOR_LIVE {
+                                sensor_on = self.live_on();
+                                if !sensor_on {
+                                    println!("[camerad] the sensor did not come up");
+                                    up = false;
+                                }
+                            }
                             if !up {
                                 self.camera_off();
                             }
@@ -960,7 +1022,7 @@ impl Cam {
                         if up {
                             owner = Some(m.sender);
                             busy = [false; CAM_BUFS];
-                            [0, 720 | 1280 << 32, 900 * 1280 | (CAM_BUFS as u64) << 32]
+                            [0, FRAME_W as u64 | (FRAME_H as u64) << 32, (FRAME_ROW * FRAME_H) as u64 | (CAM_BUFS as u64) << 32]
                         } else {
                             [CAM_HARDWARE, 0, 0]
                         }
@@ -971,6 +1033,10 @@ impl Cam {
                     owner = None;
                     busy = [false; CAM_BUFS];
                     // (the hardware goes off with the last user: a viewfinder left in the background must not drain the battery; the next OPEN brings it all up again)
+                    if sensor_on {
+                        self.live_off();
+                        sensor_on = false;
+                    }
                     if up {
                         self.camera_off();
                         up = false;
@@ -1287,7 +1353,7 @@ impl Cam {
         }
         let bad = self.sensor_table(s, IMX519_COMMON) + self.sensor_table(s, IMX519_1280X720) + (self.sensor_write(s, 0x0114, 2) as usize ^ 1) + (self.sensor_write(s, 0x0111, 3) as usize ^ 1);
         println!("[camerad] real: {bad} sensor registers were not acknowledged");
-        let _ = self.sensor_write(s, 0x0600, 2); // colour bars
+        let _ = self.sensor_write(s, 0x0601, 2); // colour bars (TEST_PATTERN_MODE is 16 bits wide at 0x0600)
         let _ = self.sensor_write(s, 0x0100, 1); // stream on
         sleep_us(100_000);
         let (w, lines, row) = (1280usize, 720usize, 1600usize);
@@ -1296,7 +1362,7 @@ impl Cam {
             // SAFETY: `pool` is the mapped capture pool; the index stays inside the frame.
             unsafe { read_volatile((self.pool + i) as *const u8) }
         };
-        for settle in [4u32, 10, 16, 24, 32, 44] {
+        for settle in [16u32] {
             for i in 0..frame {
                 // SAFETY: inside the mapped pool (4 MiB, the frame is 1.1 MB).
                 unsafe { write_volatile((self.pool + i) as *mut u8, CANARY) };
@@ -1341,6 +1407,20 @@ impl Cam {
             }
             println!("[camerad] real: settle {settle}: CSID RX {a:#x} RDI {b:#x}, bus {b0:#x}, VFE {st0:#x} {st1:#x}: {changed} of {frame} bytes written, first {first:#x} last {last:#x}");
             if changed > 0 {
+                // where a row's pixels change (the 8-bit top part of every pixel: bytes 0..3 of each 5): (pixel, value) runs of rows 0 and 1
+                for line in [0usize, 1, 2, 3] {
+                    let mut runs = [(0usize, 0u8); 24];
+                    let (mut n, mut prev) = (0usize, 0x100u32);
+                    for px in 0..1280usize {
+                        let val = byte(line * row + px / 4 * 5 + px % 4);
+                        if val as u32 != prev && n < 24 {
+                            runs[n] = (px, val);
+                            n += 1;
+                            prev = val as u32;
+                        }
+                    }
+                    println!("[camerad] real: row {line} runs (pixel, top byte): {:?}", &runs[..n]);
+                }
                 let mut head = [0u8; 32];
                 for (k, x) in head.iter_mut().enumerate() {
                     *x = byte(k);
@@ -1349,7 +1429,7 @@ impl Cam {
                 for line in [0usize, 1, 100, 360, lines - 1] {
                     let mut r = [0u8; 20];
                     for (k, x) in r.iter_mut().enumerate() {
-                        *x = byte(line * row + k * 40);
+                        *x = byte(line * row + k * 80);
                     }
                     println!("[camerad] real: line {line} every 40th byte {r:02x?}");
                 }
