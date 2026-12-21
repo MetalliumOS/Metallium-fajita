@@ -364,7 +364,8 @@ pub fn open_region(slot: u64) -> Option<u64> {
     }
     allow(0, 0, lo, last);
     read_blocks(0, lo as u32, 1, 4096).ok()?;
-    let mine = (0..16).all(|i| data8(i) == MAGIC[i]);
+    // `FAJITA_UFS_WIPE=1` (a debugging build, for ONE boot: it wipes on every boot): the region counts as not made, so the store above (accounts, files) starts blank
+    let mine = (0..16).all(|i| data8(i) == MAGIC[i]) && option_env!("FAJITA_UFS_WIPE").is_none();
     if !mine {
         println!("[ufsd] the end of userdata (blocks {lo}..={last}) is not a Metallium region yet: making it");
         for i in 0..4096 {

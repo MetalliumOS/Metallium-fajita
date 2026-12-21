@@ -29,7 +29,7 @@ fn main() {
         "FAJITA_MODEM_EXP",
         "FAJITA_MODEM_REPEAT",
         "FAJITA_MODEM_MBALOG",
-        "FAJITA_IPA_START", "FAJITA_IPA_HW", "FAJITA_IPA_SETUP", "FAJITA_WDS", "FAJITA_WLAN", "FAJITA_UFS", "FAJITA_RAM_DATA", "FAJITA_UFS_SURVEY", "FAJITA_UFS_MARK",
+        "FAJITA_IPA_START", "FAJITA_IPA_HW", "FAJITA_IPA_SETUP", "FAJITA_WDS", "FAJITA_WLAN", "FAJITA_UFS", "FAJITA_RAM_DATA", "FAJITA_UFS_SURVEY", "FAJITA_UFS_MARK", "FAJITA_UFS_WIPE",
     ] {
         println!("cargo:rerun-if-env-changed={v}");
         if let Ok(val) = std::env::var(v) {
