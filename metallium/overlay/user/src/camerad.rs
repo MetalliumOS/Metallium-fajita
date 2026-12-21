@@ -895,7 +895,24 @@ impl Cam {
         let alive = |t: u64| !matches!(sysinfo_at(3, t)[3], 0 | 7);
         println!("[camerad] camera service ready");
         loop {
-            let m = recv(CAM_EP);
+            // (while the hardware is up the wait for a call is polled: a client that died without CLOSE must not leave the camera on)
+            let m = loop {
+                if !up {
+                    break recv(CAM_EP);
+                }
+                if let Some(m) = try_recv(CAM_EP) {
+                    break m;
+                }
+                if owner.is_some_and(|o| !alive(o)) {
+                    println!("[camerad] the camera's user is gone: closing it");
+                    owner = None;
+                    busy = [false; CAM_BUFS];
+                    self.camera_off();
+                    up = false;
+                    continue;
+                }
+                sleep_us(100_000);
+            };
             if !m.is_call {
                 continue;
             }
