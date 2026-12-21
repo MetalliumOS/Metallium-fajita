@@ -1054,7 +1054,7 @@ pub const OBJ_CAM_CSIPHY3: u16 = PLATFORM_EXT_FIRST + 74;
 /// Camera stage 2 (`CAMERA-DMA-DESIGN.md`): the capture pool, 4 MiB of contiguous kernel-owned memory below 4 GiB (the VFE's address registers are 32 bits), filled with the canary
 /// byte so a capture can show that nothing outside its frame was written. Camera builds only; the camera service's slot 19.
 pub const OBJ_CAM_POOL: u16 = crate::obj::OBJ_CAMERA_POOL; // (PLATFORM_EXT_FIRST + 75: the generic kernel hands programs with the camera permission a read-only copy)
-pub const CAM_POOL_PAGES: usize = 1024; // 4 MiB: three 1280-line RAW10 frames (1,152,000 bytes each)
+pub const CAM_POOL_PAGES: usize = 4096; // 16 MiB: three 1280-line RAW10 frames (1,152,000 bytes each) in the first 4 MiB, a 2328x1748 still (5,086,680 bytes) from 4 MiB
 pub const CAM_CANARY: u8 = 0xA5;
 pub const OBJ_DSI_PKT: u16 = PLATFORM_EXT_FIRST + 1;
 pub const DSI0: usize = 0x0AE9_4000;

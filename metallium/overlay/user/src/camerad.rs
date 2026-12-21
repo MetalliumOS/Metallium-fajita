@@ -23,7 +23,7 @@ const SVC_CSIPHY0: u64 = 12;
 const SVC_VFE0: u64 = 13;
 const SVC_POOL: u64 = 19; // the capture pool (OBJ_CAM_POOL, 512 pages)
 const POOL_VA: usize = 0xB260_0000; // big handle
-const POOL_PAGES: usize = 1024; // 4 MiB: three 1280-line frames
+const POOL_PAGES: usize = 4096; // 16 MiB: three 1280-line frames in the first 4 MiB, and room for one still from 4 MiB
 const CANARY: u8 = 0xA5;
 /// The camera service's protocol (shared with `Metallium-kernel`'s SDK client, `programs/src/camera.rs`): op in `w[0]`, one argument in `w[1]`; the reply is [status, a, b].
 const CAM_EP: u64 = 20; // camerad's slot for EP_CAMERA (receive)
@@ -33,6 +33,13 @@ const CAM_NEXT: u64 = 3;
 const CAM_RELEASE: u64 = 4;
 /// Exposure (lines, `w[1]`) and analogue gain (the sensor's code 0..=960, `w[2]`) for the real sensor; accepted and ignored on the test pattern.
 const CAM_SET: u64 = 5;
+const CAM_STILL: u64 = 6;
+/// The still picture's place in the pool, and its geometry: the 2328x1748 binned mode cropped to 2304x1728, RAW10 packed, 2880 bytes a row: a row of a multiple of 16 bytes (the video write master
+/// leaves a 16-byte gap after every row of any other length: the 2910 bytes of the whole 2328 gave a frame the rows of which did not line up).
+const STILL_OFF: usize = 0x40_0000;
+const STILL_W: usize = 2304;
+const STILL_H: usize = 1728;
+const STILL_ROW: usize = STILL_W * 5 / 4;
 const CAM_BUSY: u64 = 1; // another program is streaming
 const CAM_BAD: u64 = 2;
 const CAM_NO_BUFFER: u64 = 3; // all buffers are held by the client
@@ -875,22 +882,25 @@ impl Cam {
     /// One test-pattern frame (720x1280 packed RAW10) from CSID 0 through RDI 0 into pool buffer `k` (stage 4's sequence): the VFE is reset and reprogrammed, the write master armed, the pattern
     /// started; done when the frame's last byte has arrived. False if the VFE did not reset or no byte came in time.
     fn capture_into(&self, k: usize) -> bool {
+        k < CAM_BUFS && self.capture_at(k * CAM_BUF_PITCH, FRAME_ROW, FRAME_H)
+    }
+
+    /// One frame of `lines` rows of `row` bytes at byte `off` of the pool (see `capture_into`).
+    fn capture_at(&self, off: usize, row: usize, lines: usize) -> bool {
         const WM: usize = 0x2200;
-        const LINES: usize = FRAME_H;
         let v = self.vfe0;
         let (st, pa, _, _) = cap_info(SVC_POOL);
-        if st < 0 || self.pool == 0 || k >= CAM_BUFS {
+        if st < 0 || self.pool == 0 || off + row * lines > POOL_PAGES * 4096 {
             return false;
         }
-        let off = k * CAM_BUF_PITCH;
-        let last = (self.pool + off + FRAME_ROW * LINES - 1) as *mut u8;
-        if !self.vfe_reset_program((pa as usize + off) as u32, LINES as u32) {
+        let last = (self.pool + off + row * lines - 1) as *mut u8;
+        if !self.vfe_reset_program((pa as usize + off) as u32, lines as u32) {
             return false;
         }
         if SENSOR_LIVE {
-            wr(v, WM + 0x1C, FRAME_ROW as u32);
-            wr(v, WM + 0x28, FRAME_ROW as u32);
-            wr(v, WM + 0x58, (FRAME_ROW * LINES) as u32);
+            wr(v, WM + 0x1C, row as u32);
+            wr(v, WM + 0x28, row as u32);
+            wr(v, WM + 0x58, (row * lines) as u32);
         }
         self.csid0_on();
         // every VFE and bus interrupt unmasked and cleared (the write master stalls without the bus ones)
@@ -915,13 +925,56 @@ impl Cam {
             wr(v, WM + 0x08, 1 << 1);
             return done;
         }
-        self.tpg_start(LINES as u32);
+        self.tpg_start(lines as u32);
         // SAFETY: as above.
         let done = spin(|| unsafe { read_volatile(last) } == 0xE4);
         sleep_us(5_000);
         wr(v, WM + 0x08, 1 << 1);
         wr(self.csid0, 0x600, 0);
         done
+    }
+
+    /// A still picture: the sensor to the 2328x1748 mode with `lines` (as 1280x720 mode lines, which are a little shorter) of exposure and gain code `gain`, a few frames for the sensor to settle,
+    /// one frame into the pool at `STILL_OFF`, and the viewfinder mode back with its own exposure `back`. False if the frame did not arrive (the viewfinder is back anyway).
+    fn still(&self, lines: u32, gain: u32, back: (u32, u32)) -> bool {
+        let s = &CAM_SENSORS[0];
+        let set = |lines: u32, gain: u32, frame_min: u32| {
+            let frame = (lines + 16).max(frame_min);
+            let _ = self.sensor_write(s, 0x0104, 1);
+            for (reg, v) in [(0x0340u16, frame >> 8), (0x0341, frame), (0x0202, lines >> 8), (0x0203, lines), (0x0204, gain >> 8), (0x0205, gain)] {
+                let _ = self.sensor_write(s, reg, v as u8);
+            }
+            let _ = self.sensor_write(s, 0x0104, 0);
+        };
+        let _ = self.sensor_write(s, 0x0100, 0);
+        sleep_us(40_000);
+        let mut bad = self.sensor_table(s, IMX519_2328X1748) + (self.sensor_write(s, 0x0114, 2) as usize ^ 1) + (self.sensor_write(s, 0x0111, 3) as usize ^ 1);
+        // the middle 4608x3456 of the 4656x3496 array, binned to 2304x1728 (see STILL_ROW)
+        bad += self.sensor_table(s, &[(0x0344, 0x00), (0x0345, 0x18), (0x0346, 0x00), (0x0347, 0x14), (0x0348, 0x12), (0x0349, 0x17), (0x034A, 0x0D), (0x034B, 0x93), (0x040C, 0x09), (0x040D, 0x00), (0x040E, 0x06), (0x040F, 0xC0), (0x034C, 0x09), (0x034D, 0x00), (0x034E, 0x06), (0x034F, 0xC0)]);
+        if bad != 0 {
+            println!("[camerad] still: {bad} registers were not acknowledged");
+        }
+        // (a line of this mode takes 6512 pixel clocks, one of the viewfinder mode 6144: the same time asks fewer lines)
+        let still_lines = (lines * 6144 / 6512).clamp(1, 0xF000);
+        set(still_lines, gain.min(960), 0x888);
+        if option_env!("FAJITA_CAMERA_BARS").is_some() {
+            let _ = self.sensor_write(s, 0x0601, 2); // colour bars: the same in every row, so a row that came in shifted shows
+        }
+        let _ = self.sensor_write(s, 0x0100, 1);
+        sleep_us(250_000); // some frames of this mode (33 ms and longer each) for the exposure to take hold
+        let ok = self.capture_at(STILL_OFF, STILL_ROW, STILL_H);
+        println!("[camerad] still: {STILL_W}x{STILL_H}, {still_lines} lines, gain code {gain}: {}", if ok { "frame done" } else { "NO frame" });
+        // the viewfinder mode again
+        let _ = self.sensor_write(s, 0x0100, 0);
+        sleep_us(40_000);
+        let bad = self.sensor_table(s, IMX519_1280X720) + (self.sensor_write(s, 0x0114, 2) as usize ^ 1) + (self.sensor_write(s, 0x0111, 3) as usize ^ 1);
+        if bad != 0 {
+            println!("[camerad] still: back to 1280x720: {bad} registers were not acknowledged");
+        }
+        set(back.0.clamp(1, 6000), back.1.min(960), 820);
+        let _ = self.sensor_write(s, 0x0100, 1);
+        sleep_us(100_000);
+        ok
     }
 
     /// Everything `OPEN` switched on, off again, in the reverse order: the receive chain's clocks, IFE 0's power domain, the PLLs, the CCI's clocks, titan_top, and the GCC branches
@@ -969,6 +1022,7 @@ impl Cam {
         let mut up = false;
         let mut sensor_on = false;
         let mut sets = 0u32;
+        let mut last_set = (400u32, 0u32);
         let mut busy = [false; CAM_BUFS];
         let mut seq = 0u64;
         let alive = |t: u64| !matches!(sysinfo_at(3, t)[3], 0 | 7);
@@ -1071,12 +1125,25 @@ impl Cam {
                             let _ = self.sensor_write(s, reg, v);
                         }
                         let _ = self.sensor_write(s, 0x0104, 0);
+                        last_set = (lines as u32, gain as u32);
                         sets += 1;
                         if sets <= 3 || sets % 200 == 0 {
                             println!("[camerad] exposure {lines} lines, gain code {gain}: sensor reads {:x?} {:x?}", self.sensor_read16(s, 0x0202), self.sensor_read16(s, 0x0204));
                         }
                     }
                     [0, 0, 0]
+                }
+                CAM_STILL => {
+                    if sensor_on {
+                        busy = [false; CAM_BUFS]; // (the viewfinder's frames are not kept across the mode change)
+                        if self.still(a as u32, m.w[2] as u32, last_set) {
+                            [0, STILL_W as u64 | (STILL_H as u64) << 32, (STILL_OFF as u64) | (STILL_ROW as u64) << 32]
+                        } else {
+                            [CAM_HARDWARE, 0, 0]
+                        }
+                    } else {
+                        [CAM_HARDWARE, 0, 0]
+                    }
                 }
                 CAM_RELEASE if (a as usize) < CAM_BUFS => {
                     busy[a as usize] = false;
