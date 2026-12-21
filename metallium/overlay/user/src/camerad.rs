@@ -31,6 +31,8 @@ const CAM_OPEN: u64 = 1;
 const CAM_CLOSE: u64 = 2;
 const CAM_NEXT: u64 = 3;
 const CAM_RELEASE: u64 = 4;
+/// Exposure (lines, `w[1]`) and analogue gain (the sensor's code 0..=960, `w[2]`) for the real sensor; accepted and ignored on the test pattern.
+const CAM_SET: u64 = 5;
 const CAM_BUSY: u64 = 1; // another program is streaming
 const CAM_BAD: u64 = 2;
 const CAM_NO_BUFFER: u64 = 3; // all buffers are held by the client
@@ -966,6 +968,7 @@ impl Cam {
         let mut owner: Option<u64> = None;
         let mut up = false;
         let mut sensor_on = false;
+        let mut sets = 0u32;
         let mut busy = [false; CAM_BUFS];
         let mut seq = 0u64;
         let alive = |t: u64| !matches!(sysinfo_at(3, t)[3], 0 | 7);
@@ -1055,6 +1058,22 @@ impl Cam {
                         }
                     }
                 },
+                CAM_SET => {
+                    if sensor_on {
+                        let s = &CAM_SENSORS[0];
+                        let (lines, gain) = (a.clamp(1, 780) as u16, m.w[2].min(960) as u16);
+                        let _ = self.sensor_write(s, 0x0104, 1); // hold: the four registers take effect together at a frame boundary
+                        for (reg, v) in [(0x0202u16, (lines >> 8) as u8), (0x0203, lines as u8), (0x0204, (gain >> 8) as u8), (0x0205, gain as u8)] {
+                            let _ = self.sensor_write(s, reg, v);
+                        }
+                        let _ = self.sensor_write(s, 0x0104, 0);
+                        sets += 1;
+                        if sets <= 3 || sets % 200 == 0 {
+                            println!("[camerad] exposure {lines} lines, gain code {gain}: sensor reads {:x?} {:x?}", self.sensor_read16(s, 0x0202), self.sensor_read16(s, 0x0204));
+                        }
+                    }
+                    [0, 0, 0]
+                }
                 CAM_RELEASE if (a as usize) < CAM_BUFS => {
                     busy[a as usize] = false;
                     [0, 0, 0]
