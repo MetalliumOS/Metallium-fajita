@@ -248,10 +248,12 @@ fn stage2b() -> Result<(), &'static str> {
     if iommu_setup(0, 0) != 0 {
         return Err("the kernel did not set up the GMU's IOMMU context bank");
     }
-    let (hfi, log) = (pa as u32, (pa + HFI_PAGES * 4096) as u32);
+    // (the CPU reaches the memory at its physical address; the GMU at its own, `gmu_iova`)
+    let log = (pa + HFI_PAGES * 4096) as u32;
+    let (hfi_at, log_at) = (gmu_iova(pa), gmu_iova(log as usize));
     hfi_init(pa);
     cache::clean(pa, pages * 4096);
-    println!("[gpu] GMU memory: HFI table {hfi:#x} ({} KiB), log {log:#x} (4 KiB)", HFI_PAGES * 4);
+    println!("[gpu] GMU memory: HFI table {pa:#x} ({} KiB), log {log:#x} (4 KiB); the GMU sees them at {hfi_at:#x} and {log_at:#x}", HFI_PAGES * 4);
 
     gmu_w(0x1F9CC, 1); // GMU_GENERAL_7: keep the TCM contents through power collapse
     // a6xx_rpmh_start: wake the GPU's RSC
@@ -266,14 +268,14 @@ fn stage2b() -> Result<(), &'static str> {
     println!("[gpu] RSC awake");
     gmu_w(GMU_CM3_FW_INIT_RESULT, 0);
     gmu_w(GMU_CM3_BOOT_CONFIG, 2);
-    gmu_w(GMU_HFI_QTBL_ADDR, hfi);
+    gmu_w(GMU_HFI_QTBL_ADDR, hfi_at);
     gmu_w(GMU_HFI_QTBL_INFO, 1);
     gmu_w(GMU_AHB_FENCE_RANGE_0, 1 << 31 | 0xA << 18 | 0xA0);
     gmu_w(GMU_CM3_CFG, 0x4052);
     // the GMU's chip id word: major.minor in the upper half as the chip id has them, minor and patch packed in four bits each below
     let chip = CHIP_ID & 0xFFFF_0000 | (CHIP_ID << 4) & 0xF000 | (CHIP_ID << 8) & 0x0F00;
     gmu_w(GMU_HFI_SFR_ADDR, chip);
-    gmu_w(GMU_PWR_COL_CP_MSG, log | (LOG_PAGES as u32 - 1));
+    gmu_w(GMU_PWR_COL_CP_MSG, log_at | (LOG_PAGES as u32 - 1));
     // a6xx_gmu_power_config, idle level "active": no collapse, the RPMh client on
     gmu_w(GMU_SYS_BUS_CONFIG, 1);
     gmu_w(GMU_ICACHE_CONFIG, 1);
@@ -305,6 +307,13 @@ const GMU_HFI_CTRL_STATUS: usize = 0x1F980;
 const GMU_HFI_CTRL_INIT: usize = 0x1F986;
 const GMU_GMU2HOST_INTR_CLR: usize = 0x1F991;
 const GMU_GMU2HOST_INTR_INFO: usize = 0x1F992;
+/// For the HFI failure report (`hfi_report`): the GMU's always-on counter (19.2 MHz), the M3's busy flag, the interrupt mask, the general registers, the AHB fence.
+const GMU_ALWAYS_ON_COUNTER_L: usize = 0x1F888;
+const GMU_ALWAYS_ON_COUNTER_H: usize = 0x1F889;
+const GMU_CM3_FW_BUSY: usize = 0x1F81A;
+const GMU_GMU2HOST_INTR_MASK: usize = 0x1F990;
+const GMU_GENERAL_0: usize = 0x1F9C5;
+const GMU_AHB_FENCE_STATUS: usize = 0x23B13;
 const GMU_HOST2GMU_INTR_SET: usize = 0x1F994;
 const GMU_GX_SPTPRAC_POWER_CONTROL: usize = 0x1A881;
 const GMU_BOOT_SLUMBER_OPTION: usize = 0x1CBF8;
@@ -328,6 +337,15 @@ fn hfi_w(pa: usize, dword: usize, v: u32) {
     phys::write_u32(pa + 4 * dword, v);
 }
 
+/// Where the GMU sees physical address `pa` of its memory (the message table, the log, the debug region): the kernel maps the 2 MiB block holding the table, and
+/// the blocks after it, from `GMU_IOVA` up in the GMU's context bank (`gpu_sec.rs`), because the GMU's M3 cannot use addresses from 0xE0000000 up, where the
+/// memory may be. The same reckoning as the kernel's `gmu_block`.
+const GMU_IOVA: usize = 0x6000_0000;
+fn gmu_iova(pa: usize) -> u32 {
+    let base = mem_pa(layout().gmu_off) & !0x1F_FFFF;
+    (GMU_IOVA + (pa - base)) as u32
+}
+
 fn hfi_r(pa: usize, dword: usize) -> u32 {
     phys::read_u32(pa + 4 * dword)
 }
@@ -340,7 +358,7 @@ fn hfi_init(pa: usize) {
     }
     for (q, id) in [(0usize, 0u32), (1, 4)] {
         let h = 6 + 12 * q;
-        let iova = (pa + HFI_QUEUE_BYTES * (1 + q)) as u32;
+        let iova = gmu_iova(pa + HFI_QUEUE_BYTES * (1 + q));
         for (i, v) in [1u32, iova, 10 << 8 | id, (HFI_QUEUE_BYTES / 4) as u32, 0, 0, 1, 1, 1, 0, 0, 0].into_iter().enumerate() {
             hfi_w(pa, h + i, v); // status, iova, type, size, msg_size, dropped, rx_wm, tx_wm, rx_request, tx_request, read, write
         }
@@ -451,6 +469,57 @@ fn oob_set(bits: (u32, u32)) -> bool {
     ok
 }
 
+/// The GMU's always-on counter (19.2 MHz) and this CPU's (CNTVCT, also 19.2 MHz): read together at the HFI start, they tell whether the GMU's faulting address
+/// follows a clock (the failures' addresses end in 0xbc4 and their upper bits grow from boot to boot).
+fn clocks() -> (u64, u64) {
+    let (h, l) = (gmu(GMU_ALWAYS_ON_COUNTER_H), gmu(GMU_ALWAYS_ON_COUNTER_L));
+    ((h as u64) << 32 | l as u64, counter())
+}
+
+/// Everything about the GMU's side worth having when the HFI start fails (the GMU took an SMMU fault, about one boot in ten): one block of lines, all starting
+/// `[gpu] HFI REPORT`, so the next failure shows its cause in the log at once. `at_init`: the clocks read just before `HFI_CTRL_INIT`.
+fn hfi_report(pa: usize, at_init: (u64, u64)) {
+    let now = clocks();
+    let log = pa + HFI_PAGES * 4096;
+    let dbg = DEBUG_PA.load(Ordering::Relaxed);
+    println!("[gpu] HFI REPORT: GMU memory: HFI table {pa:#x}..{:#x}, log {log:#x}..{:#x}, debug {dbg:#x}..{:#x}; the GMU sees them at {:#x}, {:#x}, {:#x}", pa + HFI_PAGES * 4096, log + LOG_PAGES * 4096, dbg + 7 * 4096, gmu_iova(pa), gmu_iova(log), gmu_iova(dbg));
+    println!(
+        "[gpu] HFI REPORT: clocks at CTRL_INIT: GMU always-on {:#x}, CPU {:#x}; now: GMU {:#x}, CPU {:#x} (19.2 MHz both; compare the SMMU FAR below with these: low 32 bits GMU at init {:#x}, now {:#x})",
+        at_init.0, at_init.1, now.0, now.1, at_init.0 as u32, now.0 as u32
+    );
+    println!(
+        "[gpu] HFI REPORT: registers: CTRL_STATUS {:#x} GMU2HOST info {:#x} mask {:#x} AO int status {:#x} CX busy {:#x} FW busy {:#x} FW_INIT_RESULT {:#x} BOOT_CONFIG {:#x} SYSRESET {:#x} CM3_CFG {:#x} SPTPRAC {:#x} AHB fence {:#x}",
+        gmu(GMU_HFI_CTRL_STATUS), gmu(GMU_GMU2HOST_INTR_INFO), gmu(GMU_GMU2HOST_INTR_MASK), gmu(GMU_AO_HOST_INTERRUPT_STATUS), gmu(GMU_AO_GPU_CX_BUSY_STATUS), gmu(GMU_CM3_FW_BUSY),
+        gmu(GMU_CM3_FW_INIT_RESULT), gmu(GMU_CM3_BOOT_CONFIG), gmu(GMU_CM3_SYSRESET), gmu(GMU_CM3_CFG), gmu(GMU_SPTPRAC_PWR_CLK_STATUS), gmu(GMU_AHB_FENCE_STATUS)
+    );
+    println!(
+        "[gpu] HFI REPORT: written before start, read back: QTBL_ADDR {:#x} (want {:#x}) QTBL_INFO {:#x} SFR_ADDR {:#x} CP_MSG {:#x} (want {:#x}) INTER_FRAME {:#x} RPMH_CTRL {:#x}",
+        gmu(GMU_HFI_QTBL_ADDR), gmu_iova(pa), gmu(GMU_HFI_QTBL_INFO), gmu(GMU_HFI_SFR_ADDR), gmu(GMU_PWR_COL_CP_MSG), gmu_iova(log) | (LOG_PAGES as u32 - 1), gmu(GMU_PWR_COL_INTER_FRAME_CTRL), gmu(GMU_RPMH_CTRL)
+    );
+    let general: [u32; 8] = core::array::from_fn(|i| gmu(GMU_GENERAL_0 + i));
+    println!("[gpu] HFI REPORT: GENERAL_0..7 {general:x?}");
+    // (what the GMU wrote to memory: it reads and writes through the SMMU, past this CPU's cache)
+    cache::invalidate(pa, (HFI_PAGES + LOG_PAGES) * 4096);
+    let table: [u32; 6] = core::array::from_fn(|i| hfi_r(pa, i));
+    println!("[gpu] HFI REPORT: table header {table:x?}");
+    for q in 0..3 {
+        let h: [u32; 12] = core::array::from_fn(|i| hfi_r(pa, 6 + 12 * q + i));
+        println!("[gpu] HFI REPORT: queue {q} header (status, iova, type, size, msg_size, dropped, rx_wm, tx_wm, rx_req, tx_req, read, write) {h:x?}");
+    }
+    let mut shown = 0;
+    let mut line = alloc::string::String::new();
+    for i in 0..LOG_PAGES * 1024 {
+        let v = phys::read_u32(log + 4 * i);
+        if v != 0 && shown < 48 {
+            line.push_str(&alloc::format!(" +{:#x}:{v:#x}", 4 * i));
+            shown += 1;
+        }
+    }
+    println!("[gpu] HFI REPORT: GMU log page, non-zero words (first 48):{}", if line.is_empty() { " none" } else { line.as_str() });
+    println!("[gpu] HFI REPORT: SMMU state follows (the kernel's lines; FAR = the address the GMU used, FSYNR0 = how)");
+    let _ = iommu_setup(0, 1);
+}
+
 /// Stage 3: with the firmware up, `a6xx_gmu_fw_start`'s remainder and the HFI exchange of `a6xx_hfi_start_v1`: the GX and MX level votes, the boot-slumber
 /// request (the GMU powers the GX domain), the SPTP power rail, the queue start, then init, version, performance table, bandwidth table and test messages.
 fn stage3(pa: usize) -> Result<(), &'static str> {
@@ -476,30 +545,19 @@ fn stage3(pa: usize) -> Result<(), &'static str> {
     // a6xx_gmu_hfi_start
     println!("[gpu] reading HFI_CTRL_STATUS ({:#x})", GPU + GMU_HFI_CTRL_STATUS * 4);
     println!("[gpu] HFI_CTRL_STATUS = {:#x}; writing HFI_CTRL_INIT", gmu(GMU_HFI_CTRL_STATUS));
+    let at_init = clocks();
     gmu_w(GMU_HFI_CTRL_INIT, 1);
-    println!("[gpu] HFI_CTRL_INIT written");
-    // (about one boot in ten the GMU does not answer the first init: it is asked again, up to three times, before the start counts as failed)
-    let mut started = micros_wait(|| gmu(GMU_HFI_CTRL_STATUS) & 1 != 0, 200_000);
-    for again in 1..=2 {
-        if started {
-            break;
-        }
-        println!("[gpu] HFI start: no answer yet (CTRL_STATUS {:#x}, GMU2HOST info {:#x}); asking again ({again} of 2)", gmu(GMU_HFI_CTRL_STATUS), gmu(GMU_GMU2HOST_INTR_INFO));
-        gmu_w(GMU_HFI_CTRL_INIT, 1);
-        started = micros_wait(|| gmu(GMU_HFI_CTRL_STATUS) & 1 != 0, 200_000);
-        if started {
-            println!("[gpu] HFI start: answered after asking again ({again})");
-        }
-    }
+    println!("[gpu] HFI_CTRL_INIT written (GMU always-on counter {:#x}, CPU counter {:#x})", at_init.0, at_init.1);
+    // (asking again does not help: a GMU that took a fault does not answer; see `hfi_report`)
+    let started = micros_wait(|| gmu(GMU_HFI_CTRL_STATUS) & 1 != 0, 200_000);
     if !started {
         println!("[gpu] HFI start failed: CTRL_STATUS {:#x}, GMU2HOST info {:#x}, SPTPRAC {:#x}, FW_INIT_RESULT {:#x}", gmu(GMU_HFI_CTRL_STATUS), gmu(GMU_GMU2HOST_INTR_INFO), gmu(GMU_SPTPRAC_PWR_CLK_STATUS), gmu(GMU_CM3_FW_INIT_RESULT));
-        println!("[gpu] HFI table in memory: {:#x} {:#x} {:#x} {:#x} {:#x} {:#x}; queue 0 header {:#x} {:#x} {:#x} {:#x}", hfi_r(pa, 0), hfi_r(pa, 1), hfi_r(pa, 2), hfi_r(pa, 3), hfi_r(pa, 4), hfi_r(pa, 5), hfi_r(pa, 6), hfi_r(pa, 7), hfi_r(pa, 8), hfi_r(pa, 9));
-        let _ = iommu_setup(0, 1);
+        hfi_report(pa, at_init);
         return Err("the HFI queues did not start");
     }
     println!("[gpu] HFI queues started");
     let mut seq = 0;
-    let dbg = DEBUG_PA.load(Ordering::Relaxed) as u32;
+    let dbg = gmu_iova(DEBUG_PA.load(Ordering::Relaxed));
     hfi_send(pa, &mut seq, HFI_MSG_INIT, &mut [0, 0, dbg, 7 * 4096, 1])?; // seg_id 0, debug buffer, boot state: cold
     println!("[gpu] HFI: init acknowledged");
     let v = hfi_send(pa, &mut seq, HFI_MSG_FW_VERSION, &mut [0, 1 << 28 | 1 << 19 | 1 << 17])?;

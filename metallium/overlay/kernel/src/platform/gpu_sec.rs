@@ -86,7 +86,18 @@ fn micros_wait(mut done: impl FnMut() -> bool, us: u64) -> bool {
 /// This SMMU does not take "bypass" (a bypass S2CR reads back as fault), so a master's streams get a stage-1 context bank (translation, 4 KiB granule,
 /// 32-bit input) whose page table identity-maps the 2 MiB blocks holding the memory handed to it (`a6xx_gmu_memory_alloc` + the arm-smmu setup).
 /// `streams` are (stream-match group, stream id) pairs; all of `memory` must lie in one GiB.
-fn smmu_bank(cb_index: usize, streams: &[(usize, u32)], memory: &[usize]) -> Result<(), &'static str> {
+/// Where the GMU sees its memory (its message table, log and debug region): the 2 MiB block of the memory that holds the table, and the blocks after it, start at
+/// this address in the GMU's context bank, wherever the memory really is. The GMU's M3 cannot use addresses from 0xE0000000 up (its own system region): with the
+/// memory there and seen as it is, the HFI start failed every time (2026-12-22: 31 boots, all with the memory at 0xE0000000 or above failed, all below started).
+/// Linux too puts the GMU's memory at fixed low addresses (0x60000000).
+pub const GMU_IOVA: usize = 0x6000_0000;
+
+/// The first 2 MiB block of the GMU's memory: `GMU_IOVA` is this block's address in the GMU's view.
+pub fn gmu_block(pa: usize) -> usize {
+    (pa + GMU_AT * 4096) & !0x1F_FFFF
+}
+
+fn smmu_bank(cb_index: usize, streams: &[(usize, u32)], memory: &[usize], iova_of: impl Fn(usize) -> usize) -> Result<(), &'static str> {
     use crate::{frame::phys, mem};
     let idr1 = r(SMMU + 0x24);
     let ncb = (idr1 & 0xFF) as usize;
@@ -102,13 +113,15 @@ fn smmu_bank(cb_index: usize, streams: &[(usize, u32)], memory: &[usize]) -> Res
     phys::zero(tables, 5 * 4096);
     let l1 = tables;
     for &addr in memory {
-        if addr >> 32 != 0 {
+        // (the address the device uses for it: the same for the GPU's bank, `GMU_IOVA` and up for the GMU's)
+        let va = iova_of(addr);
+        if addr >> 32 != 0 || va >> 32 != 0 {
             return Err("the memory is above 4 GiB");
         }
-        let l2 = tables + 4096 * (1 + (addr >> 30 & 3));
-        phys::write_u64(l1 + 8 * (addr >> 30 & 3), l2 as u64 | 3); // table descriptor
+        let l2 = tables + 4096 * (1 + (va >> 30 & 3));
+        phys::write_u64(l1 + 8 * (va >> 30 & 3), l2 as u64 | 3); // table descriptor
         // block descriptor: valid block, attribute 0, unprivileged access allowed (the masters are not privileged), inner shareable, access flag
-        phys::write_u64(l2 + 8 * (addr >> 21 & 511), (addr & !0x1F_FFFF) as u64 | 1 | 1 << 6 | 3 << 8 | 1 << 10);
+        phys::write_u64(l2 + 8 * (va >> 21 & 511), (addr & !0x1F_FFFF) as u64 | 1 | 1 << 6 | 3 << 8 | 1 << 10);
     }
     crate::cache::clean(tables, 5 * 4096);
     // the context bank's configuration, then the stream mapping
@@ -150,7 +163,29 @@ pub fn iommu_setup(device: u64, op: u64) -> i64 {
         crate::kprintln!("[gpu] SMMU: sCR0 {:#x} IDR0 {idr0:#x} GFSR {:#x} GFSYNR0 {:#x}", r(SMMU), r(SMMU + 0x48), r(SMMU + 0x50));
         for cb in [0usize, 3] {
             let c = first + cb * page;
-            crate::kprintln!("[gpu] SMMU context bank {cb}: SCTLR {:#x} FSR {:#x} FAR {:#x} FSYNR0 {:#x}", r(c), r(c + 0x58), r(c + 0x60), r(c + 0x68));
+            let (fsr, fsynr0) = (r(c + 0x58), r(c + 0x68));
+            crate::kprintln!("[gpu] SMMU context bank {cb}: SCTLR {:#x} FSR {fsr:#x} FAR {:#x} FSYNR0 {fsynr0:#x}", r(c), r(c + 0x60));
+            if fsr & 0xFF != 0 || fsr >> 30 != 0 {
+                // (the fault in words, and which stream made it: GR1's CBFRSYNRA, by bank; for bank 3 stream 4 is the GMU's M3, 5 its DMA)
+                let kind = [(1, "translation"), (2, "access flag"), (3, "permission"), (4, "external"), (5, "TLB match conflict"), (6, "TLB lock"), (7, "address size"), (8, "unsupported upstream")]
+                    .iter()
+                    .filter(|(b, _)| fsr >> b & 1 != 0)
+                    .map(|(_, n)| *n)
+                    .next()
+                    .unwrap_or("other");
+                let level = fsynr0 & 3;
+                crate::kprintln!(
+                    "[gpu] SMMU context bank {cb} fault: {kind} fault at {:#x}, a {} by the {} side, privileged {}, {}, at table level {level}; FSYNR1 {:#x}, stream {:#x}{}",
+                    (r(c + 0x64) as u64) << 32 | r(c + 0x60) as u64,
+                    if fsynr0 >> 4 & 1 != 0 { "write" } else { "read" },
+                    if fsynr0 >> 6 & 1 != 0 { "instruction" } else { "data" },
+                    fsynr0 >> 5 & 1 != 0,
+                    if fsr >> 30 & 1 != 0 { "stalled" } else { "not stalled" },
+                    r(c + 0x6C),
+                    r(SMMU + page + 0x400 + 4 * cb) & 0xFFFF,
+                    if fsr >> 31 != 0 { ", more than one fault" } else { "" }
+                );
+            }
         }
         return 0;
     }
@@ -158,7 +193,13 @@ pub fn iommu_setup(device: u64, op: u64) -> i64 {
         return E_INVAL;
     }
     let res = match device {
-        0 => smmu_bank(3, &[(3, 4), (4, 5)], &[pa + GMU_AT * 4096, pa + DEBUG_AT * 4096]),
+        0 => {
+            // (the GMU's memory, first and last page of each part: a part may cross a 2 MiB block), seen from `GMU_IOVA` up
+            let base = gmu_block(pa);
+            let (gmu_end, dbg_end) = (pa + DEBUG_AT * 4096 - 1, pa + (DEBUG_AT + DEBUG_PAGES) * 4096 - 1);
+            crate::kprintln!("[gpu] SMMU: the GMU sees its memory {:#x}..{:#x} at {:#x}..", pa + GMU_AT * 4096, dbg_end + 1, GMU_IOVA + (pa + GMU_AT * 4096 - base));
+            smmu_bank(3, &[(3, 4), (4, 5)], &[pa + GMU_AT * 4096, gmu_end, pa + DEBUG_AT * 4096, dbg_end], |a| GMU_IOVA + ((a & !0x1F_FFFF) - base))
+        }
         1 => {
             // blocks: the ring and everything after it (to the end), then the display's buffers 2 MiB at a time and their last byte
             let mut blocks = [0usize; 256];
@@ -188,7 +229,7 @@ pub fn iommu_setup(device: u64, op: u64) -> i64 {
                     n += 1;
                 }
             }
-            smmu_bank(0, &[(0, 0)], &blocks[..n])
+            smmu_bank(0, &[(0, 0)], &blocks[..n], |a| a)
         }
         _ => return E_NOSYS,
     };
