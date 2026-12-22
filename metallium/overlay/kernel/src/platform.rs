@@ -1045,6 +1045,7 @@ pub const OBJ_PWR_PIN_N79: u16 = PLATFORM_EXT_FIRST + 66;
 pub const OBJ_PWR_PIN_N104: u16 = PLATFORM_EXT_FIRST + 67;
 pub const OBJ_PWR_PIN_N117: u16 = PLATFORM_EXT_FIRST + 68;
 /// The camera's receive side, first chain: CSID 0 (1 page at 0x0ACB_3000), CSI PHY 0 (1 page at 0x0AC6_5000) and VFE 0 (4 pages at 0x0ACA_F000).
+pub const OBJ_PWR_PIN_N31: u16 = PLATFORM_EXT_FIRST + 76; // GPIO 31, the main camera's lens motor supply enable
 pub const OBJ_CAM_CSID0: u16 = PLATFORM_EXT_FIRST + 69;
 pub const OBJ_CAM_CSIPHY0: u16 = PLATFORM_EXT_FIRST + 70;
 pub const OBJ_CAM_VFE0: u16 = PLATFORM_EXT_FIRST + 71;
@@ -1148,7 +1149,7 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
     }
     if role == 28 {
         grant(0, Kind::Endpoint, crate::ipc::EP_POWERD, R_SEND); // the power service: the sensors' I/O rail
-        for (slot, obj) in [(1, OBJ_PWR_CAMCC), (2, OBJ_PWR_GCC_G0B), (3, OBJ_PWR_CCI), (4, OBJ_PWR_PINS_CAM), (5, OBJ_PWR_PINS_CAME), (6, OBJ_PWR_PIN_S23), (7, OBJ_PWR_PIN_E78), (8, OBJ_PWR_PIN_N79), (9, OBJ_PWR_PIN_N104), (10, OBJ_PWR_PIN_N117), (11, OBJ_CAM_CSID0), (12, OBJ_CAM_CSIPHY0), (13, OBJ_CAM_VFE0), (16, OBJ_CAM_CSIPHY1), (17, OBJ_CAM_CSIPHY2), (18, OBJ_CAM_CSIPHY3)] {
+        for (slot, obj) in [(1, OBJ_PWR_CAMCC), (2, OBJ_PWR_GCC_G0B), (3, OBJ_PWR_CCI), (4, OBJ_PWR_PINS_CAM), (5, OBJ_PWR_PINS_CAME), (6, OBJ_PWR_PIN_S23), (7, OBJ_PWR_PIN_E78), (8, OBJ_PWR_PIN_N79), (9, OBJ_PWR_PIN_N104), (10, OBJ_PWR_PIN_N117), (14, OBJ_PWR_PIN_N31), (11, OBJ_CAM_CSID0), (12, OBJ_CAM_CSIPHY0), (13, OBJ_CAM_VFE0), (16, OBJ_CAM_CSIPHY1), (17, OBJ_CAM_CSIPHY2), (18, OBJ_CAM_CSIPHY3)] {
             grant(slot, Kind::Memory, obj, R_MAP | R_WRITE | R_INFO);
         }
         if option_env!("FAJITA_CAMERA").is_some() {
@@ -1470,6 +1471,7 @@ pub fn probe_devices() {
         }
     }
     set(OBJ_PWR_PIN_N117, ObjKind::Mmio, 0x0340_0000 + 0x0050_0000 + 0x1000 * 117, 1, 0);
+    set(OBJ_PWR_PIN_N31, ObjKind::Mmio, 0x0340_0000 + 0x0050_0000 + 0x1000 * 31, 1, 0);
     set(OBJ_UFS_GCC, ObjKind::Mmio, 0x0010_0000 + 0x77000, 1, 0);
     set(OBJ_UFS_HC, ObjKind::Mmio, 0x01D8_4000, 3, 0);
     set(OBJ_UFS_PHY, ObjKind::Mmio, 0x01D8_7000, 1, 0);

@@ -17,7 +17,7 @@ const SVC_GCC_G0B: u64 = 2;
 const SVC_CCI: u64 = 3;
 const SVC_PINS_CAM: u64 = 4;
 const SVC_PINS_CAME: u64 = 5;
-const SVC_PIN_CAM1: [u64; 5] = [6, 7, 8, 9, 10];
+const SVC_PIN_CAM1: [u64; 6] = [6, 7, 8, 9, 10, 14];
 const SVC_CSID0: u64 = 11;
 const SVC_CSIPHY0: u64 = 12;
 const SVC_VFE0: u64 = 13;
@@ -34,6 +34,9 @@ const CAM_RELEASE: u64 = 4;
 /// Exposure (lines, `w[1]`) and analogue gain (the sensor's code 0..=960, `w[2]`) for the real sensor; accepted and ignored on the test pattern.
 const CAM_SET: u64 = 5;
 const CAM_STILL: u64 = 6;
+/// Move the main camera's lens: word 1 is the position 0..=2047 (the LC898217XC's DAC; Linux `lc898217xc.c`, address 0x72 on the rear 0 bus in `sdm845-oneplus-common.dtsi`).
+const CAM_FOCUS: u64 = 7;
+const LENS_ADDR: u32 = 0x72;
 /// The still picture's place in the pool, and its geometry: the 2328x1748 binned mode cropped to 2304x1728, RAW10 packed, 2880 bytes a row: a row of a multiple of 16 bytes (the video write master
 /// leaves a 16-byte gap after every row of any other length: the 2910 bytes of the whole 2328 gave a frame the rows of which did not line up).
 const STILL_OFF: usize = 0x40_0000;
@@ -62,6 +65,7 @@ const PINS_CAME_VA: usize = 0xB250_0000; // 21 pages: a big handle
 const GCC_G0B_VA: usize = 0x8020_0000;
 const CCI_VA: usize = 0x8021_0000; // 4 pages
 const PINS_CAM_VA: usize = 0x8022_0000; // 8 pages
+const PIN_LENS_VA: usize = 0x8032_0000; // GPIO 31 (the lens motor's supply), after the CSI PHYs' windows
 const PIN_CAM1_VA: usize = 0x8023_0000; // five single pages, 0x10000 apart (small windows live below 0x8040_0000)
 
 const CBCR_ENABLE: u32 = 1;
@@ -93,7 +97,7 @@ struct Cam {
     /// GPIO 8..=28 (EAST tile): the sensors' reset and supply enables.
     pins_came: usize,
     /// GPIO 23, 78, 79, 104, 117 (single pages): the other two sensors' reset and supply enables.
-    pin_cam1: [usize; 5],
+    pin_cam1: [usize; 6],
     /// The first receive chain: CSID 0, CSI PHY 0, VFE 0.
     csid0: usize,
     csiphy0: usize,
@@ -239,6 +243,7 @@ impl Cam {
             79 => self.pin_cam1[2],
             104 => self.pin_cam1[3],
             117 => self.pin_cam1[4],
+            31 => self.pin_cam1[5],
             _ => 0,
         }
     }
@@ -367,6 +372,20 @@ impl Cam {
             }
         }
         println!("[camerad] sensor {}: scan done, {found} answered", s.name);
+        if s.name == "rear 0" && self.cam_pin(31) != 0 {
+            // the lens motor's supply (GPIO 31, 2.8 V): what answers on the bus once it is on is the actuator (and the stabiliser)
+            self.cam_gpio(31, true);
+            sleep_us(10_000);
+            for addr in 0x08..=0x77u32 {
+                if addr != 0x1A && addr != 0x50 && addr != 0x51 {
+                    if let Some(b) = self.cci_read(s.master, addr, 1) {
+                        println!("[camerad] actuator rail on: address {addr:#x} answers a read ({:#x})", b[0]);
+                    }
+                }
+            }
+            println!("[camerad] actuator rail scan done");
+            self.cam_gpio(31, false);
+        }
         self.camera_sensor_off(s);
     }
 
@@ -398,11 +417,23 @@ impl Cam {
         wr(self.cam_pin(s.mclk_pin), 0, 1 << 2); // cam_mclk, no pull, 2 mA
         sleep_us(2_000);
         self.cam_gpio(s.reset, true);
+        if s.name == "rear 0" {
+            self.cam_gpio(31, true); // the lens motor's 2.8 V supply
+        }
         sleep_us(10_000);
         true
     }
 
+    /// Move the main lens to `pos` (0..=2047): register 0x84, 16 bits, big-endian.
+    fn lens(&self, pos: u32) -> bool {
+        let p = pos.min(2047) as u16;
+        self.cci_write(0, LENS_ADDR, &[0x84, (p >> 8) as u8, p as u8])
+    }
+
     fn camera_sensor_off(&self, s: &CamSensor) {
+        if s.name == "rear 0" {
+            self.cam_gpio(31, false);
+        }
         self.cam_gpio(s.reset, false);
         wr(self.cam_pin(s.mclk_pin), 0, 1 << 2 | 1); // pull-down
         self.cam_gpio(s.vdig, false);
@@ -1118,6 +1149,14 @@ impl Cam {
                         let (lines, gain) = (a.clamp(1, 6000) as u16, m.w[2].min(960) as u16);
                         // the exposure cannot be longer than the frame less a margin of 10 lines (the sensor's rule): in the dark the frame is made longer, so fewer frames a second
                         let frame = (lines + 16).max(820);
+                        if sets == 0 {
+                            // (the digital gain registers, as the sensor has them before we write any: the vendor driver names them (digitalGlobalGainAddr and one per colour))
+                            println!("[camerad] digital gain registers as found: global {:x?}, 0x0210 {:x?}, 0x0212 {:x?}, 0x0214 {:x?}, 0x0216 {:x?}", self.sensor_read16(s, 0x020E), self.sensor_read16(s, 0x0210), self.sensor_read16(s, 0x0212), self.sensor_read16(s, 0x0214), self.sensor_read16(s, 0x0216));
+                            // (and the digital gain is set to 1.0, as the Linux driver does for its default)
+                            let _ = self.sensor_write(s, 0x020E, 0x01);
+                            let _ = self.sensor_write(s, 0x020F, 0x00);
+                            println!("[camerad] digital gain after writing 1.0: {:x?}", self.sensor_read16(s, 0x020E));
+                        }
                         let _ = self.sensor_write(s, 0x0104, 1); // hold: the registers take effect together at a frame boundary
                         let _ = self.sensor_write(s, 0x0340, (frame >> 8) as u8);
                         let _ = self.sensor_write(s, 0x0341, frame as u8);
@@ -1132,6 +1171,13 @@ impl Cam {
                         }
                     }
                     [0, 0, 0]
+                }
+                CAM_FOCUS => {
+                    if sensor_on && self.lens(a as u32) {
+                        [0, 0, 0]
+                    } else {
+                        [CAM_HARDWARE, 0, 0]
+                    }
                 }
                 CAM_STILL => {
                     if sensor_on {
@@ -1623,7 +1669,7 @@ pub fn camerad() -> ! {
         cci: map(SVC_CCI, CCI_VA),
         pins_cam: map(SVC_PINS_CAM, PINS_CAM_VA),
         pins_came: map(SVC_PINS_CAME, PINS_CAME_VA),
-        pin_cam1: core::array::from_fn(|i| map(SVC_PIN_CAM1[i], PIN_CAM1_VA + 0x10000 * i)),
+        pin_cam1: core::array::from_fn(|i| map(SVC_PIN_CAM1[i], if i < 5 { PIN_CAM1_VA + 0x10000 * i } else { PIN_LENS_VA })),
         csid0: map(SVC_CSID0, CSID0_VA),
         csiphy0: map(SVC_CSIPHY0, CSIPHY0_VA),
         csiphy_n: [map(SVC_CSIPHY_N, CSIPHY_N_VA), map(SVC_CSIPHY_N + 1, CSIPHY_N_VA + 0x1_0000), map(SVC_CSIPHY_N + 2, CSIPHY_N_VA + 0x2_0000)],
