@@ -478,7 +478,20 @@ fn stage3(pa: usize) -> Result<(), &'static str> {
     println!("[gpu] HFI_CTRL_STATUS = {:#x}; writing HFI_CTRL_INIT", gmu(GMU_HFI_CTRL_STATUS));
     gmu_w(GMU_HFI_CTRL_INIT, 1);
     println!("[gpu] HFI_CTRL_INIT written");
-    if !micros_wait(|| gmu(GMU_HFI_CTRL_STATUS) & 1 != 0, 200_000) {
+    // (about one boot in ten the GMU does not answer the first init: it is asked again, up to three times, before the start counts as failed)
+    let mut started = micros_wait(|| gmu(GMU_HFI_CTRL_STATUS) & 1 != 0, 200_000);
+    for again in 1..=2 {
+        if started {
+            break;
+        }
+        println!("[gpu] HFI start: no answer yet (CTRL_STATUS {:#x}, GMU2HOST info {:#x}); asking again ({again} of 2)", gmu(GMU_HFI_CTRL_STATUS), gmu(GMU_GMU2HOST_INTR_INFO));
+        gmu_w(GMU_HFI_CTRL_INIT, 1);
+        started = micros_wait(|| gmu(GMU_HFI_CTRL_STATUS) & 1 != 0, 200_000);
+        if started {
+            println!("[gpu] HFI start: answered after asking again ({again})");
+        }
+    }
+    if !started {
         println!("[gpu] HFI start failed: CTRL_STATUS {:#x}, GMU2HOST info {:#x}, SPTPRAC {:#x}, FW_INIT_RESULT {:#x}", gmu(GMU_HFI_CTRL_STATUS), gmu(GMU_GMU2HOST_INTR_INFO), gmu(GMU_SPTPRAC_PWR_CLK_STATUS), gmu(GMU_CM3_FW_INIT_RESULT));
         println!("[gpu] HFI table in memory: {:#x} {:#x} {:#x} {:#x} {:#x} {:#x}; queue 0 header {:#x} {:#x} {:#x} {:#x}", hfi_r(pa, 0), hfi_r(pa, 1), hfi_r(pa, 2), hfi_r(pa, 3), hfi_r(pa, 4), hfi_r(pa, 5), hfi_r(pa, 6), hfi_r(pa, 7), hfi_r(pa, 8), hfi_r(pa, 9));
         let _ = iommu_setup(0, 1);

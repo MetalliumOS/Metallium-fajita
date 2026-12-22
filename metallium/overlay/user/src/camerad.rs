@@ -4,7 +4,7 @@
 //! `vsa1`, `OP_CAMERA_RAIL`: the power service owns the RPMh channel). Debug builds run what `FAJITA_CAMERA_PROBE` names: `1` the clock controller only, `cci` also the CCI clock and pins,
 //! `sensor` also each sensor's power-up and I2C scan (read only; everything is switched off again). Linux `gcc-sdm845.c`, `camcc-sdm845.c`, `i2c-qcom-cci.c`, `pinctrl-sdm845.c` and the
 //! vendor tree's `fajita.dtsi` (see `HARDWARE-NOTES.md`, *Camera*).
-use crate::powerd::{ask, OP_CAMERA_RAIL};
+use crate::powerd::{ask, OP_CAMERA_RAIL, OP_CPU_PERF};
 use crate::*;
 use core::ptr::{read_volatile, write_volatile};
 
@@ -36,6 +36,10 @@ const CAM_SET: u64 = 5;
 const CAM_STILL: u64 = 6;
 /// Move the main camera's lens: word 1 is the position 0..=2047 (the LC898217XC's DAC; Linux `lc898217xc.c`, address 0x72 on the rear 0 bus in `sdm845-oneplus-common.dtsi`).
 const CAM_FOCUS: u64 = 7;
+/// The viewfinder's frame is at least this many lines long (1776 lines of the photo mode: the sensor reads 1748 rows binned, so this is as short as a frame goes).
+const VF_FRAME_MIN: u32 = 0x6F0;
+/// What the last 16 bytes of a capture buffer hold until the frame's data lands there.
+const CAPTURE_MARK: [u8; 16] = [0x6B, 0x94, 0x2D, 0xD2, 0xA7, 0x58, 0x13, 0xEC, 0x9E, 0x61, 0x35, 0xCA, 0x4F, 0xB0, 0x7A, 0x85];
 const LENS_ADDR: u32 = 0x72;
 /// The still picture's place in the pool, and its geometry: the 2328x1748 binned mode cropped to 2304x1728, RAW10 packed, 2880 bytes a row: a row of a multiple of 16 bytes (the video write master
 /// leaves a 16-byte gap after every row of any other length: the 2910 bytes of the whole 2328 gave a frame the rows of which did not line up).
@@ -51,10 +55,10 @@ const CAM_NOT_OPEN: u64 = 5;
 const CAM_BUFS: usize = 3;
 /// Frames from the real sensor (build with `FAJITA_CAMERA_SENSOR=1 FAJITA_CAMERA_LANES=3 FAJITA_CAMERA_CPHY=1`): 1280x720 packed RAW10 (1600 bytes a row) instead of the receiver's 720x1280 test pattern.
 const SENSOR_LIVE: bool = option_env!("FAJITA_CAMERA_SENSOR").is_some();
-const FRAME_W: usize = if SENSOR_LIVE { 1280 } else { 720 };
-const FRAME_H: usize = if SENSOR_LIVE { 720 } else { 1280 };
+const FRAME_W: usize = if SENSOR_LIVE { 1152 } else { 720 };
+const FRAME_H: usize = if SENSOR_LIVE { 864 } else { 1280 };
 const FRAME_ROW: usize = FRAME_W * 5 / 4;
-const CAM_BUF_PITCH: usize = 0x12_0000; // buffer k starts at k * pitch in the pool
+const CAM_BUF_PITCH: usize = 0x13_0000; // buffer k starts at k * pitch in the pool
 const SVC_CSIPHY_N: u64 = 16; // CSI PHYs 1..3 at slots 16..18 (slot 15 is every task's console)
 const CSID0_VA: usize = 0x8028_0000;
 const CSIPHY0_VA: usize = 0x8029_0000;
@@ -81,6 +85,14 @@ fn rd(base: usize, off: usize) -> u32 {
 fn wr(base: usize, off: usize, v: u32) {
     // SAFETY: as `rd`.
     unsafe { write_volatile((base + off) as *mut u32, v) }
+}
+
+/// The virtual counter in microseconds (19.2 MHz).
+fn counter_us() -> u64 {
+    let c: u64;
+    // SAFETY: reads the virtual counter; no side effects.
+    unsafe { core::arch::asm!("isb", "mrs {}, cntvct_el0", out(reg) c) };
+    c * 10 / 192
 }
 
 fn spin(mut done: impl FnMut() -> bool) -> bool {
@@ -878,6 +890,15 @@ impl Cam {
         true
     }
 
+    /// The viewfinder mode: the photo mode's whole view (the middle 4608x3456 of the array, binned 2x2 to 2304x1728) scaled by the sensor itself to 1152x864, so that the preview shows exactly what a
+    /// photo takes and a frame is still a small 1.2 MB. (The old 1280x720 mode was a 2560x1440 window from the middle, a 1.8 times narrower view than the photo's.) The number of registers not acknowledged.
+    fn viewfinder_mode(&self, s: &CamSensor) -> usize {
+        self.sensor_table(s, IMX519_2328X1748)
+            + self.sensor_table(s, &[(0x0344, 0x00), (0x0345, 0x18), (0x0346, 0x00), (0x0347, 0x14), (0x0348, 0x12), (0x0349, 0x17), (0x034A, 0x0D), (0x034B, 0x93), (0x0401, 0x02), (0x0404, 0x00), (0x0405, 0x20), (0x040C, 0x09), (0x040D, 0x00), (0x040E, 0x06), (0x040F, 0xC0), (0x034C, 0x04), (0x034D, 0x80), (0x034E, 0x03), (0x034F, 0x60)])
+            + (self.sensor_write(s, 0x0114, 2) as usize ^ 1)
+            + (self.sensor_write(s, 0x0111, 3) as usize ^ 1)
+    }
+
     /// The real sensor for the service (`SENSOR_LIVE`): rear 0 powered, 1280x720, three lanes of C-PHY, streaming; the PHY on. False if it does not answer.
     fn live_on(&self) -> bool {
         let s = &CAM_SENSORS[0];
@@ -890,7 +911,7 @@ impl Cam {
             self.live_off();
             return false;
         }
-        let bad = self.sensor_table(s, IMX519_COMMON) + self.sensor_table(s, IMX519_1280X720) + (self.sensor_write(s, 0x0114, 2) as usize ^ 1) + (self.sensor_write(s, 0x0111, 3) as usize ^ 1);
+        let bad = self.sensor_table(s, IMX519_COMMON) + self.viewfinder_mode(s);
         if bad != 0 {
             println!("[camerad] sensor: {bad} registers were not acknowledged");
         }
@@ -910,14 +931,15 @@ impl Cam {
         self.camera_sensor_off(s);
     }
 
-    /// One test-pattern frame (720x1280 packed RAW10) from CSID 0 through RDI 0 into pool buffer `k` (stage 4's sequence): the VFE is reset and reprogrammed, the write master armed, the pattern
-    /// started; done when the frame's last byte has arrived. False if the VFE did not reset or no byte came in time.
-    fn capture_into(&self, k: usize) -> bool {
-        k < CAM_BUFS && self.capture_at(k * CAM_BUF_PITCH, FRAME_ROW, FRAME_H)
-    }
 
     /// One frame of `lines` rows of `row` bytes at byte `off` of the pool (see `capture_into`).
     fn capture_at(&self, off: usize, row: usize, lines: usize) -> bool {
+        self.capture_arm(off, row, lines) && self.capture_finish(off, row, lines)
+    }
+
+    /// Begin a frame: the VFE reset and programmed for `lines` rows at `off`, the write master armed (it starts with the sensor's next frame), the last bytes of the buffer marked so that their
+    /// arrival can be seen. Returns at once; `capture_finish` waits for the frame. (Several of these can be in flight one after the other, with the app developing an earlier frame meanwhile.)
+    fn capture_arm(&self, off: usize, row: usize, lines: usize) -> bool {
         const WM: usize = 0x2200;
         let v = self.vfe0;
         let (st, pa, _, _) = cap_info(SVC_POOL);
@@ -945,14 +967,34 @@ impl Cam {
         wr(v, 0x2068, 1);
         // SAFETY: `last` is the last byte of buffer `k` of the mapped capture pool; the 0xE4 the receiver ends a row with is never a 0 (so a 0 there means not arrived).
         unsafe { write_volatile(last, 0) };
+        if SENSOR_LIVE {
+            // the sensor's last 16 bytes of the frame are not a fixed value: mark them with a pattern a real frame will not carry, and watch it go
+            for i in 0..16 {
+                // SAFETY: inside the buffer (the frame is far longer than 16 bytes).
+                unsafe { write_volatile(last.sub(i), CAPTURE_MARK[i]) };
+            }
+        }
         wr(v, WM + 0x08, 1 | 1 << 1);
         wr(v, 0x4AC, 1 << 1);
         sleep_us(1_000);
+        true
+    }
+
+    /// Wait for the frame `capture_arm` began (the buffer's own end bytes showing the frame's data, not the marker), then switch the write master off. False if it did not come in time.
+    fn capture_finish(&self, off: usize, row: usize, lines: usize) -> bool {
+        const WM: usize = 0x2200;
+        let v = self.vfe0;
+        let last = (self.pool + off + row * lines - 1) as *mut u8;
         if SENSOR_LIVE {
             // (the sensor streams all the time; the frame is whole when write master 0 reports its buffer done, status bit 9 as the first real frames showed)
-            let _ = last;
             let done = spin(|| rd(v, 0x6C) & 1 << 9 != 0);
-            sleep_us(40_000);
+            // (the DMA's last bytes trail the status bit: wait until the buffer's end no longer reads as the marker, at most 40 ms as before)
+            let mut waited = 0;
+            // SAFETY: inside the buffer.
+            while waited < 40_000 && (0..16).all(|i| unsafe { read_volatile(last.sub(i)) } == CAPTURE_MARK[i]) {
+                sleep_us(500);
+                waited += 500;
+            }
             wr(v, WM + 0x08, 1 << 1);
             return done;
         }
@@ -985,8 +1027,8 @@ impl Cam {
         if bad != 0 {
             println!("[camerad] still: {bad} registers were not acknowledged");
         }
-        // (a line of this mode takes 6512 pixel clocks, one of the viewfinder mode 6144: the same time asks fewer lines)
-        let still_lines = (lines * 6144 / 6512).clamp(1, 0xF000);
+        // (the viewfinder has this mode's line time now: the same number of lines)
+        let still_lines = lines.clamp(1, 0xF000);
         set(still_lines, gain.min(960), 0x888);
         if option_env!("FAJITA_CAMERA_BARS").is_some() {
             let _ = self.sensor_write(s, 0x0601, 2); // colour bars: the same in every row, so a row that came in shifted shows
@@ -998,11 +1040,11 @@ impl Cam {
         // the viewfinder mode again
         let _ = self.sensor_write(s, 0x0100, 0);
         sleep_us(40_000);
-        let bad = self.sensor_table(s, IMX519_1280X720) + (self.sensor_write(s, 0x0114, 2) as usize ^ 1) + (self.sensor_write(s, 0x0111, 3) as usize ^ 1);
+        let bad = self.viewfinder_mode(s);
         if bad != 0 {
-            println!("[camerad] still: back to 1280x720: {bad} registers were not acknowledged");
+            println!("[camerad] still: back to the viewfinder mode: {bad} registers were not acknowledged");
         }
-        set(back.0.clamp(1, 6000), back.1.min(960), 820);
+        set(back.0.clamp(1, 6000), back.1.min(960), VF_FRAME_MIN);
         let _ = self.sensor_write(s, 0x0100, 1);
         sleep_us(100_000);
         ok
@@ -1011,6 +1053,7 @@ impl Cam {
     /// Everything `OPEN` switched on, off again, in the reverse order: the receive chain's clocks, IFE 0's power domain, the PLLs, the CCI's clocks, titan_top, and the GCC branches
     /// (nothing in the camera is touched after its clock is gone: a register read of an unclocked block stops the bus). The sensors are never left on (`camera_sensor_off`), so this is all there is.
     fn camera_off(&self) {
+        let _ = ask(SLOT_POWERD, OP_CPU_PERF, 0); // (the cores back to the boot loader's speed)
         let c = self.camcc;
         if c == 0 {
             return;
@@ -1056,10 +1099,13 @@ impl Cam {
         let mut last_set = (400u32, 0u32);
         let mut busy = [false; CAM_BUFS];
         let mut seq = 0u64;
+        // the buffer whose frame is already being captured (started when the previous frame was handed over, so that it runs while the client develops that one)
+        let mut armed: Option<usize> = None;
         let alive = |t: u64| !matches!(sysinfo_at(3, t)[3], 0 | 7);
         println!("[camerad] camera service ready");
         loop {
             // (while the hardware is up the wait for a call is polled: a client that died without CLOSE must not leave the camera on)
+            let mut checked = counter_us();
             let m = loop {
                 if !up {
                     break recv(CAM_EP);
@@ -1067,19 +1113,24 @@ impl Cam {
                 if let Some(m) = try_recv(CAM_EP) {
                     break m;
                 }
-                if owner.is_some_and(|o| !alive(o)) {
-                    println!("[camerad] the camera's user is gone: closing it");
-                    owner = None;
-                    busy = [false; CAM_BUFS];
-                    if sensor_on {
-                        self.live_off();
-                        sensor_on = false;
+                // (the client's liveness is looked at every 100 ms; the wait itself is a short sleep, so that a call that comes while the camera is up is answered at once, not at the end of a long one)
+                if counter_us() - checked >= 100_000 {
+                    checked = counter_us();
+                    if owner.is_some_and(|o| !alive(o)) {
+                        println!("[camerad] the camera's user is gone: closing it");
+                        owner = None;
+                        busy = [false; CAM_BUFS];
+                        armed = None;
+                        if sensor_on {
+                            self.live_off();
+                            sensor_on = false;
+                        }
+                        self.camera_off();
+                        up = false;
+                        continue;
                     }
-                    self.camera_off();
-                    up = false;
-                    continue;
                 }
-                sleep_us(100_000);
+                sleep_us(1_000);
             };
             if !m.is_call {
                 continue;
@@ -1096,6 +1147,10 @@ impl Cam {
                             self.camera_plls();
                             ok &= self.camera_csi(true);
                             up = ok && coproc_start(8) == 0;
+                            if up {
+                                // (the camera's pictures are developed on the CPU: the cores run at their fastest while it is open)
+                                let _ = ask(SLOT_POWERD, OP_CPU_PERF, 1);
+                            }
                             if up && SENSOR_LIVE {
                                 sensor_on = self.live_on();
                                 if !sensor_on {
@@ -1110,6 +1165,7 @@ impl Cam {
                         if up {
                             owner = Some(m.sender);
                             busy = [false; CAM_BUFS];
+                            armed = None;
                             [0, FRAME_W as u64 | (FRAME_H as u64) << 32, (FRAME_ROW * FRAME_H) as u64 | (CAM_BUFS as u64) << 32]
                         } else {
                             [CAM_HARDWARE, 0, 0]
@@ -1120,6 +1176,7 @@ impl Cam {
                 CAM_CLOSE => {
                     owner = None;
                     busy = [false; CAM_BUFS];
+                    armed = None;
                     // (the hardware goes off with the last user: a viewfinder left in the background must not drain the battery; the next OPEN brings it all up again)
                     if sensor_on {
                         self.live_off();
@@ -1131,24 +1188,38 @@ impl Cam {
                     }
                     [0, 0, 0]
                 }
-                CAM_NEXT => match (0..CAM_BUFS).map(|i| (seq as usize + i) % CAM_BUFS).find(|&k| !busy[k]) {
-                    None => [CAM_NO_BUFFER, 0, 0],
-                    Some(k) => {
-                        if self.capture_into(k) {
-                            busy[k] = true;
-                            seq += 1;
-                            [0, k as u64, seq]
-                        } else {
-                            [CAM_HARDWARE, 0, 0]
+                CAM_NEXT => {
+                    // the frame whose capture was started with the last one, else a buffer picked and started now
+                    let free = |busy: &[bool; CAM_BUFS], not: Option<usize>, from: u64| (0..CAM_BUFS).map(|i| (from as usize + i) % CAM_BUFS).find(|&k| !busy[k] && Some(k) != not);
+                    let cur = match armed.take() {
+                        Some(k) => Some(k),
+                        None => free(&busy, None, seq).filter(|&k| self.capture_arm(k * CAM_BUF_PITCH, FRAME_ROW, FRAME_H)),
+                    };
+                    match cur {
+                        None => [CAM_NO_BUFFER, 0, 0],
+                        Some(k) => {
+                            if self.capture_finish(k * CAM_BUF_PITCH, FRAME_ROW, FRAME_H) {
+                                busy[k] = true;
+                                seq += 1;
+                                // the next frame starts coming in now, while the client works on this one (if a buffer is free: the client holds one at a time)
+                                if let Some(n) = free(&busy, Some(k), seq) {
+                                    if self.capture_arm(n * CAM_BUF_PITCH, FRAME_ROW, FRAME_H) {
+                                        armed = Some(n);
+                                    }
+                                }
+                                [0, k as u64, seq]
+                            } else {
+                                [CAM_HARDWARE, 0, 0]
+                            }
                         }
                     }
-                },
+                }
                 CAM_SET => {
                     if sensor_on {
                         let s = &CAM_SENSORS[0];
                         let (lines, gain) = (a.clamp(1, 6000) as u16, m.w[2].min(960) as u16);
                         // the exposure cannot be longer than the frame less a margin of 10 lines (the sensor's rule): in the dark the frame is made longer, so fewer frames a second
-                        let frame = (lines + 16).max(820);
+                        let frame = (lines + 16).max(VF_FRAME_MIN as u16);
                         if sets == 0 {
                             // (the digital gain registers, as the sensor has them before we write any: the vendor driver names them (digitalGlobalGainAddr and one per colour))
                             println!("[camerad] digital gain registers as found: global {:x?}, 0x0210 {:x?}, 0x0212 {:x?}, 0x0214 {:x?}, 0x0216 {:x?}", self.sensor_read16(s, 0x020E), self.sensor_read16(s, 0x0210), self.sensor_read16(s, 0x0212), self.sensor_read16(s, 0x0214), self.sensor_read16(s, 0x0216));
@@ -1182,6 +1253,9 @@ impl Cam {
                 CAM_STILL => {
                     if sensor_on {
                         busy = [false; CAM_BUFS]; // (the viewfinder's frames are not kept across the mode change)
+                        if armed.take().is_some() {
+                            wr(self.vfe0, 0x2200 + 0x08, 1 << 1); // (the capture in flight is dropped: the write master off)
+                        }
                         if self.still(a as u32, m.w[2] as u32, last_set) {
                             [0, STILL_W as u64 | (STILL_H as u64) << 32, (STILL_OFF as u64) | (STILL_ROW as u64) << 32]
                         } else {

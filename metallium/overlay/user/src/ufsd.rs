@@ -45,6 +45,42 @@ fn dma_r8(off: usize) -> u8 {
     // SAFETY: inside the mapped DMA window.
     unsafe { read_volatile((DMA_REAL.load(Ordering::Relaxed) + off) as *const u8) }
 }
+/// `n` bytes between the DMA window at `off` and memory at `mem` (to the window when `write`), eight bytes at a time where the window's side is aligned.
+///
+/// # Safety
+/// `mem` must be valid for `n` bytes and the window must contain `off..off + n`.
+unsafe fn dma_copy(write: bool, off: usize, mem: *mut u8, n: usize) {
+    // SAFETY: the function's own contract.
+    unsafe {
+        let win = (DMA_REAL.load(Ordering::Relaxed) + off) as *mut u8;
+        let mut i = 0;
+        while i < n && (win as usize + i) % 8 != 0 {
+            if write {
+                write_volatile(win.add(i), *mem.add(i));
+            } else {
+                *mem.add(i) = read_volatile(win.add(i));
+            }
+            i += 1;
+        }
+        while i + 8 <= n {
+            if write {
+                write_volatile(win.add(i) as *mut u64, core::ptr::read_unaligned(mem.add(i) as *const u64));
+            } else {
+                core::ptr::write_unaligned(mem.add(i) as *mut u64, read_volatile(win.add(i) as *const u64));
+            }
+            i += 8;
+        }
+        while i < n {
+            if write {
+                write_volatile(win.add(i), *mem.add(i));
+            } else {
+                *mem.add(i) = read_volatile(win.add(i));
+            }
+            i += 1;
+        }
+
+    }
+}
 fn dma_w32(off: usize, v: u32) {
     // SAFETY: inside the mapped DMA window.
     unsafe { write_volatile((DMA_REAL.load(Ordering::Relaxed) + off) as *mut u32, v) }
@@ -275,9 +311,10 @@ pub fn ufsd() -> ! {
     }
 }
 
-// ---- the Metallium region: the last `REGION_BLOCKS` blocks of `userdata` (LUN 0) ----
+// ---- the Metallium region: all of `userdata` (LUN 0) ----
 
-const REGION_BLOCKS: u64 = 262_144; // 1 GiB of 4 KiB blocks
+/// The smallest `userdata` the region will take over (1 GiB of 4 KiB blocks). The region is ALL of `userdata`: this phone runs no other system, and a cap of 1 GiB left a phone with 128 GB showing 1 GB.
+const MIN_REGION_BLOCKS: u64 = 262_144;
 const MAGIC: &[u8; 16] = b"METALLIUM-UFS-01";
 
 static BASE: AtomicU64 = AtomicU64::new(0); // first data block (after the header block)
@@ -354,18 +391,20 @@ pub fn open_region(slot: u64) -> Option<u64> {
     scsi(0, &[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0], 8).ok()?;
     let (last_lba, bs) = (be32(0) as u64, be32(4));
     let (first, last) = find_partition("userdata")?;
-    if bs != 4096 || last > last_lba || last < first || (last - first + 1) < 4 * REGION_BLOCKS {
+    if bs != 4096 || last > last_lba || last < first || (last - first + 1) < MIN_REGION_BLOCKS {
         println!("[ufsd] userdata is not what the region needs (block size {bs}, blocks {first}..={last}): nothing will be written");
         return None;
     }
-    let lo = last + 1 - REGION_BLOCKS;
+    let region_blocks = last - first + 1;
+    let lo = first;
     if lo > u32::MAX as u64 || last > u32::MAX as u64 {
         return None;
     }
     allow(0, 0, lo, last);
     read_blocks(0, lo as u32, 1, 4096).ok()?;
     // `FAJITA_UFS_WIPE=1` (a debugging build, for ONE boot: it wipes on every boot): the region counts as not made, so the store above (accounts, files) starts blank
-    let mine = (0..16).all(|i| data8(i) == MAGIC[i]) && option_env!("FAJITA_UFS_WIPE").is_none();
+    let stored = (0..8).fold(0u64, |a, i| a | (data8(16 + i) as u64) << (8 * i));
+    let mine = (0..16).all(|i| data8(i) == MAGIC[i]) && stored == region_blocks && option_env!("FAJITA_UFS_WIPE").is_none();
     if !mine {
         println!("[ufsd] the end of userdata (blocks {lo}..={last}) is not a Metallium region yet: making it");
         for i in 0..4096 {
@@ -381,7 +420,7 @@ pub fn open_region(slot: u64) -> Option<u64> {
         for (i, b) in MAGIC.iter().enumerate() {
             dma_w8(DATA + i, *b);
         }
-        for (i, b) in REGION_BLOCKS.to_le_bytes().iter().enumerate() {
+        for (i, b) in region_blocks.to_le_bytes().iter().enumerate() {
             dma_w8(DATA + 16 + i, *b);
         }
         if scsi_dir(0, &write10(lo, 1), 4096, true).is_err() {
@@ -389,10 +428,10 @@ pub fn open_region(slot: u64) -> Option<u64> {
         }
     }
     BASE.store(lo + 1, Ordering::Relaxed);
-    NBLK.store(REGION_BLOCKS - 1, Ordering::Relaxed);
-    println!("[ufsd] Metallium region: blocks {lo}..={last} of userdata ({} MiB), {}", REGION_BLOCKS * 4 / 1024, if mine { "found" } else { "made" });
+    NBLK.store(region_blocks - 1, Ordering::Relaxed);
+    println!("[ufsd] Metallium region: blocks {lo}..={last} of userdata ({} MiB), {}", region_blocks * 4 / 1024, if mine { "found" } else { "made" });
     mark_boot_successful();
-    Some((REGION_BLOCKS - 1) * 8)
+    Some((region_blocks - 1) * 8)
 }
 
 fn crc32(data: &[u8]) -> u32 {
@@ -616,16 +655,9 @@ pub fn transfer(write: bool, off: u64, mine: *mut u8, len: usize) -> bool {
                 return false;
             }
         }
-        for i in 0..span {
-            // SAFETY: `mine` has `len` bytes (the caller's buffer); `done + i < len`.
-            unsafe {
-                if write {
-                    dma_w8(DATA + inb + i, *mine.add(done + i));
-                } else {
-                    *mine.add(done + i) = dma_r8(DATA + inb + i);
-                }
-            }
-        }
+        // (eight bytes at a time: a volatile access of one byte each cost about 100 ns on this uncached window, 3 MB/s for the whole disk)
+        // SAFETY: `mine` has `len` bytes (the caller's buffer) and `done + span <= len`; the DMA window holds `DATA + inb + span` bytes.
+        unsafe { dma_copy(write, DATA + inb, mine.add(done), span) };
         if write && !with_retry(|| scsi_dir(0, &write10(lba, n as u16), n * 4096, true)) {
             return false;
         }

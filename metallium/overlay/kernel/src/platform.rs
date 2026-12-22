@@ -1046,6 +1046,8 @@ pub const OBJ_PWR_PIN_N104: u16 = PLATFORM_EXT_FIRST + 67;
 pub const OBJ_PWR_PIN_N117: u16 = PLATFORM_EXT_FIRST + 68;
 /// The camera's receive side, first chain: CSID 0 (1 page at 0x0ACB_3000), CSI PHY 0 (1 page at 0x0AC6_5000) and VFE 0 (4 pages at 0x0ACA_F000).
 pub const OBJ_PWR_PIN_N31: u16 = PLATFORM_EXT_FIRST + 76; // GPIO 31, the main camera's lens motor supply enable
+pub const OBJ_PWR_CPUFREQ0: u16 = PLATFORM_EXT_FIRST + 77; // the CPU frequency controller, little cluster domain (0x17D4_3000, 0x1400 bytes)
+pub const OBJ_PWR_CPUFREQ1: u16 = PLATFORM_EXT_FIRST + 78; // and the big cluster's (0x17D4_5800: the window starts on the page before)
 pub const OBJ_CAM_CSID0: u16 = PLATFORM_EXT_FIRST + 69;
 pub const OBJ_CAM_CSIPHY0: u16 = PLATFORM_EXT_FIRST + 70;
 pub const OBJ_CAM_VFE0: u16 = PLATFORM_EXT_FIRST + 71;
@@ -1134,6 +1136,8 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
         grant(18, Kind::Memory, OBJ_PWR_GCC_G8A, R_MAP | R_WRITE | R_INFO);
         grant(19, Kind::Memory, OBJ_PWR_GCC_G34, R_MAP | R_WRITE | R_INFO);
         grant(20, Kind::Memory, OBJ_PWR_GCC_G38, R_MAP | R_WRITE | R_INFO);
+        grant(22, Kind::Memory, OBJ_PWR_CPUFREQ0, R_MAP | R_WRITE | R_INFO);
+        grant(23, Kind::Memory, OBJ_PWR_CPUFREQ1, R_MAP | R_WRITE | R_INFO);
     }
     if role == 4 && option_env!("FAJITA_UFS").is_some() {
         grant(8, Kind::Memory, OBJ_UFS_GCC, R_MAP | R_WRITE | R_INFO);
@@ -1295,7 +1299,7 @@ fn gpu3d() {
         n += 1;
     }
     let Some(pa) = gpu_sec::prepare(&regions[..n]) else {
-        kprintln!("[gpu3d] no memory for the GPU");
+        kprintln!("[gpu3d] no memory for the GPU: needs {} pages in one run below 4 GiB; the largest free run is {} pages, {} free runs, {} frames free", gpu_sec::TOTAL_PAGES, mem::largest_free_run(), mem::free_runs(), mem::free_frames());
         return;
     };
     set(OBJ_GPU3D_REGS, ObjKind::Mmio, 0x0500_2000, 1, 0);
@@ -1471,6 +1475,8 @@ pub fn probe_devices() {
         }
     }
     set(OBJ_PWR_PIN_N117, ObjKind::Mmio, 0x0340_0000 + 0x0050_0000 + 0x1000 * 117, 1, 0);
+    set(OBJ_PWR_CPUFREQ0, ObjKind::Mmio, 0x17D4_3000, 2, 0);
+    set(OBJ_PWR_CPUFREQ1, ObjKind::Mmio, 0x17D4_5000, 2, 0);
     set(OBJ_PWR_PIN_N31, ObjKind::Mmio, 0x0340_0000 + 0x0050_0000 + 0x1000 * 31, 1, 0);
     set(OBJ_UFS_GCC, ObjKind::Mmio, 0x0010_0000 + 0x77000, 1, 0);
     set(OBJ_UFS_HC, ObjKind::Mmio, 0x01D8_4000, 3, 0);

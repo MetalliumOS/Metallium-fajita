@@ -51,6 +51,8 @@ pub const OP_IPA_CLOCK: u64 = 8;
 pub const OP_WLAN_POWER: u64 = 9;
 /// The camera sensors' 1.8 V I/O rail (arg 1 on, 0 off): the RPMh resource `vsa1` (the vendor tree's `pm8998_lvs1`), 1800 mV. Only the camera service (role 28) may.
 pub const OP_CAMERA_RAIL: u64 = 10;
+/// CPU speed: argument 1 raises both clusters to their fastest all-core state, 0 returns them to the state the boot loader left (little 1612.8 MHz, big 825.6 MHz). Camera service only, for now.
+pub const OP_CPU_PERF: u64 = 11;
 pub const ENGINE_AMP: u64 = 4;
 pub const ENGINE_GAUGE: u64 = 10;
 pub const ENGINE_TOUCH: u64 = 12;
@@ -133,6 +135,15 @@ const ROLE_CAMERA: u64 = 28;
 const PMIC_VA: usize = 0xB230_0000;
 const GCC_G44_VA: usize = 0x8036_0000;
 const GCC_G52_VA: usize = 0x803A_0000;
+const SVC_CPUFREQ: [u64; 2] = [22, 23]; // (the CPU frequency controller's two domains: little, big)
+const CPUFREQ_VA: [usize; 2] = [0x803B_0000, 0x803C_0000];
+// Linux `drivers/cpufreq/qcom-cpufreq-hw.c`, the SDM845's `qcom_soc_data`: enable 0x0, frequency table at 0x110 (a row every 32 bytes, 40 rows; source in bits 31:30, the multiplier `lval` in 7:0, cores in 18:16), voltage table at 0x114, the current vote 0x704, the performance state (a table index) 0x920. Domain 0 at 0x17D4_3000, domain 1 at 0x17D4_5800.
+const CPUF_ENABLE: usize = 0x0;
+const CPUF_DCVS: usize = 0xBC;
+const CPUF_FREQ_LUT: usize = 0x110;
+const CPUF_VOLT_LUT: usize = 0x114;
+const CPUF_VOTE: usize = 0x704;
+const CPUF_PERF_STATE: usize = 0x920;
 const GCC_G71_VA: usize = 0x803C_0000;
 const GCC_G8C_VA: usize = 0x803E_0000;
 const GPUCC_VA: usize = 0xB210_0000; // 2 pages: a big handle
@@ -560,6 +571,7 @@ fn allowed(role: u64, op: u64, arg: u64) -> bool {
         (ROLE_MODEM, OP_IPA_CLOCK) => arg <= 1,
         (ROLE_MODEM, OP_WLAN_POWER) => arg <= 1,
         (ROLE_CAMERA, OP_CAMERA_RAIL) => arg <= 3,
+        (ROLE_CAMERA, OP_CPU_PERF) => arg <= 1,
         (ROLE_INPUT, OP_PMIC_WRITE) => arg >> 8 == PPID_HAPTICS as u64,
         (ROLE_GPU, OP_LEVELS) => matches!(arg & 0xFF, LIST_GFX | LIST_CX | LIST_MX | LIST_GMXC),
         (ROLE_INPUT, OP_PIN_GROUP) => matches!(arg, GROUP_GAUGE_I2C | GROUP_TOUCH_I2C | GROUP_TOUCH_IRQ),
@@ -694,6 +706,56 @@ impl Windows {
     }
 }
 
+/// Read-only look at the CPU frequency controller (`FAJITA_CPUFREQ_PROBE=1`): both domains' enable, current vote and performance state, and the whole frequency table. Nothing is written.
+fn cpufreq_survey(dom: [usize; 2]) {
+    for (d, base) in dom.iter().enumerate() {
+        if *base == 0 {
+            println!("[powerd] cpufreq domain {d}: no window");
+            continue;
+        }
+        println!(
+            "[powerd] cpufreq domain {d} ({}): enable {:#x}, dcvs {:#x}, vote {:#x}, perf state {:#x}",
+            if d == 0 { "little" } else { "big" },
+            rd(*base, CPUF_ENABLE),
+            rd(*base, CPUF_DCVS),
+            rd(*base, CPUF_VOTE),
+            rd(*base, CPUF_PERF_STATE)
+        );
+        let mut prev = 0u32;
+        for i in 0..40usize {
+            let f = rd(*base, CPUF_FREQ_LUT + i * 32);
+            let v = rd(*base, CPUF_VOLT_LUT + i * 32);
+            let (src, lval, cores) = (f >> 30, f & 0xFF, f >> 16 & 7);
+            // (the source is the crystal's 19.2 MHz times lval, or the 300 MHz alternate (GPLL0 / 2) when it is 0)
+            let khz = if src != 0 { 19_200 * lval } else { 300_000 };
+            println!("[powerd] cpufreq domain {d} row {i}: {khz} kHz (src {src}, lval {lval}, cores {cores}), volt {:#x}", v & 0xFFF);
+            if i > 0 && khz == prev {
+                break;
+            }
+            prev = khz;
+        }
+    }
+}
+
+/// Set both CPU clusters' performance state: `fast` the highest row that serves all four cores (little 17 = 1766.4 MHz, big 22 = 2649.6 MHz; the rows above are single-core turbo), else the boot state (little 15, big 0).
+/// A row is written only if its table entry is an all-core row with a frequency (a table that is not what the survey found changes nothing).
+fn cpu_perf(dom: [usize; 2], fast: bool) -> Result<(), u64> {
+    const STATES: [(usize, usize); 2] = [(15, 17), (0, 22)]; // (normal, fast) per domain
+    if dom.contains(&0) {
+        return Err(2);
+    }
+    for (d, base) in dom.iter().enumerate() {
+        let row = if fast { STATES[d].1 } else { STATES[d].0 };
+        let f = rd(*base, CPUF_FREQ_LUT + row * 32);
+        if f >> 16 & 7 != 4 || f & 0xFF == 0 {
+            return Err(4);
+        }
+        wr(*base, CPUF_PERF_STATE, row as u32);
+    }
+    println!("[powerd] cpufreq: {} (little vote {:#x} state {:#x}, big vote {:#x} state {:#x})", if fast { "fast" } else { "normal" }, rd(dom[0], CPUF_VOTE), rd(dom[0], CPUF_PERF_STATE), rd(dom[1], CPUF_VOTE), rd(dom[1], CPUF_PERF_STATE));
+    Ok(())
+}
+
 pub fn powerd() -> ! {
     println!("[powerd] service starting");
     let maps = [(SVC_GCC_SE4, GCC_SE4_VA), (SVC_GCC_VOTE, GCC_VOTE_VA), (SVC_PINS_NORTH, PINS_NORTH_VA), (SVC_PINS_I2C, PINS_I2C_VA), (SVC_GCC_QUP1, GCC_QUP1_VA), (SVC_PIN_99, PIN_99_VA), (SVC_PIN_125, PIN_125_VA), (SVC_RPMH, RPMH_VA), (SVC_CMDDB, CMDDB_VA), (SVC_PIN_88, PIN_88_VA), (SVC_GCC_G44, GCC_G44_VA), (SVC_GCC_G52, GCC_G52_VA), (SVC_GCC_G71, GCC_G71_VA), (SVC_GCC_G8C, GCC_G8C_VA), (SVC_GPUCC, GPUCC_VA)];
@@ -704,13 +766,17 @@ pub fn powerd() -> ! {
     // the PMIC arbiter's write channel of the haptics (optional: a kernel that found none grants nothing, and there is no vibration)
     let pmic = if cap_info(SVC_PMIC).0 >= 0 && mem_map(SVC_PMIC, PMIC_VA, true) == 0 { va(PMIC_VA) } else { 0 };
     let w = Windows { gcc_se4: va(GCC_SE4_VA), gcc_qup1: va(GCC_QUP1_VA), vote: va(GCC_VOTE_VA), north: va(PINS_NORTH_VA), i2c: va(PINS_I2C_VA), pin99: va(PIN_99_VA), pin125: va(PIN_125_VA), rpmh: va(RPMH_VA), cmddb: va(CMDDB_VA), pin88: va(PIN_88_VA), g44: va(GCC_G44_VA), g52: va(GCC_G52_VA), g71: va(GCC_G71_VA), g8c: va(GCC_G8C_VA), gpucc: va(GPUCC_VA), pmic, g8a: if cap_info(SVC_GCC_G8A).0 >= 0 && mem_map(SVC_GCC_G8A, GCC_G8A_VA, true) == 0 { va(GCC_G8A_VA) } else { 0 }, g34: if cap_info(SVC_GCC_G34).0 >= 0 && mem_map(SVC_GCC_G34, GCC_G34_VA, true) == 0 { va(GCC_G34_VA) } else { 0 }, g38: if cap_info(SVC_GCC_G38).0 >= 0 && mem_map(SVC_GCC_G38, GCC_G38_VA, true) == 0 { va(GCC_G38_VA) } else { 0 } };
+    let cpu: [usize; 2] = core::array::from_fn(|i| if cap_info(SVC_CPUFREQ[i]).0 >= 0 && mem_map(SVC_CPUFREQ[i], CPUFREQ_VA[i], true) == 0 { va(CPUFREQ_VA[i]) + if i == 1 { 0x800 } else { 0 } } else { 0 });
+    if option_env!("FAJITA_CPUFREQ_PROBE").is_some() {
+        cpufreq_survey(cpu);
+    }
     loop {
         let m = recv(SVC_EP);
         if !m.is_call {
             continue;
         }
         let role = sysinfo_at(3, m.sender)[5];
-        let r = if !matches!(m.w[0], OP_ENGINE_CLOCK | OP_PIN_GROUP | OP_SUPPLY | OP_GPU_POWER | OP_LEVELS | OP_PMIC_WRITE | OP_MODEM_POWER | OP_IPA_CLOCK | OP_WLAN_POWER | OP_CAMERA_RAIL) {
+        let r = if !matches!(m.w[0], OP_ENGINE_CLOCK | OP_PIN_GROUP | OP_SUPPLY | OP_GPU_POWER | OP_LEVELS | OP_PMIC_WRITE | OP_MODEM_POWER | OP_IPA_CLOCK | OP_WLAN_POWER | OP_CAMERA_RAIL | OP_CPU_PERF) {
             Err(3)
         } else if !allowed(role, m.w[0], m.w[1]) {
             Err(1)
@@ -736,6 +802,8 @@ pub fn powerd() -> ! {
             w.wlan_power(m.w[1] == 1).map(|()| 0)
         } else if m.w[0] == OP_CAMERA_RAIL {
             if m.w[1] >= 2 { w.camera_phy_rails(m.w[1] == 2) } else { w.camera_rail(m.w[1] == 1) }.map(|()| 0)
+        } else if m.w[0] == OP_CPU_PERF {
+            cpu_perf(cpu, m.w[1] == 1).map(|()| 0)
         } else if m.w[0] == OP_GPU_POWER {
             w.gpu_cx().map(|()| 0)
         } else {
