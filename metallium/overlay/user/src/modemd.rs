@@ -2278,6 +2278,8 @@ fn wlan_wmi(
     let (mut tx_id, mut mgmt_id, mut seq_htt) = (0u16, 0u32, 3u8);
     // the access point joined: the station (for a deauthentication), its address
     let mut link: Option<(alloc::boxed::Box<Station>, [u8; 6])> = None;
+    // (Settings' Wi-Fi switch: while it is off nothing is scanned or joined, and the state says `Off`)
+    let mut radio_on = true;
     macro_rules! refill {
         ($bpa:expr) => {{
             let bpa: u64 = $bpa;
@@ -2504,6 +2506,9 @@ fn wlan_wmi(
         hd.evs.retain(|e| e.0 == wmi::ev::PEER_STA_KICKOUT && link.is_some());
         let Some(mut c) = pages.take() else { continue };
         st.done = c.seq;
+        if !radio_on && matches!(c.op, wp::Op::Scan | wp::Op::Connect) {
+            c.op = wp::Op::None;
+        }
         match c.op {
             wp::Op::Scan => {
                 println!("[modemd] wifi: Settings asks for a scan (passive)");
@@ -2719,6 +2724,28 @@ fn wlan_wmi(
                 }
                 st.state = State::Idle;
                 st.joined = None;
+                st.failure = Failure::None;
+            }
+            wp::Op::Off => {
+                if let Some((mut sta, bssid)) = link.take() {
+                    let mut out = [0u8; sta::OUT_MIN];
+                    if let Some(n) = sta.disconnect(&mut out).send {
+                        mgmt_tx!(&out[..n]);
+                    }
+                    teardown!(bssid, true, true, true);
+                }
+                radio_on = false;
+                println!("[modemd] wifi: switched off in Settings");
+                hd.nets.clear();
+                to_page(&hd.nets, &mut st);
+                st.state = State::Off;
+                st.joined = None;
+                st.failure = Failure::None;
+            }
+            wp::Op::On => {
+                radio_on = true;
+                println!("[modemd] wifi: switched on in Settings");
+                st.state = State::Idle;
                 st.failure = Failure::None;
             }
             wp::Op::None => {}
