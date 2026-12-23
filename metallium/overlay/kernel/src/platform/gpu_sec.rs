@@ -38,6 +38,34 @@ pub const GMU_AT: usize = UCODE_AT + UCODE_PAGES;
 pub const DEBUG_AT: usize = GMU_AT + HFI_PAGES + LOG_PAGES;
 pub const IMAGE_AT: usize = DEBUG_AT + DEBUG_PAGES;
 pub const TOTAL_PAGES: usize = IMAGE_AT + IMAGE_PAGES;
+/// A second pool for the window pictures, apart from the first: taken above 4 GiB (where there is plenty), and seen by the GPU at `PIC2_IOVA` (below where the RAM starts, so no
+/// address the GPU's bank maps one to one). Only the GPU touches it (the window pictures are made and read by it), so the display driver has no mapping of it.
+pub const PIC2_PAGES: usize = 65536;
+pub const PIC2_IOVA: usize = 0x1000_0000;
+static PIC2: AtomicUsize = AtomicUsize::new(0);
+
+/// The second picture pool (see `PIC2_PAGES`): its physical address, or `None` when no run of that size was free. Called after `prepare`.
+pub fn prepare_pictures() -> Option<usize> {
+    use crate::mem;
+    // (2 MiB more, so that it starts on a 2 MiB block: the GPU's page table maps whole blocks, and a block shared with other memory would let the GPU reach that too)
+    let n = PIC2_PAGES + 512;
+    let run = mem::alloc_contig_above(n, mem::OWNER_KERNEL, 1 << 32).or_else(|| mem::alloc_contig(n, mem::OWNER_KERNEL))?;
+    let pa = (run + 0x1F_FFFF) & !0x1F_FFFF;
+    // (zeroed through the CPU's caches by the allocator: written out now, or a line evicted later would land on what the GPU drew)
+    crate::cache::clean(pa, PIC2_PAGES * 4096);
+    PIC2.store(pa, Ordering::Relaxed);
+    Some(pa)
+}
+
+/// The GPU's address for physical address `a`: the second picture pool's at `PIC2_IOVA`, everything else one to one.
+fn gpu_iova(a: usize) -> usize {
+    let p2 = PIC2.load(Ordering::Relaxed);
+    if p2 != 0 && a >= p2 && a < p2 + PIC2_PAGES * 4096 {
+        PIC2_IOVA + ((a & !0x1F_FFFF) - (p2 & !0x1F_FFFF)) + (a & 0x1F_FFFF)
+    } else {
+        a
+    }
+}
 
 static MEM: AtomicUsize = AtomicUsize::new(0);
 /// Memory the GPU may also reach (the display's buffers): (physical address, length), mapped one to one in its context bank.
@@ -115,7 +143,8 @@ fn smmu_bank(cb_index: usize, streams: &[(usize, u32)], memory: &[usize], iova_o
     for &addr in memory {
         // (the address the device uses for it: the same for the GPU's bank, `GMU_IOVA` and up for the GMU's)
         let va = iova_of(addr);
-        if addr >> 32 != 0 || va >> 32 != 0 {
+        // (the GPU addresses 4 GiB; the memory itself may be anywhere the 40-bit output reaches, as the second picture pool is)
+        if addr >> 40 != 0 || va >> 32 != 0 {
             return Err("the memory is above 4 GiB");
         }
         let l2 = tables + 4096 * (1 + (va >> 30 & 3));
@@ -202,7 +231,7 @@ pub fn iommu_setup(device: u64, op: u64) -> i64 {
         }
         1 => {
             // blocks: the ring and everything after it (to the end), then the display's buffers 2 MiB at a time and their last byte
-            let mut blocks = [0usize; 256];
+            let mut blocks = [0usize; 512];
             let mut n = 0;
             blocks[n] = pa + UCODE_AT * 4096;
             n += 1;
@@ -216,6 +245,18 @@ pub fn iommu_setup(device: u64, op: u64) -> i64 {
             }
             blocks[n] = pa + TOTAL_PAGES * 4096 - 1;
             n += 1;
+            // (the second picture pool, every 2 MiB block and its last byte, at `PIC2_IOVA`)
+            let p2 = PIC2.load(Ordering::Relaxed);
+            if p2 != 0 {
+                let mut a = p2;
+                while a < p2 + PIC2_PAGES * 4096 && n < 400 {
+                    blocks[n] = a;
+                    n += 1;
+                    a += 2 << 20;
+                }
+                blocks[n] = p2 + PIC2_PAGES * 4096 - 1;
+                n += 1;
+            }
             for i in 0..4 {
                 let (at, len) = (EXTRA[2 * i].load(Ordering::Relaxed), EXTRA[2 * i + 1].load(Ordering::Relaxed));
                 let mut a = at;
@@ -229,7 +270,7 @@ pub fn iommu_setup(device: u64, op: u64) -> i64 {
                     n += 1;
                 }
             }
-            smmu_bank(0, &[(0, 0)], &blocks[..n], |a| a)
+            smmu_bank(0, &[(0, 0)], &blocks[..n], gpu_iova)
         }
         _ => return E_NOSYS,
     };

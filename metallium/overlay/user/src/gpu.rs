@@ -348,6 +348,10 @@ struct Gpu3d {
     /// The window pictures (`GPU_PICTURE`), in the pool from `img_bytes` (the scratch's end) to its real end.
     pics: [Option<Image>; PICS],
     pic_end: usize,
+    /// The second picture pool (the kernel's, above 4 GiB; 0 bytes when there is none): its GPU address and size. A picture there has an offset of `pic_end` and up; only
+    /// the GPU touches it (no CPU mapping: `img_va` is never asked for one).
+    pic2_gpu: u64,
+    pic2_bytes: usize,
 }
 
 /// Whether `a` (an address of this driver's) lies in one of the window service's two buffers (display buffer 0 and `BACK_ID`): they are write-combining
@@ -503,7 +507,7 @@ impl Gpu3d {
             }
         };
         println!("[gpu3d] the Adreno is up after {} ms: ring {mem_pa:#x}, write pointer {}", (counter() - start) / 19_200, g.wptr);
-        Some(Gpu3d { dead: false, last: [0; 512], last_n: 0, fb: [cmd32(G3D_INFO + 16) as u64, cmd32(G3D_INFO + 20) as u64], seq: 0, high: true, last_use: counter(), switches: 0, t_cache: 0, t_gpu: 0, staged: false, ring_pa: mem_pa, wptr: g.wptr, size: cmd32(G3D_INFO + 12), img_pa: mem_pa + cmd32(G3D_INFO + 40) as u64, img_bytes: (cmd32(G3D_INFO + 44) as usize).saturating_sub(PIC_BYTES).max(cmd32(G3D_INFO + 44) as usize / 2), img_used: 0, blur_us: 0, ops: 0, layers: [None; LAYER_SLOTS], img_base: 0, pics: [None; PICS], pic_end: cmd32(G3D_INFO + 44) as usize })
+        Some(Gpu3d { dead: false, last: [0; 512], last_n: 0, fb: [cmd32(G3D_INFO + 16) as u64, cmd32(G3D_INFO + 20) as u64], seq: 0, high: true, last_use: counter(), switches: 0, t_cache: 0, t_gpu: 0, staged: false, ring_pa: mem_pa, wptr: g.wptr, size: cmd32(G3D_INFO + 12), img_pa: mem_pa + cmd32(G3D_INFO + 40) as u64, img_bytes: (cmd32(G3D_INFO + 44) as usize).saturating_sub(PIC_BYTES).max(cmd32(G3D_INFO + 44) as usize / 2), img_used: 0, blur_us: 0, ops: 0, layers: [None; LAYER_SLOTS], img_base: 0, pics: [None; PICS], pic_end: cmd32(G3D_INFO + 44) as usize, pic2_gpu: cmd32(G3D_INFO + 48) as u64, pic2_bytes: cmd32(G3D_INFO + 52) as usize })
     }
 
     /// Ask the GMU for performance level `index` (`a6xx_gmu_set_freq`, legacy GMU: the DCVS words, then the out-of-band request bit 23, acknowledged in bit 31 of the interrupt
@@ -1132,12 +1136,21 @@ impl Gpu3d {
         (self.img_va(i) + y as usize * i.pitch as usize + x as usize * 4) as *mut u32
     }
 
+    /// The GPU's address of offset `off` in the pictures: the first pool, or past its end the second one.
+    fn img_gpu(&self, off: usize) -> u64 {
+        if off >= self.pic_end && self.pic2_bytes != 0 {
+            self.pic2_gpu + (off - self.pic_end) as u64
+        } else {
+            self.img_pa + off as u64
+        }
+    }
+
     fn image_source(&self, i: &Image) -> a6xx::Source {
-        a6xx::Source { addr: self.img_pa + i.off as u64, pitch: i.pitch, width: i.w, height: i.h }
+        a6xx::Source { addr: self.img_gpu(i.off), pitch: i.pitch, width: i.w, height: i.h }
     }
 
     fn image_target(&self, i: &Image) -> a6xx::Target {
-        a6xx::Target { addr: self.img_pa + i.off as u64, pitch: i.pitch, height: i.h }
+        a6xx::Target { addr: self.img_gpu(i.off), pitch: i.pitch, height: i.h }
     }
 
     /// Write `quad` (corners as (x, y, u, v): top-left, top-right, bottom-right, bottom-left; positions in destination pixels, places in source texels) as two triangles into the scratch page's
@@ -1550,9 +1563,16 @@ impl Gpu3d {
         }
         let pitch = (w * 4 + 63) & !63;
         let bytes = (pitch as usize * h as usize + 4095) & !4095;
+        // (the first pool's end, then the second pool, which goes on from offset `pic_end`: first fit in either, a picture never across the two)
         let mut at = self.img_bytes;
+        let mut end = self.pic_end;
         loop {
-            if at + bytes > self.pic_end {
+            if at + bytes > end {
+                if end == self.pic_end && self.pic2_bytes != 0 {
+                    at = self.pic_end;
+                    end = self.pic_end + self.pic2_bytes;
+                    continue;
+                }
                 return None;
             }
             // the picture that is in the way of [at, at + bytes), if any: try again after it
@@ -1595,7 +1615,7 @@ impl Gpu3d {
         for (g, s) in groups.iter().enumerate() {
             let Some(s) = s else { continue };
             // the group's rows are every other row of the rectangle, starting at row `g`: the picture's rows `g`, `g + 2`, ... as a surface of twice its pitch
-            let t = a6xx::Target { addr: self.img_pa + img.off as u64 + (at.1 as u64 + g as u64) * img.pitch as u64, pitch: img.pitch * 2, height: s.rows };
+            let t = a6xx::Target { addr: self.img_gpu(img.off) + (at.1 as u64 + g as u64) * img.pitch as u64, pitch: img.pitch * 2, height: s.rows };
             let src = a6xx::Source { addr: s.surface.addr, pitch: s.surface.pitch, width: W as u32 + s.x_off, height: s.rows };
             ok &= self.blit_3d(t, a6xx::Rect { x: at.0, y: 0, w: w as u32, h: s.rows }, src, (x as u32 + s.x_off, 0), a6xx::Blend::None);
         }
