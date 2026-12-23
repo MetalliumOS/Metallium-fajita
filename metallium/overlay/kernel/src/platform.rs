@@ -1300,6 +1300,12 @@ fn gpu3d() {
     }
     let Some(pa) = gpu_sec::prepare(&regions[..n]) else {
         kprintln!("[gpu3d] no memory for the GPU: needs {} pages in one run below 4 GiB; the largest free run is {} pages, {} free runs, {} frames free", gpu_sec::TOTAL_PAGES, mem::largest_free_run(), mem::free_runs(), mem::free_frames());
+        // (where the memory went: the free runs, lowest first, as address+pages)
+        let mut runs = [(0usize, 0usize); 8];
+        let n = mem::free_run_list(&mut runs);
+        for (at, pages) in runs.iter().take(n.min(8)) {
+            kprintln!("[gpu3d]   free run at {at:#x}: {pages} pages");
+        }
         return;
     };
     set(OBJ_GPU3D_REGS, ObjKind::Mmio, 0x0500_2000, 1, 0);
@@ -1320,6 +1326,9 @@ fn gpu3d() {
 
 pub fn probe_devices() {
     ram_disk();
+    // (the display's buffers and the GPU's 256 MiB, before the other buffers: the GPU needs one run below 4 GiB, and each allocation after the first ones may cut the low memory up)
+    display();
+    gpu3d();
     if option_env!("FAJITA_USB_PUSH").is_some() && option_env!("FAJITA_MODEM_LOAD").is_none() {
         match mem::alloc_contig(STAGE_PAGES, mem::OWNER_KERNEL) {
             Some(pa) => {
@@ -1399,8 +1408,6 @@ pub fn probe_devices() {
             None => kprintln!("[dev] no contiguous memory for the {} MiB staging buffer", STAGE_PAGES * mem::PAGE >> 20),
         }
     }
-    display();
-    gpu3d();
     // The input task: the general registry starts it for a keyboard device, so the keyboard's objects exist (as empty pages: the virtio
     // keyboard it looks for first is not there), and the touchscreen's are added. It must run even when no input device answers: the
     // login screen asks it whether there is a touch screen before it draws anything (the first login screen on the phone waited for ever).
