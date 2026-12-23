@@ -15,6 +15,7 @@ mod tfa9894;
 use crate::audio::*;
 use crate::*;
 use core::ptr::read_volatile;
+use metallium_driver_rt::{svc, Msg, CAP_GRANT, CAP_REVOKE, MEM_MAP};
 use core::sync::atomic::{fence, Ordering};
 use mem::{write_bytes, zero};
 use metallium_qcom::{alloc_item, open_session, q6, smp2p_handshake, Session};
@@ -193,12 +194,163 @@ fn bring_up() -> Result<Session, &'static str> {
     Ok(s)
 }
 
-/// Play what the ring holds until it has been empty for a while.
-fn play(s: &mut Session, ring: usize) {
+// ---------------------------------------------------------------------------------------------------------------------
+// The streams
+// ---------------------------------------------------------------------------------------------------------------------
+// Programs open streams of their own (`metallium_programs::audio`, op OPEN): the service makes a ring of shared memory for each (SHM_CREATE), grants it to the caller and reads it
+// as it plays. Stream 0 is the old ring the shell's `play` fills. The service mixes every stream that has frames into the speaker's one (with the stream's volume, then the master volume).
+
+const SHM_CREATE: u64 = 37;
+const OP_KICK: u64 = 1;
+const OP_OPEN: u64 = 2;
+const OP_CLOSE: u64 = 3;
+const OP_VOLUME: u64 = 4;
+const OP_MASTER: u64 = 5;
+const OP_MASTER_GET: u64 = 6;
+/// A stream's ring: a control page and this many pages of frames (as the SDK's `RING_FRAMES`).
+const STREAM_PAGES: usize = 32;
+const STREAM_FRAMES: u32 = (STREAM_PAGES * 1024) as u32;
+/// Streams programs may have open at once (besides the shell's).
+const MAX_STREAMS: usize = 8;
+/// Rights for a program's copy of its ring: map and write.
+const R_MAP_WRITE: u64 = 8 | 16;
+/// The shell's ring has no owner task.
+const SHELL: u64 = u64::MAX;
+/// Replies: 0 done, 1 no stream free, 2 failed, 3 not yours.
+const BUSY: u64 = 1;
+const FAILED: u64 = 2;
+const NOT_YOURS: u64 = 3;
+/// The master volume at start, in percent.
+const MASTER_START: u32 = 60;
+/// Frames mixed at a time.
+const BLOCK_FRAMES: usize = 256;
+
+struct Stream {
+    ring: usize,
+    frames: u32,
+    /// The program's task (`SHELL` for stream 0).
+    client: u64,
+    /// The service's own slot of the ring's memory (to revoke it).
+    slot: u64,
+    vol: u32,
+}
+
+struct Hub {
+    s: [Option<Stream>; 1 + MAX_STREAMS],
+    master: u32,
+    playing: bool,
+}
+
+fn frame_ptr(st: &Stream, idx: u32) -> *mut u32 {
+    (st.ring + DATA_OFF + (idx % st.frames) as usize * 4) as *mut u32
+}
+
+fn task_alive(task: u64) -> bool {
+    // SYSINFO page 3: state 0 = free, 7 = dead
+    let r = sysinfo_at(3, task);
+    r[0] as i64 == 0 && !matches!(r[3], 0 | 7)
+}
+
+impl Hub {
+    fn pending(&self) -> bool {
+        self.s.iter().flatten().any(|st| cget(st.ring, C_READ) != cget(st.ring, C_WRITE))
+    }
+
+    fn set_state(&mut self, playing: bool) {
+        self.playing = playing;
+        for st in self.s.iter().flatten() {
+            cset(st.ring, C_STATE, playing as u32);
+        }
+    }
+
+    /// Nothing can play what is queued (no sound at all): a client must not wait for ever on a ring nobody empties.
+    fn discard(&mut self) {
+        self.playing = false;
+        for st in self.s.iter().flatten() {
+            discard(st.ring);
+        }
+    }
+
+    fn close(&mut self, i: usize) {
+        if let Some(st) = self.s[i].take() {
+            // (the ring goes with every mapping of it: the program's too)
+            svc(CAP_REVOKE, st.slot, 1, 0, 0, 0);
+        }
+    }
+
+    /// End the streams of programs that are gone.
+    fn reap(&mut self) {
+        for i in 1..self.s.len() {
+            if self.s[i].as_ref().is_some_and(|st| !task_alive(st.client)) {
+                println!("[audio] stream {i}: its program is gone");
+                self.close(i);
+            }
+        }
+    }
+
+    fn open(&mut self, client: u64) -> [u64; 3] {
+        self.reap();
+        let Some(i) = (1..self.s.len()).find(|&i| self.s[i].is_none()) else { return [BUSY, 0, 0] };
+        let slot = svc(SHM_CREATE, STREAM_PAGES as u64 + 1, 0, 0, 0, 0)[0] as i64;
+        if slot < 0 {
+            return [FAILED, 0, 0];
+        }
+        let slot = slot as u64;
+        let at = svc(MEM_MAP, slot, 0, 1, 0, 0)[0] as i64;
+        let given = if at > 0 { svc(CAP_GRANT, slot, client, R_MAP_WRITE, 0, 0)[0] as i64 } else { -1 };
+        if given < 0 {
+            svc(CAP_REVOKE, slot, 1, 0, 0, 0);
+            return [FAILED, 0, 0];
+        }
+        let st = Stream { ring: at as usize, frames: STREAM_FRAMES, client, slot, vol: 100 };
+        cset(st.ring, C_STATE, self.playing as u32);
+        self.s[i] = Some(st);
+        [0, given as u64, i as u64]
+    }
+
+    /// Answer one message.
+    fn handle(&mut self, m: Msg) {
+        let [op, a, b] = m.w;
+        let mine = |hub: &Hub, i: u64| (1..hub.s.len() as u64).contains(&i) && hub.s[i as usize].as_ref().is_some_and(|st| st.client == m.sender);
+        let r = match op {
+            OP_KICK => [0, 0, 0],
+            OP_OPEN => self.open(m.sender),
+            OP_CLOSE if mine(self, a) => {
+                self.close(a as usize);
+                [0, 0, 0]
+            }
+            OP_VOLUME if mine(self, a) => {
+                if let Some(st) = self.s[a as usize].as_mut() {
+                    st.vol = b.min(100) as u32;
+                }
+                [0, 0, 0]
+            }
+            OP_CLOSE | OP_VOLUME => [NOT_YOURS, 0, 0],
+            OP_MASTER => {
+                self.master = a.min(100) as u32;
+                [0, 0, 0]
+            }
+            OP_MASTER_GET => [0, self.master as u64, 0],
+            _ => [FAILED, 0, 0],
+        };
+        if m.is_call {
+            reply(r);
+        }
+    }
+
+    fn serve_waiting(&mut self) {
+        while let Some(m) = try_recv(SVC_EP) {
+            self.handle(m);
+        }
+    }
+}
+
+/// Play what the streams hold until they have all been empty for a while.
+fn play(s: &mut Session, hub: &mut Hub) {
     use metallium_audio::Output;
     if let Err(e) = q6::afe_up(s, &I2S) {
         println!("[audio] {e}");
-        discard(ring);
+        hub.discard();
         return;
     }
     // the amplifier needs the port's clock to bring its own DSP up, so it is prepared after the front end (its output stays off until the stream runs)
@@ -216,7 +368,7 @@ fn play(s: &mut Session, ring: usize) {
             if amp_ready {
                 tfa9894::power_down();
             }
-            discard(ring);
+            hub.discard();
             return;
         }
     };
@@ -230,25 +382,52 @@ fn play(s: &mut Session, ring: usize) {
             if amp_ready {
                 tfa9894::power_down();
             }
-            discard(ring);
+            hub.discard();
             return;
         }
     };
     let mut sp = Speaker { s, stream: &st, pcm_buf, amp_ready, enabled: false, started: false, fault: None, stage: [0; 2048], staged: 0, seq: 0, in_flight: 0 };
     let format = sp.preferred();
     if sp.start(format).is_ok() {
-        cset(ring, C_STATE, 1);
+        hub.set_state(true);
+        let mut mixer = metallium_audio::Mixer::new(format);
         let mut empty_since: Option<u64> = None;
-        let mut block = [0i16; 512];
-        loop {
-            if cget(ring, C_FLUSH) != 0 {
-                cset(ring, C_READ, cget(ring, C_WRITE));
-                cset(ring, C_FLUSH, 0);
-                sp.staged = 0;
+        let mut bufs = [[0i16; BLOCK_FRAMES * 2]; 1 + MAX_STREAMS];
+        let mut out = [0i16; BLOCK_FRAMES * 2];
+        let mut round = 0u32;
+        'play: loop {
+            hub.serve_waiting();
+            round = round.wrapping_add(1);
+            if round % 64 == 0 {
+                hub.reap();
             }
-            let (mut r, w) = (cget(ring, C_READ), cget(ring, C_WRITE));
-            fence(Ordering::SeqCst);
-            if r == w {
+            // what each stream has: up to a block of frames
+            let mut taken = [0usize; 1 + MAX_STREAMS];
+            let mut total = 0;
+            for (i, slot) in hub.s.iter().enumerate() {
+                let Some(stm) = slot else { continue };
+                if cget(stm.ring, C_FLUSH) != 0 {
+                    cset(stm.ring, C_READ, cget(stm.ring, C_WRITE));
+                    cset(stm.ring, C_FLUSH, 0);
+                    if i == 0 {
+                        sp.staged = 0;
+                    }
+                }
+                let (mut r, w) = (cget(stm.ring, C_READ), cget(stm.ring, C_WRITE));
+                fence(Ordering::SeqCst);
+                let mut n = 0;
+                while r != w && n < BLOCK_FRAMES {
+                    // SAFETY: `frame_ptr` reduces the index modulo the stream's frames, so it stays inside the ring's data pages (mapped when the stream was made).
+                    let frame = unsafe { read_volatile(frame_ptr(stm, r)) };
+                    bufs[i][2 * n] = frame as i16;
+                    bufs[i][2 * n + 1] = (frame >> 16) as i16;
+                    n += 1;
+                    r = r.wrapping_add(1);
+                }
+                taken[i] = n;
+                total = total.max(n);
+            }
+            if total == 0 {
                 let now = ticks();
                 if now.wrapping_sub(*empty_since.get_or_insert(now)) >= 20 {
                     break;
@@ -257,30 +436,39 @@ fn play(s: &mut Session, ring: usize) {
                 continue;
             }
             empty_since = None;
-            let mut n = 0;
-            while r != w && n < block.len() {
-                // SAFETY: `slot_ptr` reduces the index modulo RING_FRAMES, so it stays inside the 64 data pages of the mapped ring.
-                let frame = unsafe { read_volatile(slot_ptr(ring, r)) };
-                block[n] = frame as i16;
-                block[n + 1] = (frame >> 16) as i16;
-                n += 2;
-                r = r.wrapping_add(1);
+            mixer.master = hub.master;
+            let mut parts: [(&[i16], u32); 1 + MAX_STREAMS] = [(&[], 0); 1 + MAX_STREAMS];
+            let mut np = 0;
+            for (i, slot) in hub.s.iter().enumerate() {
+                if let (Some(stm), n) = (slot, taken[i]) {
+                    if n != 0 {
+                        parts[np] = (&bufs[i][..2 * n], stm.vol);
+                        np += 1;
+                    }
+                }
             }
-            let wrote = sp.write(&block[..n]);
-            cset(ring, C_READ, r);
-            if wrote.is_err() {
-                break; // a fault: the speaker is muted; what is left is thrown away below
+            mixer.mix(&parts[..np], &mut out[..2 * total]);
+            // (the frames are the speaker's now: the clients may reuse their room)
+            for (i, slot) in hub.s.iter().enumerate() {
+                if let (Some(stm), n) = (slot, taken[i]) {
+                    if n != 0 {
+                        cset(stm.ring, C_READ, cget(stm.ring, C_READ).wrapping_add(n as u32));
+                    }
+                }
+            }
+            if sp.write(&out[..2 * total]).is_err() {
+                break 'play; // a fault: the speaker is muted; what is left is thrown away below
             }
         }
         let _ = sp.stop();
     }
-    cset(ring, C_STATE, 0);
+    hub.set_state(false);
     q6::close_stream(sp.s, &st);
     q6::afe_down(sp.s, &I2S);
-    discard(ring);
+    hub.discard();
 }
 
-/// Throw away what is queued (nothing can play it): a client must not wait for ever on a ring nobody empties.
+/// Throw away what is queued in one ring.
 fn discard(ring: usize) {
     cset(ring, C_READ, cget(ring, C_WRITE));
     cset(ring, C_FLUSH, 0);
@@ -288,7 +476,7 @@ fn discard(ring: usize) {
 }
 
 pub fn audiod() -> ! {
-    println!("[audio] service starting (loudspeaker: DSP, quaternary MI2S, TFA9894; {RATE} Hz stereo 16 bit)");
+    println!("[audio] service starting (loudspeaker: DSP, quaternary MI2S, TFA9894; {RATE} Hz stereo 16 bit; streams for programs)");
     if mem_map(SVC_SE, SE_VA, true) != 0
         || mem_map(SVC_SMEM, SMEM_VA, true) != 0
         || mem_map(SVC_MAILBOX, MAILBOX_VA, true) != 0
@@ -300,6 +488,8 @@ pub fn audiod() -> ! {
     }
     mem::map(va(SMEM_VA), va(MAILBOX_VA), va(MUTEX_VA));
     let ring = va(RING_VA);
+    let mut hub = Hub { s: [const { None }; 1 + MAX_STREAMS], master: MASTER_START, playing: false };
+    hub.s[0] = Some(Stream { ring, frames: RING_FRAMES, client: SHELL, slot: 0, vol: 100 });
     // a restarted service must not trust what a crashed predecessor left
     cset(ring, C_STATE, 0);
     cset(ring, C_READ, cget(ring, C_WRITE));
@@ -323,15 +513,17 @@ pub fn audiod() -> ! {
     let mut session: Option<Session> = None;
     let mut failed = false;
     loop {
-        // idle: wait for a kick (or for data that arrived while we were deciding to sleep)
-        if cget(ring, C_READ) == cget(ring, C_WRITE) {
+        // idle: wait for a message (a kick, a stream opened or closed), unless data arrived while we were deciding to sleep
+        if !hub.pending() {
             let m = recv(SVC_EP);
-            if m.is_call {
-                reply([0, 0, 0]);
-            }
+            hub.handle(m);
+            hub.serve_waiting();
+        }
+        if !hub.pending() {
+            continue;
         }
         if failed {
-            discard(ring);
+            hub.discard();
             continue;
         }
         if session.is_none() {
@@ -341,13 +533,13 @@ pub fn audiod() -> ! {
                 Err(e) => {
                     println!("[audio] not available: {e}");
                     failed = true;
-                    discard(ring);
+                    hub.discard();
                     continue;
                 }
             }
         }
         if let Some(s) = session.as_mut() {
-            play(s, ring);
+            play(s, &mut hub);
         }
     }
 }
