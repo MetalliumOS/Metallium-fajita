@@ -510,7 +510,7 @@ pub fn warm_reset() {
 /// With no flash storage in the image (or `FAJITA_UFS_MARK` unset) the slots stay as they are and the restart is a normal one: then hold Vol Up + Power (see scripts/to-bootloader.sh).
 pub fn reboot_bootloader() {
     const BLK_BOOTLOADER: u64 = 0xB007_0001;
-    let m = crate::ipc::Msg { sender: 0xFFFF, call: false, tag: 0, w: [BLK_BOOTLOADER, 0, 0] };
+    let m = crate::ipc::Msg { sender: 0xFFFF, call: false, tag: 0, w: [BLK_BOOTLOADER, 0, 0], ctl: false };
     let sent = crate::ipc::send(0, crate::ipc::EP_BLK, m).is_ok();
     crate::uart::panic_print(format_args!("[fajita] boot loader requested: block driver {}, restarting in 3 s", if sent { "asked to mark the slots" } else { "did not take the request" }));
     fbcon::flush();

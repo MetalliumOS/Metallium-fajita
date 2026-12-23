@@ -326,10 +326,12 @@ impl Hub {
                 [0, 0, 0]
             }
             OP_CLOSE | OP_VOLUME => [NOT_YOURS, 0, 0],
-            OP_MASTER => {
+            // (the system volume is the user's: only a message through the control endpoint, which the program manager gives SystemUI and Settings, changes it)
+            OP_MASTER if m.ctl => {
                 self.master = a.min(100) as u32;
                 [0, 0, 0]
             }
+            OP_MASTER => [NOT_YOURS, 0, 0],
             OP_MASTER_GET => [0, self.master as u64, 0],
             _ => [FAILED, 0, 0],
         };
