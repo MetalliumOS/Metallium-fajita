@@ -1311,7 +1311,7 @@ impl Gpu3d {
             return false;
         }
         self.blur_us = ((counter() - tb) / 19) as u32;
-        self.glass_draw(dest, (area.0 as i32, area.1 as i32, area.2 as i32, area.3 as i32), area, area, back, &blurred, g, true)
+        self.glass_draw(dest, (area.0 as i32, area.1 as i32, area.2 as i32, area.3 as i32), area, area, back, &blurred, g, true, false)
     }
 
     /// A scene's glass pane over `r` of the frame picture `frame`, at half size where it can be: the backdrop is reduced by 2 straight from the frame (each texel the mean of 2 x 2 pixels), blurred
@@ -1326,6 +1326,9 @@ impl Gpu3d {
         // (and ends on it, so every level's size is an exact half of the one above; past the screen's edge the sampler repeats the edge's pixels)
         let r = (x0, y0, (drawn.0 + drawn.2).next_multiple_of(GRID) - x0, (drawn.1 + drawn.3).next_multiple_of(GRID) - y0);
         let (hw, hh) = (r.2.div_ceil(2) as u32, r.3.div_ceil(2) as u32);
+        // (one pixel more on every side, inside the screen: the smoothed edge reaches past the pane's rectangle)
+        let (wx, wy) = (drawn.0.saturating_sub(1), drawn.1.saturating_sub(1));
+        let wide = (wx, wy, (drawn.0 + drawn.2 + 1).min(W) - wx, (drawn.1 + drawn.3 + 1).min(H) - wy);
         let mark = self.img_used;
         let ok = (|| {
             let back = self.image_new(hw, hh)?;
@@ -1356,7 +1359,7 @@ impl Gpu3d {
                     return None;
                 }
             }
-            self.glass_draw(Dest::Screen(screen), shape, drawn, r, &back, &blurred, g, false).then_some(())
+            self.glass_draw(Dest::Screen(screen), shape, wide, r, &back, &blurred, g, false, true).then_some(())
         })()
         .is_some();
         self.img_used = mark;
@@ -1366,8 +1369,12 @@ impl Gpu3d {
     /// The pane's shape drawn into `dest`, kept inside `(x, y, w, h)`: the middle from `blurred`, the rim from `sharp` (both cover `(tx, ty, tw, th)`, which holds the part drawn, at any size:
     /// places are scaled to them), then the tint when `tint`.
     #[allow(clippy::too_many_arguments)]
-    fn glass_draw(&mut self, dest: Dest, shape: (i32, i32, i32, i32), (x, y, w, h): (usize, usize, usize, usize), (tx, ty, tw, th): (usize, usize, usize, usize), sharp: &Image, blurred: &Image, g: &GlassLook, tint_pass: bool) -> bool {
+    fn glass_draw(&mut self, dest: Dest, shape: (i32, i32, i32, i32), (x, y, w, h): (usize, usize, usize, usize), (tx, ty, tw, th): (usize, usize, usize, usize), sharp: &Image, blurred: &Image, g: &GlassLook, tint_pass: bool, aa: bool) -> bool {
         const SEG: usize = 6;
+        // `aa`: smooth the pane's outer edge. The glass is drawn 1 px inside its outline (not on a side that lies on the screen's edge), and a ring of the tint colour fades out over the next 2 px:
+        // its transparency runs from the tint's own down to nothing, so an edge pixel shows the backdrop tinted by the share of it the pane covers.
+        const INS: f32 = 1.0;
+        let aa = aa && g.tint_alpha != 0;
         // (`shape` is the pane, which may reach off the destination; `(x, y, w, h)` the part drawn; `sharp` and `blurred` cover `(tx, ty, tw, th)`)
         let (ku, kv) = (sharp.w as f32 / tw as f32, sharp.h as f32 / th as f32);
         let (sw_, sh_) = (shape.2.max(1) as f32, shape.3.max(1) as f32);
@@ -1388,7 +1395,24 @@ impl Gpu3d {
             }
             pts
         };
-        let outer = contour(0.0, r);
+        // the same outline with each side moved inwards by `s` (left, top, right, bottom; negative: outwards): the arcs keep their size and move with the sides
+        let contour_s = |s: [f32; 4]| -> [(f32, f32, f32, f32); 4 * (SEG + 1)] {
+            let mut pts = [(0f32, 0f32, 0f32, 0f32); 4 * (SEG + 1)];
+            let centres = [(fx + r, fy + r), (fx + fw - r, fy + r), (fx + fw - r, fy + fh - r), (fx + r, fy + fh - r)];
+            for (c, &(cx, cy)) in centres.iter().enumerate() {
+                for k in 0..=SEG {
+                    let a = (c as f32 * 90.0 + 180.0 + k as f32 * 90.0 / SEG as f32) * core::f32::consts::PI / 180.0;
+                    let (nx, ny) = (libm_cos(a), libm_sin(a));
+                    let (ox, oy) = (if nx < 0.0 { s[0] } else { -s[2] }, if ny < 0.0 { s[1] } else { -s[3] });
+                    pts[c * (SEG + 1) + k] = (cx + r * nx + ox, cy + r * ny + oy, nx, ny);
+                }
+            }
+            pts
+        };
+        // (a side on the screen's edge, or past it, is not smoothed: the pane runs on beyond the edge so no line of backdrop shows there)
+        let edge = [shape.0 <= 0, shape.1 <= 0, shape.0 + shape.2 >= W as i32, shape.1 + shape.3 >= H as i32];
+        let inset = edge.map(|e| if e { -INS } else { INS });
+        let outer = if aa { contour_s(inset) } else { contour(0.0, r) };
         let inner = contour(e, (r - e).max(0.0));
         let n = 4 * (SEG + 1);
         // vertices: interior fan (n triangles) + rim (n quads = 2n triangles) as textured vertices; then the tint mesh (n triangles of plain vertices, as the interior)
@@ -1450,7 +1474,34 @@ impl Gpu3d {
         let ok2 = self.dest_textured(dest, area, tpa + (n * 3 * 16) as u64, (n * 6) as u32, self.image_source(sharp), a6xx::Filter::Linear, a6xx::Blend::None);
         let _ = first_rim;
         let ok3 = !tint_pass || g.tint_alpha == 0 || self.dest_mesh(dest, area, cpa, (n * 3) as u32, a6xx::Blend::Over);
-        ok1 && ok2 && ok3
+        if !(aa && ok1 && ok2 && ok3) {
+            return ok1 && ok2 && ok3;
+        }
+        // the ring: the inset outline (the tint's transparency) out to one pixel past the true outline (none); a side on the screen's edge makes a ring of no width
+        let out = contour_s([-INS; 4]);
+        let Some((fva, fpa)) = self.pool_bytes(n * 6 * 12) else { return false };
+        let mut f = 0usize;
+        let mut putf = |px: f32, py: f32, a: f32| {
+            for (j, wd) in a6xx::vertex_words(&a6xx::Vertex { x: px, y: py, rgba: [tint[0], tint[1], tint[2], a] }).iter().enumerate() {
+                // SAFETY: inside the pool block taken above (`n * 6` vertices of 12 bytes).
+                unsafe { write_volatile((fva + (f * 3 + j) * 4) as *mut u32, *wd) };
+            }
+            f += 1;
+        };
+        for i in 0..n {
+            let j = (i + 1) % n;
+            let (i0, i1) = (outer[i], outer[j]);
+            // (the outer ring follows the outline's sides that lie on the screen's edge: there it is the inset outline, which already runs past the edge)
+            let (o0, o1) = (out[i], out[j]);
+            putf(i0.0, i0.1, tint[3]);
+            putf(o0.0, o0.1, 0.0);
+            putf(o1.0, o1.1, 0.0);
+            putf(i0.0, i0.1, tint[3]);
+            putf(o1.0, o1.1, 0.0);
+            putf(i1.0, i1.1, tint[3]);
+        }
+        metallium_driver_rt::dma::clean(fva, n * 6 * 12);
+        self.dest_mesh(dest, area, fpa, (n * 6) as u32, a6xx::Blend::Over)
     }
 
     /// A textured mesh drawn into `dest`, limited to `area` (positions in its pixels).
