@@ -275,6 +275,8 @@ pub const BANNER_SUFFIX: &str = " on OnePlus 6T (SDM845)";
 pub const SEED_SOURCE: &str = "ABL kaslr-seed ";
 /// The SDM845's application SMMU belongs to the hypervisor's set-up; the kernel does not drive it.
 pub const HAS_SMMU: bool = false;
+/// A FAJITA_USB_PUSH build may replace the console's code while the phone runs (`ROLE_IMAGE`; scripts/phone-push.sh window-service).
+pub const DEV_ROLE_IMAGES: bool = option_env!("FAJITA_USB_PUSH").is_some();
 /// The compressed swap store: 256 MiB (5% of the phone's 5 GiB; it holds about three times as many pages as it takes), 200,000 pages at most.
 pub const SWAP_POOL_BYTES: usize = 256 * 1024 * 1024;
 pub const SWAP_SLOTS: usize = 200_000;

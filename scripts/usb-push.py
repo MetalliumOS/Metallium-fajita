@@ -11,12 +11,14 @@ This prints the phone's `[push]` line, and anything the program manager said abo
 """
 import os, struct, sys, termios, time, zlib
 
+image = "--image" in sys.argv  # (the code of the console, the window service, in a new user image: id `console`)
+sys.argv = [a for a in sys.argv if a != "--image"]
 pid, path = sys.argv[1], sys.argv[2]
 port = sys.argv[3] if len(sys.argv) > 3 else "/dev/ttyACM0"
 pkg = open(path, "rb").read()
 if not (1 <= len(pid) <= 16 and all(c.islower() or c.isdigit() or c in "-_" for c in pid)):
     sys.exit(f"{pid!r}: an id is 1 to 16 of a-z, 0-9, - and _")
-data = b"MPKG" + struct.pack("<I", 1) + pid.encode().ljust(16, b"\0") + struct.pack("<I", len(pkg)) + pkg
+data = (b"MIMG" if image else b"MPKG") + struct.pack("<I", 1) + pid.encode().ljust(16, b"\0") + struct.pack("<I", len(pkg)) + pkg
 
 fd = os.open(port, os.O_RDWR | os.O_NOCTTY)
 a = termios.tcgetattr(fd)
@@ -64,7 +66,7 @@ while time.time() < end and not done:
     seen += drain(0.2)
     lines = seen.decode(errors="replace").splitlines()
     done = any(l.startswith(f"[push] {pid}:") or l.startswith("[push] refused") for l in lines)
-    got = [l for l in lines if "[usbdev] load:" in l and "bytes received" in l]
+    got = [l for l in lines if "[usbdev] load:" in l and f"{len(data)} bytes received" in l]  # (this push's: an earlier load's line may still be in the log)
     if got and not received:
         received = True
         end = max(end, time.time() + 4 * base_wait)
@@ -79,5 +81,5 @@ if not done:
     if received:
         sys.exit("the phone received the package (CRC matches) but has not said it installed it: it may still be busy, look at its log before pushing again")
     sys.exit("no answer from the phone: it did not even receive the package (is it a FAJITA_USB_PUSH build, with somebody logged in?)")
-if not any(l.startswith(f"[push] {pid}:") and ("started again (ok)" in l or "not running" in l) for l in seen.decode(errors="replace").splitlines()):
+if not any(l.startswith(f"[push] {pid}:") and ("started again (ok)" in l or "not running" in l or "console was ended" in l) for l in seen.decode(errors="replace").splitlines()):
     sys.exit(1)

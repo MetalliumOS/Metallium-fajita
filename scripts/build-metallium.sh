@@ -254,6 +254,8 @@ fi
 USER_TARGET="${USER_TARGET_DIR:-$HERE/metallium/user-target}"
 ( cd "$STAGE/user" && RUSTFLAGS="-C relocation-model=pic $DESKTOP_FLAGS" CARGO_TARGET_DIR="$USER_TARGET" cargo build --release \
   && mkdir -p build && cp "$USER_TARGET/aarch64-unknown-none-softfloat/release/metallium-user" build/user.elf )
+# FAJITA_USER_ONLY=1: stop here (scripts/phone-push.sh window-service pushes this user image to the running phone: no kernel, no boot image)
+[ -n "${FAJITA_USER_ONLY:-}" ] && { echo "user image: $STAGE/user/build/user.elf ($(stat -c %s "$STAGE/user/build/user.elf") bytes)"; exit 0; }
 TARGET_DIR="${CARGO_TARGET_DIR:-$HERE/metallium/target}"
 ( cd "$STAGE/kernel" && CARGO_TARGET_DIR="$TARGET_DIR" cargo build --release )
 ELF="$TARGET_DIR/aarch64-unknown-none-softfloat/release/metallium-kernel"
