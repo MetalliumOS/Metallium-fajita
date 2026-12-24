@@ -66,7 +66,7 @@ fn r32(off: usize) -> u32 {
 }
 
 fn w32(off: usize, v: u32) {
-    // SAFETY: as `r32`, for a write; only CTL_FLUSH and CTL_START of the CTL found in use are ever written.
+    // SAFETY: as `r32`, for a write; only CTL_FLUSH and CTL_START of the CTL found in use are ever written (and, in a FAJITA_TEARCHECK build, PP_TEAR_CHECK_EN).
     unsafe { write_volatile((MDSS + off) as *mut u32, v) }
 }
 
@@ -129,6 +129,23 @@ pub fn probe() -> Option<Screen> {
             crate::kprintln!("[mdp] ping-pong {i}: autorefresh is on (every {} frames)", a & 0xFFFF);
             AUTOREFRESH.store(1, Relaxed);
         }
+    }
+    // (read only: what the ping-pong blocks' tear check holds: TEAR_CHECK_EN, SYNC_CONFIG_VSYNC, SYNC_CONFIG_HEIGHT, SYNC_WRCOUNT, VSYNC_INIT_VAL, INT_COUNT_VAL,
+    // SYNC_THRESH, START_POS, RD_PTR_IRQ, WR_PTR_IRQ, OUT_LINE_COUNT, LINE_COUNT, AUTOREFRESH_CONFIG: Linux `dpu_hw_pingpong.c`, offsets 0x00 to 0x30)
+    for (i, &pp) in PP.iter().enumerate().take(2) {
+        let mut v = [0u32; 13];
+        for (k, w) in v.iter_mut().enumerate() {
+            *w = r32(pp + k * 4);
+        }
+        crate::kprintln!("[mdp] ping-pong {i} registers 0x00..0x30: {:08x?}", v);
+    }
+    // Debug (FAJITA_TEARCHECK builds): switch on ping-pong 0's tear check, which ABL configures (sync height, thresholds, vsync counter) but leaves disabled, so the
+    // panel is sent frames on the display processor's own timer and the flip lands mid-refresh. Linux enables it (`dpu_hw_pingpong.c`, `PP_TEAR_CHECK_EN` = 1).
+    if option_env!("FAJITA_TEARCHECK").is_some() && AUTOREFRESH.load(Relaxed) != 0 {
+        w32(PP[0], 1);
+        crate::kprintln!("[mdp] tear check enabled on ping-pong 0 (was {:#x}, now {:#x})", 0, r32(PP[0]));
+    } else {
+        crate::kprintln!("[mdp] tear check left as ABL set it ({:#x})", r32(PP[0]));
     }
     crate::kprintln!(
         "[mdp] CTL_{ctl} drives the panel (CTL_TOP {top:#x}: interface {}, {} mode); kick = CTL_FLUSH {:#x} + CTL_START",
