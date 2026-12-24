@@ -31,6 +31,11 @@ const BACK_ID: usize = MAX_BUFFERS;
 /// The flip (kernel: `OBJ_FRONT2`, `OBJ_MDP_PIPE`): the second scanned-out buffer (slot 27) and the display pipe's registers (slot 26), and the kernel's words about them in the command page.
 const FRONT2_VA: usize = 0xBB60_0000;
 const PIPE_VA: usize = 0x8034_0000;
+/// The screen snapshot (`GPU_SNAPSHOT`; kernel: `OBJ_SNAPSHOT`, slot 28) and its size: a quarter of the screen each way.
+// (a handle in the big window: the runtime only knows 0x8020_0000..0x8040_0000 and 0xA000_0000.. as handles, and this memory is far over the 64 KiB a small handle spans)
+const SNAP_VA: usize = 0xB000_0000;
+const SNAP_W: usize = W / 4;
+const SNAP_H: usize = H / 4;
 const INFO_FLIP: usize = 0x120;
 const PIPE_SRC0_ADDR: usize = 0x14;
 
@@ -56,6 +61,8 @@ struct Panel {
     /// A number that is new every time the driver starts (`GPU_FLIP`'s generation: a client that flips must know this run's buffers).
     generation: u64,
     flip: Option<Flip>,
+    /// The snapshot memory is mapped.
+    snap: bool,
     /// Copies into the hidden buffer done by the GPU and by the CPU (the timing line shows them).
     copies: Cell<(u32, u32)>,
 }
@@ -143,6 +150,17 @@ impl Panel {
         f.latched.set(true);
     }
 
+    /// (`FAJITA_LATCH_FENCE` builds) Before a present's fence is raised: wait until the flip just made has been taken by the display processor, so the client starts its
+    /// next frame right after the panel's refresh took the picture, not at a random point in it (a flip landing at the top of a refresh is a visible seam).
+    fn settle(&self) {
+        if option_env!("FAJITA_LATCH_FENCE").is_none() {
+            return;
+        }
+        if let Some(f) = &self.flip {
+            self.wait_latched(f);
+        }
+    }
+
     /// Show the buffer that was drawn in: point the pipe at it and flush (no START: the panel is on autorefresh and takes the new frame by itself).
     fn do_flip(&self, f: &Flip) {
         self.wait_latched(f);
@@ -156,6 +174,29 @@ impl Panel {
         f.full_left.set(f.full_left.get().saturating_sub(1));
         f.latched.set(false);
         f.dirty.set(false);
+    }
+
+    /// Copy a quarter-size picture of what the screen shows into the snapshot memory (`GPU_SNAPSHOT`): every 4th pixel of every 4th row of the scanned-out buffer, which the CPU
+    /// reads from its cache (the GPU wrote the memory: what the cache holds of each row read is dropped first).
+    fn snapshot(&self) -> bool {
+        if !self.snap || self.bpp != 4 {
+            return false;
+        }
+        // (the buffer last flipped to: the other one is where the next frame is drawn)
+        let shown = self.flip.as_ref().map_or(0, |f| f.hidden.get() ^ 1);
+        let front = va(if shown == 0 { FRONT_VA } else { FRONT2_VA });
+        let out = va(SNAP_VA) as *mut u32;
+        for cy in 0..SNAP_H {
+            let row = front + (4 * cy + 2) * self.stride;
+            disp_flush(row, W * 4);
+            for cx in 0..SNAP_W {
+                // SAFETY: the row is inside the scanned-out buffer (`4 * cy + 2 < H`, `4 * cx + 1 < W`, 4 bytes a pixel), and the snapshot memory holds SNAP_W * SNAP_H words (checked in `init`).
+                unsafe { write_volatile(out.add(cy * SNAP_W + cx), read_volatile((row + (4 * cx + 1) * 4) as *const u32) & 0x00FF_FFFF) };
+            }
+        }
+        // (the other task reads this memory through its own cache: what was written goes out to memory first)
+        metallium_driver_rt::dma::clean(out as usize, SNAP_W * SNAP_H * 4);
+        true
     }
 
     /// The picture's source changed (another tty came to the front): both buffers must be given all of it.
@@ -269,7 +310,7 @@ fn init() -> Result<Panel, &'static str> {
     if s2 != 0 || s4 != 0 || (front_pages as usize) * 4096 < stride * H || (back_pages as usize) * 4096 < W * H * 4 {
         return Err("a buffer is too small");
     }
-    let mut p = Panel { stride, bpp, ctl: ctl * 0x200, flush, buffers: 1, active: 0, back: false, shown0: 0, generation: (ticks() << 8 | 1) & 0x7FFF_FFFF | 1, flip: None, copies: Cell::new((0, 0)) };
+    let mut p = Panel { stride, bpp, ctl: ctl * 0x200, flush, buffers: 1, active: 0, back: false, shown0: 0, generation: (ticks() << 8 | 1) & 0x7FFF_FFFF | 1, flip: None, snap: false, copies: Cell::new((0, 0)) };
     // the second scanned-out buffer and the pipe's registers, where the kernel found a place for them (a build without `FAJITA_NOFLIP`)
     let (pa1, pa2, all) = (cmd32(INFO_FLIP + 8) as u64, cmd32(INFO_FLIP + 4) as u64, cmd32(INFO_FLIP));
     if pa2 != 0 && pa1 != 0 && option_env!("FAJITA_NOFLIP").is_none() && mem_map(26, PIPE_VA, true) == 0 && mem_map(27, FRONT2_VA, true) == 0 {
@@ -288,6 +329,15 @@ fn init() -> Result<Panel, &'static str> {
     if mem_map(BACK_SLOT, BACK_VA, true) == 0 {
         let (s, _, pages, _) = cap_info(BACK_SLOT);
         p.back = s == 0 && (pages as usize) * 4096 >= W * H * 4;
+    }
+    // the snapshot of the screen for the window service's capture, where the kernel made the memory for it
+    let mapped = mem_map(28, SNAP_VA, true);
+    let (s, _, pages, _) = cap_info(28);
+    if mapped == 0 {
+        p.snap = s == 0 && (pages as usize) * 4096 >= SNAP_W * SNAP_H * 4;
+    }
+    if !p.snap {
+        println!("[gpu] no snapshot memory (map {mapped}, capability status {s}, {pages} pages): the window service's capture reads the screen itself");
     }
     // from here on the screen is this driver's: the kernel stops drawing its log on it
     // SAFETY: the first word of the command page mapped above.
@@ -3109,8 +3159,13 @@ pub fn gpu_driver() -> ! {
                 }
                 if n == 0 {
                     reply([0, 0, 0]);
-                } else if fence_signal(fence, n) < 0 {
-                    fence = 0; // (the fence is gone, or was never ours to raise: from now on presents are answered when done)
+                } else {
+                    if buffer == p.active {
+                        p.settle();
+                    }
+                    if fence_signal(fence, n) < 0 {
+                        fence = 0; // (the fence is gone, or was never ours to raise: from now on presents are answered when done)
+                    }
                 }
             }
             GPU_FLIP => {
@@ -3157,8 +3212,13 @@ pub fn gpu_driver() -> ! {
                 p.shown0 = src;
                 if n == 0 {
                     reply([0, 0, 0]);
-                } else if fence_signal(fence, n) < 0 {
-                    fence = 0;
+                } else {
+                    if p.active == 0 {
+                        p.settle();
+                    }
+                    if fence_signal(fence, n) < 0 {
+                        fence = 0;
+                    }
                 }
             }
             GPU_FENCE => {
@@ -3203,6 +3263,16 @@ pub fn gpu_driver() -> ! {
             GPU_BLEND_FILL | GPU_BLIT | GPU_TRIANGLE => {
                 let r = draw_3d(g3d.as_mut(), op, buffer, bound.iter().any(|b| b.0 as u64 == m.sender), m.w);
                 reply([r, 0, 0]);
+            }
+            GPU_SNAPSHOT => {
+                let role = sysinfo_at(3, m.sender)[5];
+                if role != 13 && role != 22 {
+                    reply([2, 0, 0]);
+                } else if p.snapshot() {
+                    reply([0, SNAP_W as u64 | (SNAP_H as u64) << 32, 0]);
+                } else {
+                    reply([1, 0, 0]);
+                }
             }
             GPU_BACKLIGHT => {
                 // only the desktop's screen task (role 13) sets the brightness

@@ -1074,6 +1074,11 @@ pub const OBJ_AUDIO_RING: u16 = PLATFORM_EXT_FIRST + 15;
 pub const AUDIO_RING_PAGES: usize = 65;
 static AUDIO_UP: AtomicBool = AtomicBool::new(false);
 static FLIP_UP: AtomicBool = AtomicBool::new(false);
+/// The screen snapshot for the window service's capture (`GPU_SNAPSHOT`): a quarter of the screen each way, 32 bits a pixel, in cached memory. The display driver (role 12) fills it from
+/// the scanned-out buffer, which it maps cached (slot 28); the window service (role 13) reads it (slot 20), where the CPU's reads of the write-combining buffers are far too slow.
+pub const OBJ_SNAPSHOT: u16 = PLATFORM_EXT_FIRST + 80;
+pub const SNAPSHOT_PAGES: usize = 155;
+static SNAP_UP: AtomicBool = AtomicBool::new(false);
 /// The two scanned-out buffers as one region (physical address, bytes), for the GPU to copy into (`gpu3d`); 0 when there is only one.
 static FRONTS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 pub const GPU3D_INFO: usize = 0x140;
@@ -1095,6 +1100,12 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
     if role == 12 {
         grant(18, Kind::Memory, OBJ_DSI, R_MAP | R_WRITE | R_INFO);
         grant(19, Kind::Memory, OBJ_DSI_PKT, R_MAP | R_WRITE | R_INFO);
+    }
+    if role == 12 && SNAP_UP.load(Relaxed) {
+        grant(28, Kind::Memory, OBJ_SNAPSHOT, R_MAP | R_WRITE | R_INFO);
+    }
+    if role == 13 && SNAP_UP.load(Relaxed) {
+        grant(20, Kind::Memory, OBJ_SNAPSHOT, R_MAP | R_WRITE | R_INFO); // (mapped writable only so that the CPU's cache lines of it can be dropped before a read; it never writes)
     }
     if role == 12 && FLIP_UP.load(Relaxed) {
         grant(26, Kind::Memory, OBJ_MDP_PIPE, R_MAP | R_WRITE | R_INFO);
@@ -1627,6 +1638,15 @@ fn display() {
     }
     set(OBJ_GPU_QUEUE, ObjKind::Dma, s.pa, front_pages, 0); // the splash buffer the panel is fed from: mapped cached (normal memory), the driver cleans what it writes
     set(OBJ_GPU_CMD, ObjKind::Dma, cmd, 1, 0);
+    if let Some(snap) = mem::alloc_contig(SNAPSHOT_PAGES, mem::OWNER_KERNEL) {
+        crate::cache::clean(snap, SNAPSHOT_PAGES * mem::PAGE);
+        crate::cache::invalidate(snap, SNAPSHOT_PAGES * mem::PAGE);
+        set(OBJ_SNAPSHOT, ObjKind::Dma, snap, SNAPSHOT_PAGES, 0);
+        SNAP_UP.store(true, Relaxed);
+        kprintln!("[dev] screen snapshot memory at {snap:#x}, {SNAPSHOT_PAGES} pages");
+    } else {
+        kprintln!("[dev] no memory for the screen snapshot");
+    }
     // what the console draws into, and the window service's first buffer: write-combining for programs (the GPU draws into it and reads it; cached, every draw had to
     // clean and drop the CPU's caches over its area first and after, most of its time). The kernel's console writes it through the direct map and cleans what it writes.
     crate::cache::clean(back, back_pages * mem::PAGE);
