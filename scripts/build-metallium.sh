@@ -242,7 +242,8 @@ if [ -n "${DESKTOP:-}" ]; then
     DDIR="$(cd "$DESKTOP" && pwd)"
     # a phone has no mouse: the shell keeps its pointer for routing touches but does not draw the arrow (FAJITA_SHOW_POINTER=1 draws it)
     [ "${FAJITA_SHOW_POINTER:-0}" = 1 ] || export ECLIPSE_HIDE_POINTER=1
-    ( cd "$GENERAL" && make desktop-lib desktop-programs DESKTOP="$DDIR" )
+    # (the Rust-std self-test app (stdapp, 543 KB) stays out of the phone's image: the system partition is 6 MiB and the Net test app (HTTPS) needed the room; FAJITA_STD_APPS="stdapp" puts it back, where the image still fits)
+    ( cd "$GENERAL" && make desktop-lib desktop-programs DESKTOP="$DDIR" STD_APPS="${FAJITA_STD_APPS:-}" )
     DOUT="$DDIR/target-metallium-os/aarch64-unknown-none-softfloat/release"
     DESKTOP_FLAGS="--cfg desktop --extern metallium_desktop_boot=$DOUT/libmetallium_desktop_boot.rlib"
     for d in "$DOUT/deps" "$DOUT"/build/*/*/out; do [ -d "$d" ] && DESKTOP_FLAGS="$DESKTOP_FLAGS -L dependency=$d"; done
