@@ -6,6 +6,7 @@
 HERE="$(cd "$(dirname "$0")" && pwd)"
 M="${RVP:-$HOME/Downloads/rvp/firmware}/modem"
 LOG="${1:-/tmp/phone-flash.txt}"
+rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/metallium-push"  # (the phone is back to the image's own packages: scripts/phone-push.sh forgets what it pushed)
 "$HERE/phone-run.sh" 40 "$LOG" >/dev/null || exit 1
 grep -a 'modemd\] load: waiting for the host' "$LOG" >/dev/null || { echo "no modem load wanted by this image (or it is not up yet): see $LOG"; exit 0; }
 python3 -I "$HERE/usb-load.py" "$M" > "$LOG.modem" 2>&1

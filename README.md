@@ -136,7 +136,7 @@ that hangs can be read where it stopped, and it needs no watchdog, crash dump mo
   through the way Linux's Qualcomm SMMU driver does when the firmware turns a bypass entry into a fault: the stream goes to the last context bank, with its translation off.
 - ModemManager may open the new serial port first and take part of the log: a udev rule `ENV{ID_MM_DEVICE_IGNORE}="1"` for 1209:0001 stops that.
 - The device uses the open test pair 1209:0001 (pid.codes); a released system needs its own VID:PID.
-- **Updating programs without a new boot** (`FAJITA_USB_PUSH=1`, debug: never share such a build): `scripts/phone-push.sh home systemui` builds the desktop's programs (`DESKTOP`, default
+- **Updating programs without a new boot** (`FAJITA_USB_PUSH=1`, debug: never share such a build): `scripts/phone-push.sh` (no ID: whatever changed since the last push; `all`; or named programs such as `start systemui`) builds the desktop's programs (`DESKTOP`, default
   `../Metallium-window-service`), makes each named program's package signed with the general tree's dev key (the image must come from the same checkout) and sends it (`scripts/usb-push.py`,
   the `load` command). The conductor (slot 31: the staging buffer, read-only) writes it into the logged-in session's `/data/programs` with a `.dev` note, and the program manager stops the
   program and starts it from the new package; a push takes a few seconds. The pushed copy lasts until the next boot or login: the manager then drops it and the image's own package is back.

@@ -3,7 +3,11 @@
 # Update programs on the running phone over USB, without a new boot: build the desktop's programs (home, systemui, lockscreen, ...), make each named one's signed package
 # and push it (scripts/usb-push.py). The phone must run a build with FAJITA_USB_PUSH=1 (a debugging build: never share it) and have somebody logged in.
 #
-#   scripts/phone-push.sh [--no-build] ID...        e.g. scripts/phone-push.sh home systemui
+#   scripts/phone-push.sh [--no-build] [ID... | all]   e.g. scripts/phone-push.sh start systemui
+#
+# With no ID: every program whose package changed since the last push (a flash forgets what was pushed, as the phone is back to the image's own packages). `all`: every program.
+# A change to the toolkit (crates/metallium-window/src/ui.rs, keyboard.rs, ...) is in every app: just run the script with no ID. What a push cannot reach: the window service
+# itself (compositor, lock screen, login), the drivers and the kernel are in the boot image, so those still take a new image (scripts/gui-image.sh and scripts/phone-flash.sh).
 #
 # DESKTOP (default ../Metallium-window-service) is the desktop checkout, as for build-metallium.sh; METALLIUM_OS the general tree (default ../Metallium-kernel), whose dev key
 # signs the packages: the image must have been built from the same checkout (it trusts that key). FP_DESKTOP_PROGRAMS as for the image.
@@ -15,18 +19,29 @@ GENERAL="$(cd "${METALLIUM_OS:-$HERE/../Metallium-kernel}" && pwd)"
 DDIR="$(cd "${DESKTOP:-$HERE/../Metallium-window-service}" && pwd)"
 build=1
 if [ "${1:-}" = --no-build ]; then build=0; shift; fi
-[ $# -gt 0 ] || { sed -n '3,12p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 if pgrep -x qemu-system-aar >/dev/null; then echo "QEMU is running: not building now" >&2; exit 1; fi
 PKG="$DDIR/target-metallium-os/pkg"
 OUT="$(mktemp -d)"
+SEEN="${XDG_CACHE_HOME:-$HOME/.cache}/metallium-push"
+mkdir -p "$SEEN"
 trap 'rm -rf "$OUT"' EXIT
 if [ $build = 1 ]; then
     ( cd "$GENERAL" && make desktop-programs DESKTOP="$DDIR" FP_DESKTOP_PROGRAMS="${FP_DESKTOP_PROGRAMS:-}" ) > "$OUT/build.log" 2>&1 || { tail -30 "$OUT/build.log"; echo "the build failed" >&2; exit 1; }
 fi
 rc=0
+only_changed=0
+if [ $# -eq 0 ] || [ "${1:-}" = all ]; then
+    [ $# -eq 0 ] && only_changed=1
+    set --
+    for m in "$PKG"/packages/*.manifest; do set -- "$@" "$(basename "$m" .manifest)"; done
+fi
+pushed=0
 for id in "$@"; do
     [ -f "$PKG/packages/$id.manifest" ] || { echo "$id: no such program in $PKG/packages" >&2; rc=1; continue; }
     METALLIUM_EXTRA_PACKAGES="$PKG" python3 "$GENERAL/tools/mkmap.py" "$id" "$OUT/$id.map"
-    python3 "$HERE/scripts/usb-push.py" "$id" "$OUT/$id.map" || rc=1
+    sum="$(sha256sum "$OUT/$id.map" | cut -d' ' -f1)"
+    if [ $only_changed = 1 ] && [ "$(cat "$SEEN/$id" 2>/dev/null)" = "$sum" ]; then continue; fi
+    if python3 "$HERE/scripts/usb-push.py" "$id" "$OUT/$id.map"; then echo "$sum" > "$SEEN/$id"; pushed=$((pushed + 1)); else rc=1; rm -f "$SEEN/$id"; fi
 done
+[ $only_changed = 1 ] && [ $pushed = 0 ] && echo "nothing changed since the last push"
 exit $rc
