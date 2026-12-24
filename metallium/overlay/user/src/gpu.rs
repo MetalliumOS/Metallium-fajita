@@ -186,9 +186,19 @@ impl Panel {
         let shown = self.flip.as_ref().map_or(0, |f| f.hidden.get() ^ 1);
         let front = va(if shown == 0 { FRONT_VA } else { FRONT2_VA });
         let out = va(SNAP_VA) as *mut u32;
+        // (the lines of a sampled row are dropped from the cache and fetched ahead: the next row's while this one is read, so the memory serves many reads at once, not one 250 ns read after another)
+        let prepare = |cy: usize| {
+            if cy < SNAP_H {
+                let row = front + (4 * cy + 2) * self.stride;
+                disp_flush(row, W * 4);
+                prefetch_lines(row, W * 4);
+            }
+        };
+        prepare(0);
+        prepare(1);
         for cy in 0..SNAP_H {
+            prepare(cy + 2);
             let row = front + (4 * cy + 2) * self.stride;
-            disp_flush(row, W * 4);
             for cx in 0..SNAP_W {
                 // SAFETY: the row is inside the scanned-out buffer (`4 * cy + 2 < H`, `4 * cx + 1 < W`, 4 bytes a pixel), and the snapshot memory holds SNAP_W * SNAP_H words (checked in `init`).
                 unsafe { write_volatile(out.add(cy * SNAP_W + cx), read_volatile((row + (4 * cx + 1) * 4) as *const u32) & 0x00FF_FFFF) };
@@ -421,6 +431,21 @@ fn write_combining(a: usize) -> bool {
 }
 
 /// `dma::flush` for display memory: nothing for the write-combining buffers.
+/// Ask the core to fetch the cache lines of `a..a + len` (`PRFM`: legal at EL0, never faults); nothing off the phone.
+fn prefetch_lines(a: usize, len: usize) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut p = a & !63;
+        while p < a + len {
+            // SAFETY: a prefetch hint changes no state and cannot fault, whatever the address.
+            unsafe { core::arch::asm!("prfm pldl1keep, [{}]", in(reg) p, options(nostack, readonly, preserves_flags)) };
+            p += 64;
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = (a, len);
+}
+
 fn disp_flush(a: usize, len: usize) {
     if !write_combining(a) {
         metallium_driver_rt::dma::flush(a, len);
