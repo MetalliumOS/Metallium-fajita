@@ -57,7 +57,7 @@ pub fn blk_driver() -> ! {
     let ram_sectors = pages * 8;
     // `FAJITA_UFS=1`: the data partition (from `LFS_BASE` on) lives on the phone's flash (`ufsd::open_region`); the system partition stays on the RAM disk. If the flash cannot be used the whole
     // disk stays in RAM, as without the flag.
-    const LFS_BASE: u64 = 13312;
+    const LFS_BASE: u64 = 17408;
     let flash_open = if option_env!("FAJITA_UFS").is_some() && ram_sectors > LFS_BASE { crate::ufsd::open_region(8) } else { None };
     // `FAJITA_RAM_DATA=1` (tests of a first boot): the flash is open (the boot loader request, the radio partitions) but the data partition is the RAM disk's, blank:
     // the phone's own is neither read nor written

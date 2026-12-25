@@ -104,3 +104,19 @@ pub fn volume_down() -> Option<bool> {
 pub fn volume_up() -> Option<bool> {
     key_down(6)
 }
+
+/// The PM8998's real-time clock (peripheral 0x60, the `qcom,pm8941-rtc` register set of Linux `drivers/rtc/rtc-pm8xxx.c`): `(seconds, enabled)`. CTRL (0x6046) bit 7 = the counter
+/// runs; READ (0x6048..0x604B) is the 32-bit count, least significant byte first (reading that one latches the others). Read twice, and only a pair that agrees counts (a carry between
+/// the bytes would give a wild value). Read only, like everything in this file.
+pub fn rtc_seconds() -> Option<(u32, bool)> {
+    let enabled = read(0, 0x6046)? & 0x80 != 0;
+    let once = || -> Option<u32> {
+        let b0 = read(0, 0x6048)? as u32;
+        let (b1, b2, b3) = (read(0, 0x6049)? as u32, read(0, 0x604A)? as u32, read(0, 0x604B)? as u32);
+        Some(b0 | b1 << 8 | b2 << 16 | b3 << 24)
+    };
+    let (a, b) = (once()?, once()?);
+    // (a second can pass between the two: one apart is the same time)
+    (b.wrapping_sub(a) <= 1).then_some((b, enabled))
+}
+

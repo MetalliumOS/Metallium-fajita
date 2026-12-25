@@ -316,6 +316,17 @@ static INTERACTIVE: AtomicBool = AtomicBool::new(option_env!("FAJITA_SELFTEST").
 pub fn init_flags() {
     let (down, up) = (spmi::volume_down(), spmi::volume_up());
     kprintln!("[fajita] PMIC arbiter version {:#x}; volume keys: down {down:?}, up {up:?}", spmi::version());
+    // the PMIC's real-time clock: the wall clock until the network sets it (it is only believed when it is a plausible date, 2026 to 2100)
+    match spmi::rtc_seconds() {
+        Some((s, on)) => {
+            let ok = on && (1_767_225_600..4_102_444_800).contains(&(s as u64));
+            kprintln!("[fajita] PMIC RTC: {s} s since 1970, counter {}, {}", if on { "running" } else { "stopped" }, if ok { "used as the wall clock" } else { "not plausible: ignored" });
+            if ok && crate::timer::wall_ns().is_none() {
+                crate::timer::set_wall(s as u64 * 1_000_000_000);
+            }
+        }
+        None => kprintln!("[fajita] PMIC RTC: could not be read"),
+    }
     if down == Some(true) {
         kprintln!("[fajita] volume-down held: running the self-test suite instead of the console");
         INTERACTIVE.store(false, Relaxed);
