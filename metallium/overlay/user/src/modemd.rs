@@ -2158,6 +2158,21 @@ fn wlan_wmi(
             ok
         }};
     }
+    // The same, for taking a link down: without a credit the command is left out (and said so) instead of ending the whole Wi-Fi task, which left Settings' buttons dead and, a moment
+    // later, the modem fatal (2026-12-25: Disconnect on a joined network).
+    macro_rules! wmi_soft {
+        ($msg:expr, $what:expr) => {{
+            if hd.credits == 0 {
+                pump!(1000, |h: &Heard| h.credits > 0);
+            }
+            if hd.credits == 0 {
+                println!("[modemd] wlan: no WMI credit for {}: left out", $what);
+                false
+            } else {
+                wmi_send!($msg, $what)
+            }
+        }};
+    }
     let _ = &mut hd.credits;
     // SERVICE_READY came right after setup complete
     pump!(2000, |h: &Heard| h.svc.is_some());
@@ -2428,18 +2443,25 @@ fn wlan_wmi(
     macro_rules! teardown {
         ($bssid:expr, $up:expr, $peer:expr, $started:expr) => {{
             let b: [u8; 6] = $bssid;
-            if $up {
-                let n = wmi::vdev_down(&mut msg, 0).ok_or("VDEV_DOWN")?;
-                wmi_send!(&msg[..n], "VDEV_DOWN");
-            }
+            // (the peer goes first: the WLAN firmware asserts in _wlan_vdev_down (wlan_vdev.c:3448) when the vdev is taken down with its access point peer still there, 2026-12-25)
             if $peer {
                 let n = wmi::peer_delete(&mut msg, 0, &b).ok_or("PEER_DELETE")?;
-                wmi_send!(&msg[..n], "PEER_DELETE");
+                if wmi_soft!(&msg[..n], "PEER_DELETE") {
+                    // (the chip answers with a PEER_UNMAP on the data endpoint; the vdev is stopped only after it, as Linux's ath10k waits for the peer to be gone)
+                    pump!(1000, |h: &Heard| h.htt.iter().any(|m| htt::peer_unmap(m).is_some()));
+                    let gone = hd.htt.iter().any(|m| htt::peer_unmap(m).is_some());
+                    println!("[modemd] wlan: peer delete: {}", if gone { "unmapped" } else { "no unmap seen within 1 s" });
+                }
+            }
+            if $up {
+                let n = wmi::vdev_down(&mut msg, 0).ok_or("VDEV_DOWN")?;
+                wmi_soft!(&msg[..n], "VDEV_DOWN");
             }
             if $started {
                 let n = wmi::vdev_stop(&mut msg, 0).ok_or("VDEV_STOP")?;
-                wmi_send!(&msg[..n], "VDEV_STOP");
-                let _ = wait_ev!(wmi::ev::VDEV_STOPPED, 1000);
+                if wmi_soft!(&msg[..n], "VDEV_STOP") {
+                    let _ = wait_ev!(wmi::ev::VDEV_STOPPED, 1000);
+                }
             }
             let _ = htt_drain!();
             hd.mgmt.clear();
@@ -2506,6 +2528,7 @@ fn wlan_wmi(
         hd.evs.retain(|e| e.0 == wmi::ev::PEER_STA_KICKOUT && link.is_some());
         let Some(mut c) = pages.take() else { continue };
         st.done = c.seq;
+        println!("[modemd] wifi: command {} ({:?}) taken, radio {}", c.seq, c.op, if radio_on { "on" } else { "off" });
         if !radio_on && matches!(c.op, wp::Op::Scan | wp::Op::Connect) {
             c.op = wp::Op::None;
         }
