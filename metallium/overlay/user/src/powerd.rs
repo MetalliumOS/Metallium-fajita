@@ -53,6 +53,9 @@ pub const OP_WLAN_POWER: u64 = 9;
 pub const OP_CAMERA_RAIL: u64 = 10;
 /// CPU speed: argument 1 raises both clusters to their fastest all-core state, 0 returns them to the state the boot loader left (little 1612.8 MHz, big 825.6 MHz). Camera service only, for now.
 pub const OP_CPU_PERF: u64 = 11;
+/// The microphone codec's power (arg 1 on, 0 off; only the audio service, role 20): the WCD9340's 1.8 V supply (RPMh `smpa4`, PM8998 S4) and its 9.6 MHz master clock (the RPMh
+/// clock `lnbclka2`, Linux `RPMH_LN_BB_CLK2`; a VRM clock: enable at its address + 4). The reset pin (GPIO 64) is the audio service's own.
+pub const OP_CODEC_POWER: u64 = 12;
 pub const ENGINE_AMP: u64 = 4;
 pub const ENGINE_GAUGE: u64 = 10;
 pub const ENGINE_TOUCH: u64 = 12;
@@ -572,6 +575,7 @@ fn allowed(role: u64, op: u64, arg: u64) -> bool {
         (ROLE_MODEM, OP_WLAN_POWER) => arg <= 1,
         (ROLE_CAMERA, OP_CAMERA_RAIL) => arg <= 3,
         (ROLE_CAMERA, OP_CPU_PERF) => arg <= 1,
+        (ROLE_AUDIO, OP_CODEC_POWER) => arg <= 1,
         (ROLE_INPUT, OP_PMIC_WRITE) => arg >> 8 == PPID_HAPTICS as u64,
         (ROLE_GPU, OP_LEVELS) => matches!(arg & 0xFF, LIST_GFX | LIST_CX | LIST_MX | LIST_GMXC),
         (ROLE_INPUT, OP_PIN_GROUP) => matches!(arg, GROUP_GAUGE_I2C | GROUP_TOUCH_I2C | GROUP_TOUCH_IRQ),
@@ -647,6 +651,28 @@ impl Windows {
             r?;
         }
         Ok(())
+    }
+
+    /// The microphone codec's supply and master clock (see `OP_CODEC_POWER`). A resource missing from the command database lists the ones that start alike and fails.
+    fn codec_power(&self, on: bool) -> Result<(), u64> {
+        let (Some(s4), Some(clk)) = (self.address(b"smpa4"), self.address(b"lnbclka2")) else {
+            println!("[powerd] codec: \"smpa4\" or \"lnbclka2\" is not in the command database; the names near them:");
+            self.list(b"smpa");
+            self.list(b"ln");
+            return Err(2);
+        };
+        if on {
+            self.rpmh_write(&[(s4, 1800), (s4 + 4, 1)])?;
+            let r = self.rpmh_write(&[(clk + 4, 1)]);
+            println!("[powerd] codec: S4 at {s4:#x} 1800 mV on, master clock at {clk:#x} on: {r:?}");
+            r?;
+            sleep_us(5_000);
+            Ok(())
+        } else {
+            let r = self.rpmh_write(&[(clk + 4, 0)]);
+            println!("[powerd] codec: master clock vote off: {r:?}");
+            r
+        }
     }
 
     fn camera_rail(&self, on: bool) -> Result<(), u64> {
@@ -776,7 +802,7 @@ pub fn powerd() -> ! {
             continue;
         }
         let role = sysinfo_at(3, m.sender)[5];
-        let r = if !matches!(m.w[0], OP_ENGINE_CLOCK | OP_PIN_GROUP | OP_SUPPLY | OP_GPU_POWER | OP_LEVELS | OP_PMIC_WRITE | OP_MODEM_POWER | OP_IPA_CLOCK | OP_WLAN_POWER | OP_CAMERA_RAIL | OP_CPU_PERF) {
+        let r = if !matches!(m.w[0], OP_ENGINE_CLOCK | OP_PIN_GROUP | OP_SUPPLY | OP_GPU_POWER | OP_LEVELS | OP_PMIC_WRITE | OP_MODEM_POWER | OP_IPA_CLOCK | OP_WLAN_POWER | OP_CAMERA_RAIL | OP_CPU_PERF | OP_CODEC_POWER) {
             Err(3)
         } else if !allowed(role, m.w[0], m.w[1]) {
             Err(1)
@@ -802,6 +828,8 @@ pub fn powerd() -> ! {
             w.wlan_power(m.w[1] == 1).map(|()| 0)
         } else if m.w[0] == OP_CAMERA_RAIL {
             if m.w[1] >= 2 { w.camera_phy_rails(m.w[1] == 2) } else { w.camera_rail(m.w[1] == 1) }.map(|()| 0)
+        } else if m.w[0] == OP_CODEC_POWER {
+            w.codec_power(m.w[1] == 1).map(|()| 0)
         } else if m.w[0] == OP_CPU_PERF {
             cpu_perf(cpu, m.w[1] == 1).map(|()| 0)
         } else if m.w[0] == OP_GPU_POWER {

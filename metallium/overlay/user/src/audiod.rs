@@ -10,6 +10,7 @@
 //! The DSP can only read memory it is allowed to through its own SMMU, which nobody has set up: the sample buffers live in an item of the shared-memory partition.
 mod amp;
 mod mem;
+mod mic;
 mod tfa9894;
 
 use crate::audio::*;
@@ -17,8 +18,8 @@ use crate::*;
 use core::ptr::read_volatile;
 use metallium_driver_rt::{svc, Msg, CAP_GRANT, CAP_REVOKE, MEM_MAP};
 use core::sync::atomic::{fence, Ordering};
-use mem::{write_bytes, zero};
-use metallium_qcom::{alloc_item, open_session, q6, smp2p_handshake, Session};
+use mem::{read_bytes, write_bytes, zero};
+use metallium_qcom::{alloc_item, open_session_with, q6, smp2p_handshake, Session};
 
 const SVC_EP: u64 = 0;
 const SVC_SE: u64 = 1;
@@ -188,7 +189,8 @@ fn bring_up() -> Result<Session, &'static str> {
     }
     println!("[audio] DSP released");
     smp2p_handshake()?;
-    let mut s = open_session()?;
+    // (the DSP's QRTR channel is carried too: the microphone's SLIMbus service is one of the services behind it, see `mic.rs`)
+    let mut s = open_session_with("IPCRTR")?;
     // the core service answers: the DSP's audio services are up
     println!("[audio] DSP core state {:x?}", q6::core_ready(&mut s)?);
     Ok(s)
@@ -207,6 +209,16 @@ const OP_CLOSE: u64 = 3;
 const OP_VOLUME: u64 = 4;
 const OP_MASTER: u64 = 5;
 const OP_MASTER_GET: u64 = 6;
+/// Recording (one recorder at a time): OPEN gives the program a read-only ring of 16-bit mono samples at 48 kHz (page 0 a control block, then `REC_PAGES` pages of samples); CLOSE ends it;
+/// STATE says whether the microphone is on (the indicator in SystemUI asks).
+const OP_REC_OPEN: u64 = 7;
+const OP_REC_CLOSE: u64 = 8;
+const OP_REC_STATE: u64 = 9;
+const REC_PAGES: usize = 16;
+const REC_SAMPLES: u32 = (REC_PAGES * 2048) as u32;
+/// The recording ring's control block (u32 words): the write index (in samples, never reduced), whether the microphone still runs (0 after the service stopped it).
+const RC_WRITE: usize = 0;
+const RC_RUNNING: usize = 1;
 /// A stream's ring: a control page and this many pages of frames (as the SDK's `RING_FRAMES`).
 const STREAM_PAGES: usize = 32;
 const STREAM_FRAMES: u32 = (STREAM_PAGES * 1024) as u32;
@@ -220,6 +232,8 @@ const SHELL: u64 = u64::MAX;
 const BUSY: u64 = 1;
 const FAILED: u64 = 2;
 const NOT_YOURS: u64 = 3;
+/// Replies for recording: the microphone does not work here or stopped.
+const NO_MIC: u64 = 4;
 /// The master volume at start, in percent.
 const MASTER_START: u32 = 60;
 /// Frames mixed at a time.
@@ -235,10 +249,20 @@ struct Stream {
     vol: u32,
 }
 
+/// The recorder: its ring (the service's mapping and slot) and the task that holds it.
+struct Rec {
+    ring: usize,
+    slot: u64,
+    client: u64,
+    polls: u32,
+}
+
 struct Hub {
     s: [Option<Stream>; 1 + MAX_STREAMS],
     master: u32,
     playing: bool,
+    rec: Option<Rec>,
+    mic: mic::Mic,
 }
 
 fn frame_ptr(st: &Stream, idx: u32) -> *mut u32 {
@@ -288,6 +312,72 @@ impl Hub {
         }
     }
 
+    /// Start recording for `client`: the ring, then the microphone (the first time this takes a few seconds: the bus and the codec come up).
+    #[inline(never)]
+    fn rec_open(&mut self, client: u64, s: Option<&mut Session>) -> [u64; 3] {
+        if self.rec.is_some() || self.playing {
+            return [BUSY, 0, 0];
+        }
+        let Some(s) = s else { return [NO_MIC, 0, 0] };
+        // the microphone first (it takes seconds the first time), then the ring made, mapped and granted in one go as a stream's is
+        if let Err(e) = self.mic.start(s) {
+            println!("[mic] not available: {e}");
+            return [NO_MIC, 0, 0];
+        }
+        let slot = svc(SHM_CREATE, REC_PAGES as u64 + 1, 0, 0, 0, 0)[0] as i64;
+        if slot < 0 {
+            self.mic.stop(s);
+            return [FAILED, 0, 0];
+        }
+        let slot = slot as u64;
+        let at = svc(MEM_MAP, slot, 0, 1, 0, 0)[0] as i64;
+        let given = if at > 0 { svc(CAP_GRANT, slot, client, R_MAP_WRITE, 0, 0)[0] as i64 } else { -1 };
+        if given < 0 {
+            self.mic.stop(s);
+            svc(CAP_REVOKE, slot, 1, 0, 0, 0);
+            return [FAILED, 0, 0];
+        }
+        let ring = at as usize;
+        cset(ring, RC_WRITE, 0);
+        cset(ring, RC_RUNNING, 1);
+        println!("[mic] ring: slot {slot}, mapped at {ring:#x}, granted to task {client} as slot {given}");
+        self.rec = Some(Rec { ring, slot, client, polls: 0 });
+        [0, given as u64, 0]
+    }
+
+    #[inline(never)]
+    fn rec_close(&mut self, s: Option<&mut Session>) {
+        if let Some(r) = self.rec.take() {
+            cset(r.ring, RC_RUNNING, 0);
+            if let Some(s) = s {
+                self.mic.stop(s);
+            }
+            svc(CAP_REVOKE, r.slot, 1, 0, 0, 0);
+        }
+    }
+
+    /// While recording: move the samples the DSP has filled into the ring; end the recording when its program is gone or the stream stopped.
+    #[inline(never)]
+    fn rec_poll(&mut self, s: &mut Session) {
+        let Some(r) = self.rec.as_mut() else { return };
+        let (ring, mut w) = (r.ring, cget(r.ring, RC_WRITE));
+        let alive = self.mic.poll(s, &mut |samples: &[i16]| {
+            for &v in samples {
+                // SAFETY: the index is reduced modulo the ring's samples, so it stays inside its data pages (mapped in `rec_open`).
+                unsafe { core::ptr::write_volatile((ring + DATA_OFF + (w % REC_SAMPLES) as usize * 2) as *mut i16, v) };
+                w = w.wrapping_add(1);
+            }
+            fence(Ordering::SeqCst);
+            cset(ring, RC_WRITE, w);
+        });
+        r.polls += 1;
+        let gone = r.polls % 100 == 0 && !task_alive(r.client);
+        if !alive || gone {
+            println!("[mic] recording ends: {}", if gone { "its program is gone" } else { "the stream stopped" });
+            self.rec_close(Some(s));
+        }
+    }
+
     fn open(&mut self, client: u64) -> [u64; 3] {
         self.reap();
         let Some(i) = (1..self.s.len()).find(|&i| self.s[i].is_none()) else { return [BUSY, 0, 0] };
@@ -309,7 +399,7 @@ impl Hub {
     }
 
     /// Answer one message.
-    fn handle(&mut self, m: Msg) {
+    fn handle(&mut self, m: Msg, s: Option<&mut Session>) {
         let [op, a, b] = m.w;
         let mine = |hub: &Hub, i: u64| (1..hub.s.len() as u64).contains(&i) && hub.s[i as usize].as_ref().is_some_and(|st| st.client == m.sender);
         let r = match op {
@@ -333,6 +423,13 @@ impl Hub {
             }
             OP_MASTER => [NOT_YOURS, 0, 0],
             OP_MASTER_GET => [0, self.master as u64, 0],
+            OP_REC_OPEN => self.rec_open(m.sender, s),
+            OP_REC_CLOSE if self.rec.as_ref().is_some_and(|r| r.client == m.sender) => {
+                self.rec_close(s);
+                [0, 0, 0]
+            }
+            OP_REC_CLOSE => [NOT_YOURS, 0, 0],
+            OP_REC_STATE => [0, self.rec.is_some() as u64, 0],
             _ => [FAILED, 0, 0],
         };
         if m.is_call {
@@ -340,9 +437,9 @@ impl Hub {
         }
     }
 
-    fn serve_waiting(&mut self) {
+    fn serve_waiting(&mut self, mut s: Option<&mut Session>) {
         while let Some(m) = try_recv(SVC_EP) {
-            self.handle(m);
+            self.handle(m, s.as_deref_mut());
         }
     }
 }
@@ -398,7 +495,7 @@ fn play(s: &mut Session, hub: &mut Hub) {
         let mut out = [0i16; BLOCK_FRAMES * 2];
         let mut round = 0u32;
         'play: loop {
-            hub.serve_waiting();
+            hub.serve_waiting(None);
             round = round.wrapping_add(1);
             if round % 64 == 0 {
                 hub.reap();
@@ -490,7 +587,7 @@ pub fn audiod() -> ! {
     }
     mem::map(va(SMEM_VA), va(MAILBOX_VA), va(MUTEX_VA));
     let ring = va(RING_VA);
-    let mut hub = Hub { s: [const { None }; 1 + MAX_STREAMS], master: MASTER_START, playing: false };
+    let mut hub = Hub { s: [const { None }; 1 + MAX_STREAMS], master: MASTER_START, playing: false, rec: None, mic: mic::Mic::new() };
     hub.s[0] = Some(Stream { ring, frames: RING_FRAMES, client: SHELL, slot: 0, vol: 100 });
     // a restarted service must not trust what a crashed predecessor left
     cset(ring, C_STATE, 0);
@@ -514,31 +611,48 @@ pub fn audiod() -> ! {
     }
     let mut session: Option<Session> = None;
     let mut failed = false;
+    // brings the DSP up at the first sound or recording
+    let mut ensure = |session: &mut Option<Session>, failed: &mut bool| {
+        if session.is_none() && !*failed {
+            match power_up().and_then(|()| amp::init(va(SE_VA))).and_then(|()| bring_up()) {
+                Ok(s) => *session = Some(s),
+                Err(e) => {
+                    println!("[audio] not available: {e}");
+                    *failed = true;
+                }
+            }
+        }
+    };
     loop {
+        if hub.rec.is_some() {
+            // recording: the DSP's buffers are served every 10 ms (playback waits: both use the DSP's one reply queue)
+            if let Some(s) = session.as_mut() {
+                hub.rec_poll(s);
+                hub.serve_waiting(Some(s));
+            }
+            sleep_us(10_000);
+            continue;
+        }
         // idle: wait for a message (a kick, a stream opened or closed), unless data arrived while we were deciding to sleep
         if !hub.pending() {
             let m = recv(SVC_EP);
-            hub.handle(m);
-            hub.serve_waiting();
+            if m.w[0] == OP_REC_OPEN {
+                ensure(&mut session, &mut failed);
+            }
+            hub.handle(m, session.as_mut());
+            hub.serve_waiting(session.as_mut());
         }
-        if !hub.pending() {
+        if hub.rec.is_some() || !hub.pending() {
             continue;
         }
         if failed {
             hub.discard();
             continue;
         }
-        if session.is_none() {
-            let up = power_up().and_then(|()| amp::init(va(SE_VA))).and_then(|()| bring_up());
-            match up {
-                Ok(s) => session = Some(s),
-                Err(e) => {
-                    println!("[audio] not available: {e}");
-                    failed = true;
-                    hub.discard();
-                    continue;
-                }
-            }
+        ensure(&mut session, &mut failed);
+        if failed {
+            hub.discard();
+            continue;
         }
         if let Some(s) = session.as_mut() {
             play(s, &mut hub);

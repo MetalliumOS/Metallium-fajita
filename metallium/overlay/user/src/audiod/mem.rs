@@ -101,3 +101,22 @@ pub fn zero(pa: u64, len: u64) {
         i += 1;
     }
 }
+
+/// Copy `dst.len()` bytes from the physical address `pa` (device memory: four bytes at a time where aligned, else bytewise).
+pub fn read_bytes(pa: u64, dst: &mut [u8]) {
+    let src = low_ptr(pa);
+    let mut i = 0;
+    if src % 4 == 0 {
+        while i + 4 <= dst.len() {
+            // SAFETY: `low_ptr` checked that `pa` lies in a mapped window; the range is the caller's buffer inside the partition; aligned.
+            let v = unsafe { core::ptr::read_volatile((src + i) as *const u32) };
+            dst[i..i + 4].copy_from_slice(&v.to_le_bytes());
+            i += 4;
+        }
+    }
+    while i < dst.len() {
+        // SAFETY: as above, one byte.
+        dst[i] = unsafe { core::ptr::read_volatile((src + i) as *const u8) };
+        i += 1;
+    }
+}

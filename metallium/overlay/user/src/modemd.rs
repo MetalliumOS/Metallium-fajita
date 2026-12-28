@@ -2443,24 +2443,26 @@ fn wlan_wmi(
     macro_rules! teardown {
         ($bssid:expr, $up:expr, $peer:expr, $started:expr) => {{
             let b: [u8; 6] = $bssid;
-            // (the peer goes first: the WLAN firmware asserts in _wlan_vdev_down (wlan_vdev.c:3448) when the vdev is taken down with its access point peer still there, 2026-12-25)
-            if $peer {
-                let n = wmi::peer_delete(&mut msg, 0, &b).ok_or("PEER_DELETE")?;
-                if wmi_soft!(&msg[..n], "PEER_DELETE") {
-                    // (the chip answers with a PEER_UNMAP on the data endpoint; the vdev is stopped only after it, as Linux's ath10k waits for the peer to be gone)
-                    pump!(1000, |h: &Heard| h.htt.iter().any(|m| htt::peer_unmap(m).is_some()));
-                    let gone = hd.htt.iter().any(|m| htt::peer_unmap(m).is_some());
-                    println!("[modemd] wlan: peer delete: {}", if gone { "unmapped" } else { "no unmap seen within 1 s" });
-                }
-            }
-            if $up {
-                let n = wmi::vdev_down(&mut msg, 0).ok_or("VDEV_DOWN")?;
-                wmi_soft!(&msg[..n], "VDEV_DOWN");
-            }
-            if $started {
-                let n = wmi::vdev_stop(&mut msg, 0).ok_or("VDEV_STOP")?;
-                if wmi_soft!(&msg[..n], "VDEV_STOP") {
-                    let _ = wait_ev!(wmi::ev::VDEV_STOPPED, 1000);
+            // (the order is the firmware's rule, kept in `wmi::link_down_steps`: the peer first, then the vdev down, then stopped)
+            for step in wmi::link_down_steps($up, $peer, $started) {
+                let n = wmi::link_down_msg(step, &mut msg, 0, &b).ok_or("link down message")?;
+                match step {
+                    wmi::LinkStep::PeerDelete => {
+                        if wmi_soft!(&msg[..n], "PEER_DELETE") {
+                            // (the chip answers with a PEER_UNMAP on the data endpoint, as Linux's ath10k waits for: the vdev goes down only after it)
+                            pump!(1000, |h: &Heard| h.htt.iter().any(|m| htt::peer_unmap(m).is_some()));
+                            let gone = hd.htt.iter().any(|m| htt::peer_unmap(m).is_some());
+                            println!("[modemd] wlan: peer delete: {}", if gone { "unmapped" } else { "no unmap seen within 1 s" });
+                        }
+                    }
+                    wmi::LinkStep::VdevDown => {
+                        wmi_soft!(&msg[..n], "VDEV_DOWN");
+                    }
+                    wmi::LinkStep::VdevStop => {
+                        if wmi_soft!(&msg[..n], "VDEV_STOP") {
+                            let _ = wait_ev!(wmi::ev::VDEV_STOPPED, 1000);
+                        }
+                    }
                 }
             }
             let _ = htt_drain!();

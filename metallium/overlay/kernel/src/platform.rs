@@ -316,17 +316,6 @@ static INTERACTIVE: AtomicBool = AtomicBool::new(option_env!("FAJITA_SELFTEST").
 pub fn init_flags() {
     let (down, up) = (spmi::volume_down(), spmi::volume_up());
     kprintln!("[fajita] PMIC arbiter version {:#x}; volume keys: down {down:?}, up {up:?}", spmi::version());
-    // the PMIC's real-time clock: the wall clock until the network sets it (it is only believed when it is a plausible date, 2026 to 2100)
-    match spmi::rtc_seconds() {
-        Some((s, on)) => {
-            let ok = on && (1_767_225_600..4_102_444_800).contains(&(s as u64));
-            kprintln!("[fajita] PMIC RTC: {s} s since 1970, counter {}, {}", if on { "running" } else { "stopped" }, if ok { "used as the wall clock" } else { "not plausible: ignored" });
-            if ok && crate::timer::wall_ns().is_none() {
-                crate::timer::set_wall(s as u64 * 1_000_000_000);
-            }
-        }
-        None => kprintln!("[fajita] PMIC RTC: could not be read"),
-    }
     if down == Some(true) {
         kprintln!("[fajita] volume-down held: running the self-test suite instead of the console");
         INTERACTIVE.store(false, Relaxed);
@@ -455,6 +444,7 @@ static PAS_BUSY: AtomicBool = AtomicBool::new(false);
 pub fn coproc_start(role: u8, id: u64) -> i64 {
     let load = match (role, id) {
         (20, 1) => audio::coproc_start as fn(u64) -> i64,
+        (20, 2) => |_| slim_smmu_setup(),
         (25, 3) => audio::ipa_coproc_start,
         (25, 6) if option_env!("FAJITA_WLAN").is_some() => |_| wlan_smmu_setup(),
         (28, 7) if option_env!("FAJITA_CAMERA").is_some() => |_| camera_smmu_report(),
@@ -626,6 +616,18 @@ pub(crate) fn wlan_smmu_setup() -> i64 {
         Ok(()) => 0,
         Err(e) => {
             kprintln!("[wlan] SMMU: {e}");
+            crate::syscall::E_FULL
+        }
+    }
+}
+
+/// The SLIMbus message block's BAM stream (`iommus = <&apps_smmu 0x1806 0x0>` of the slim-ngd node) through the SMMU untranslated, as the WLAN's (`smmu_pass`): its descriptors and message
+/// buffers are then at their physical addresses. `COPROC_START` 2 from the audio service (always), before the first BAM pipe is started.
+pub(crate) fn slim_smmu_setup() -> i64 {
+    match smmu_pass("slim", &[0x1806]) {
+        Ok(()) => 0,
+        Err(e) => {
+            kprintln!("[slim] SMMU: {e}");
             crate::syscall::E_FULL
         }
     }
@@ -1083,6 +1085,14 @@ pub const OBJ_AUDIO_MAILBOX: u16 = PLATFORM_EXT_FIRST + 13;
 pub const OBJ_AUDIO_MUTEX: u16 = PLATFORM_EXT_FIRST + 14;
 pub const OBJ_AUDIO_RING: u16 = PLATFORM_EXT_FIRST + 15;
 pub const AUDIO_RING_PAGES: usize = 65;
+/// The SLIMbus (microphone path, `docs/mic-oneplus6t-wiring.md`): the bus's BAM (slot 8), the apps-side NGD block (slot 9) and one DMA page for the BAM's descriptors and message buffers (slot 10).
+pub const OBJ_AUDIO_SLIMBAM: u16 = PLATFORM_EXT_FIRST + 79;
+pub const OBJ_AUDIO_SLIMNGD: u16 = PLATFORM_EXT_FIRST + 81;
+pub const OBJ_AUDIO_SLIMDMA: u16 = PLATFORM_EXT_FIRST + 82;
+/// The microphone codec's reset pin: GPIO 64's pin registers (NORTH tile, `pinctrl-sdm845.c`), one page, audio slot 11.
+pub const OBJ_AUDIO_PIN64: u16 = PLATFORM_EXT_FIRST + 83;
+/// The message queues' memory, write-combined: the receive pipe's descriptor FIFO (32 KiB, as Linux gives a pipe), the transmit pipe's, and a page of message buffers.
+pub const SLIM_DMA_PAGES: usize = 17;
 static AUDIO_UP: AtomicBool = AtomicBool::new(false);
 static FLIP_UP: AtomicBool = AtomicBool::new(false);
 /// The screen snapshot for the window service's capture (`GPU_SNAPSHOT`): a quarter of the screen each way, 32 bits a pixel, in cached memory. The display driver (role 12) fills it from
@@ -1246,6 +1256,10 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
         grant(3, Kind::Memory, OBJ_AUDIO_MAILBOX, R_MAP | R_WRITE | R_INFO);
         grant(4, Kind::Memory, OBJ_AUDIO_MUTEX, R_MAP | R_WRITE | R_INFO);
         grant(5, Kind::Memory, OBJ_AUDIO_RING, R_MAP | R_WRITE | R_INFO);
+        grant(8, Kind::Memory, OBJ_AUDIO_SLIMBAM, R_MAP | R_WRITE | R_INFO);
+        grant(9, Kind::Memory, OBJ_AUDIO_SLIMNGD, R_MAP | R_WRITE | R_INFO);
+        grant(10, Kind::Memory, OBJ_AUDIO_SLIMDMA, R_MAP | R_WRITE | R_INFO);
+        grant(11, Kind::Memory, OBJ_AUDIO_PIN64, R_MAP | R_WRITE | R_INFO);
     }
     if role == 14 {
         grant(18, Kind::Endpoint, crate::ipc::EP_POWERD, R_SEND); // the power service
@@ -1468,6 +1482,15 @@ pub fn probe_devices() {
         set(OBJ_AUDIO_SMEM, ObjKind::Mmio, audio::SMEM_PART, audio::SMEM_PART_PAGES, 0);
         set(OBJ_AUDIO_MAILBOX, ObjKind::Mmio, audio::MAILBOX_PAGE, 1, 0);
         set(OBJ_AUDIO_MUTEX, ObjKind::Mmio, audio::MUTEX_PAGE, 1, 0);
+        set(OBJ_AUDIO_SLIMBAM, ObjKind::Mmio, 0x1718_4000, 0x2A, 0);
+        set(OBJ_AUDIO_SLIMNGD, ObjKind::Mmio, 0x171C_0000, 0x2C, 0);
+        set(OBJ_AUDIO_PIN64, ObjKind::Mmio, 0x0340_0000 + 0x0050_0000 + 0x1000 * 64, 1, 0);
+        if let Some(pa) = mem::alloc_contig(SLIM_DMA_PAGES, mem::OWNER_KERNEL) {
+            // SAFETY: pages of kernel owned memory in the direct map.
+            unsafe { core::ptr::write_bytes(crate::frame::phys::va(pa) as *mut u8, 0, SLIM_DMA_PAGES * 4096) };
+            crate::cache::clean(pa, SLIM_DMA_PAGES * 4096);
+            set(OBJ_AUDIO_SLIMDMA, ObjKind::Dma, pa, SLIM_DMA_PAGES, crate::obj::AUX_WRITE_COMBINE);
+        }
         match mem::alloc_contig(AUDIO_RING_PAGES, mem::OWNER_KERNEL) {
             Some(ring) => set(OBJ_AUDIO_RING, ObjKind::Dma, ring, AUDIO_RING_PAGES, 0),
             None => {
