@@ -315,7 +315,7 @@ impl Hub {
     /// Start recording for `client`: the ring, then the microphone (the first time this takes a few seconds: the bus and the codec come up).
     #[inline(never)]
     fn rec_open(&mut self, client: u64, s: Option<&mut Session>) -> [u64; 3] {
-        if self.rec.is_some() || self.playing {
+        if self.rec.is_some() {
             return [BUSY, 0, 0];
         }
         let Some(s) = s else { return [NO_MIC, 0, 0] };
@@ -423,7 +423,9 @@ impl Hub {
             }
             OP_MASTER => [NOT_YOURS, 0, 0],
             OP_MASTER_GET => [0, self.master as u64, 0],
-            OP_REC_OPEN => self.rec_open(m.sender, s),
+            // (only a message through the microphone endpoint: the program manager gives it to programs the user has allowed the microphone)
+            OP_REC_OPEN if m.mic => self.rec_open(m.sender, s),
+            OP_REC_OPEN => [NOT_YOURS, 0, 0],
             OP_REC_CLOSE if self.rec.as_ref().is_some_and(|r| r.client == m.sender) => {
                 self.rec_close(s);
                 [0, 0, 0]
@@ -495,7 +497,8 @@ fn play(s: &mut Session, hub: &mut Hub) {
         let mut out = [0i16; BLOCK_FRAMES * 2];
         let mut round = 0u32;
         'play: loop {
-            hub.serve_waiting(None);
+            hub.serve_waiting(Some(&mut *sp.s));
+            hub.rec_poll(&mut *sp.s);
             round = round.wrapping_add(1);
             if round % 64 == 0 {
                 hub.reap();
@@ -625,8 +628,13 @@ pub fn audiod() -> ! {
     };
     loop {
         if hub.rec.is_some() {
-            // recording: the DSP's buffers are served every 10 ms (playback waits: both use the DSP's one reply queue)
+            // recording: the DSP's buffers are served every 10 ms
             if let Some(s) = session.as_mut() {
+                if hub.pending() {
+                    // sound to play meanwhile: `play` takes the buffers of the recording too, every round
+                    play(s, &mut hub);
+                    continue;
+                }
                 hub.rec_poll(s);
                 hub.serve_waiting(Some(s));
             }

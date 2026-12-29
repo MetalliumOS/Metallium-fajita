@@ -145,6 +145,11 @@ const BASE: &[Op] = &[
     Rmw(0x0025, 0x01, 0x01), // sense enable
     Wait(5),
     Read(0x0039, 1), // EFUSE_STATUS: bit 0 = sensing done
+];
+
+/// The capture path's registers: MIC BIAS1's voltage, AMIC4 on ADC4, decimator 0 to slim TX port 0 at 48 kHz, the interface device's port registers. Written at every start (the DSP
+/// takes the port down when a stream ends).
+const PATH: &[Op] = &[
     Rmw(0x0622, 0x3F, 0x22), // ANA_MICB1: 2.7 V ((mV - 1000) / 50)
     Rmw(0x0727, 0x80, 0x00), // TX_NEW_AMIC_4_5_SEL: AMIC4
     Rmw(0x0d1d, 0x07, 0x04), // AMIC MUX0 = ADC4
@@ -339,6 +344,9 @@ struct Running {
     seq: u32,
     n: u32,
     idle_polls: u32,
+    /// The loudest sample and the sum of squares since the start (for the log).
+    peak: i32,
+    sq: u64,
 }
 
 pub struct Mic {
@@ -366,13 +374,13 @@ impl Mic {
             self.bus = Some(bus_up(s)?);
         }
         let bus = self.bus.as_mut().unwrap();
-        if !self.codec_up {
-            codec_up(bus)?;
-            self.codec_up = true;
-        }
+        // every start brings the codec up from its reset pin (the first start is the only one known to work; the DSP and the codec both lose their state when a stream ends)
+        codec_up(bus)?;
+        self.codec_up = true;
         if !bus.run(ON, false) {
             return Err("the microphone did not answer");
         }
+        bus.run(&[Read(0x0622, 1), Read(0x0611, 1), Read(0x0a31, 1), Read(0x0a32, 1)], true);
         match capture_begin(s) {
             Ok(r) => {
                 self.run = Some(r);
@@ -398,6 +406,10 @@ impl Mic {
             // SAFETY: `i16` has no invalid bit patterns and any alignment of bytes is read through `read_bytes` into the aligned array's bytes.
             let bytes = unsafe { core::slice::from_raw_parts_mut(samples.as_mut_ptr() as *mut u8, BUF_SAMPLES * 2) };
             read_bytes(r.buf + idx * 0x1000, bytes);
+            for &v in samples.iter() {
+                r.peak = r.peak.max((v as i32).abs());
+                r.sq += (v as i64 * v as i64) as u64;
+            }
             sink(&samples[..]);
             r.n += 1;
             if r.cap.queue(s, idx as u32, r.buf + idx * 0x1000, 0x1000, r.seq).is_err() {
@@ -415,7 +427,7 @@ impl Mic {
         if let Some(r) = self.run.take() {
             q6::close_capture(s, &r.cap);
             q6::afe_slimbus_down(s, &r.port);
-            println!("[mic] stopped after {} buffers", r.n);
+            println!("[mic] stopped after {} buffers: peak {}, mean square {}", r.n, r.peak, r.sq / (r.n as u64 * BUF_SAMPLES as u64).max(1));
         }
         if let Some(bus) = self.bus.as_mut() {
             bus.run(OFF, false);
@@ -539,15 +551,23 @@ fn codec_up(bus: &mut Bus) -> Result<(), &'static str> {
     if !bus.run(BASE, true) {
         return Err("the codec's registers did not answer");
     }
-    // the slim channel for TX port 0 (channel 128): the three messages NGD sends for a 48 kHz 16-bit mono stream
-    let (t1, t2, t3) = (bus.next_tid(), bus.next_tid(), bus.next_tid());
-    let ok = bus.send_acked(ngd::connect(true, t1, gen, 0, 128), t1)
-        && ngd::def_act_chan(t2, gen, 16, true, 2, 0, 3, &[128]).is_some_and(|m| bus.send_acked(m, t2))
-        && bus.send_acked(ngd::reconfig_now(t3, gen), t3);
-    if !ok {
+    if !bus.run(PATH, true) {
+        return Err("the codec's capture path did not answer");
+    }
+    if !open_channel(bus, gen) {
         return Err("the bus manager did not set up the slim channel");
     }
     Ok(())
+}
+
+/// The slim channel for TX port 0 (channel 128): the three messages NGD sends for a 48 kHz 16-bit mono stream, each answered by the manager's GENERIC_ACK. Logs which were answered.
+fn open_channel(bus: &mut Bus, gen: u8) -> bool {
+    let (t1, t2, t3) = (bus.next_tid(), bus.next_tid(), bus.next_tid());
+    let a = bus.send_acked(ngd::connect(true, t1, gen, 0, 128), t1);
+    let b = ngd::def_act_chan(t2, gen, 16, true, 2, 0, 3, &[128]).is_some_and(|m| bus.send_acked(m, t2));
+    let c = bus.send_acked(ngd::reconfig_now(t3, gen), t3);
+    println!("[mic] slim channel messages answered: connect {a}, define {b}, reconfigure {c}");
+    a && b && c
 }
 
 /// The DSP's side: the SLIMbus port of the front end, a record copp, a read stream, two buffers queued.
@@ -571,7 +591,7 @@ fn capture_begin(s: &mut Session) -> Result<Running, &'static str> {
             return Err(e);
         }
     };
-    let mut r = Running { cap, port, buf, seq: 0, n: 0, idle_polls: 0 };
+    let mut r = Running { cap, port, buf, seq: 0, n: 0, idle_polls: 0, peak: 0, sq: 0 };
     for i in 0..2u32 {
         if r.cap.queue(s, i, buf + i as u64 * 0x1000, 0x1000, r.seq).is_err() {
             q6::close_capture(s, &r.cap);
