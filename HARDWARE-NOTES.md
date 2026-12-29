@@ -60,6 +60,7 @@ Nothing is reserved at or above 0xC000_0000: Metallium manages 0xC000_0000..0x1_
 - Charger: PMI8998 SMB2 (slave 2): CHGR 0x1000 (status 1 at 0x1006 bits 2:0 = charge state), OTG 0x1100, BATIF 0x1200, USB input 0x1300 (RT_STS 0x1310 bit 4 = plugged), DC 0x1400, MISC 0x1500.
   The firmware already charges; reading these through the observer channels is enough for "charging / plugged". Writing them (current limits) is not needed yet.
 - PMI8998 fuel gauge (FG gen3, slave 2 peripherals 0x40, 0x41, 0x44) exists and answers, but the phone's battery is the bq27411 (Linux's tree uses only that).
+- The reading reaches the screen (2026-12-29): `gauge.rs` and `power.rs` answer the input protocol's `POWER_STATUS`, which the window service asks every 2 s for `op::BATTERY` (status bar, action center, Settings > Battery). First boot with it: 30 %, 3797 mV, +41 mA, plugged, charger stage 3.
 - Haptics: PMI8998 haptics peripheral, slave 3, 0xC000 (an LRA in "buffer" play mode in the vendor tree). **Done 2026-12-14**, see the haptics section below.
 - Backlight: the panel (Samsung AMOLED, `samsung,s6e3fc2x01`) takes brightness as a DCS command: set_display_brightness 0x51 with a 16-bit value (0..1023 range in Linux's `panel-samsung-sofef00.c`), after `0x53 = 0x20` (brightness control on). It needs the DSI host to send DCS commands (the display driver only flips buffers today). Not started.
 
