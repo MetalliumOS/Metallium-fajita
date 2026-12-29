@@ -8,14 +8,14 @@
 # With no ID: every program whose package changed since the last push (a flash forgets what was pushed, as the phone is back to the image's own packages). `all`: every program.
 # `window-service`: the window service itself (compositor, lock screen, login: the console task) in a new user image, pushed to the running phone (a build with FAJITA_USB_PUSH from a
 # kernel that has ROLE_IMAGE). The console is ended and built again from it: the screen goes back to the login screen (see docs/ in Metallium-kernel, *Updating the window service*).
-# It is never part of the no-ID run or of `all`. Only the console's code is replaced: the other roles in the image (drivers) are the ones the phone booted with.
-# A change to the toolkit (crates/metallium-window/src/ui.rs, keyboard.rs, ...) is in every app: just run the script with no ID. What a push cannot reach: the window service
-# itself (compositor, lock screen, login), the drivers and the kernel are in the boot image, so those still take a new image (scripts/gui-image.sh and scripts/phone-flash.sh).
+# It is never part of the no-ID run or of `all`.
+# DRIVERS, the same way: gpu touch wlannet netd audio power modem camera (a kernel whose ROLE_IMAGE takes driver roles). Not the kernel and not storage.
+# A change to the toolkit (crates/metallium-window/src/ui.rs, keyboard.rs, ...) is in every app: just run the script with no ID. What a push cannot reach: the kernel and
+# the storage drivers: those still take a new image (scripts/gui-image.sh and scripts/phone-flash.sh).
 #
 # DESKTOP (default ../Metallium-window-service) is the desktop checkout, as for build-metallium.sh; METALLIUM_OS the general tree (default ../Metallium-kernel), whose dev key
 # signs the packages: the image must have been built from the same checkout (it trusts that key). FP_DESKTOP_PROGRAMS as for the image.
-# What is pushed lasts until the next boot (or login): then the image's own packages are back. The window service, the drivers and the kernel are not programs of the
-# program manager: changing those still takes a new image (build-metallium.sh and boot-ram.sh).
+# What is pushed lasts until the next boot (or login): then the image's own packages and drivers are back.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 GENERAL="$(cd "${METALLIUM_OS:-$HERE/../Metallium-kernel}" && pwd)"
@@ -23,7 +23,14 @@ DDIR="$(cd "${DESKTOP:-$HERE/../Metallium-window-service}" && pwd)"
 build=1
 if [ "${1:-}" = --no-build ]; then build=0; shift; fi
 ws=0; ids=()
-for a in "$@"; do if [ "$a" = window-service ]; then ws=1; else ids+=("$a"); fi; done
+drivers=()
+for a in "$@"; do
+    case "$a" in
+        window-service) ws=1; drivers+=(console) ;;
+        gpu|touch|wlannet|netd|audio|power|modem|camera) ws=1; drivers+=("$a") ;;
+        *) ids+=("$a") ;;
+    esac
+done
 set -- ${ids[@]+"${ids[@]}"}
 programs=1
 [ $ws = 1 ] && [ $# -eq 0 ] && programs=0
@@ -54,9 +61,13 @@ done
 [ $only_changed = 1 ] && [ $pushed = 0 ] && echo "nothing changed since the last push"
 if [ $ws = 1 ]; then
     if [ $build = 1 ]; then
-        ( cd "$HERE" && bash scripts/gui-image.sh --no-pull --user-only ) > "$OUT/ws.log" 2>&1 || { tail -30 "$OUT/ws.log"; echo "the window service build failed" >&2; exit 1; }
+        ( cd "$HERE" && bash scripts/gui-image.sh --no-pull --user-only ) > "$OUT/ws.log" 2>&1 || { tail -30 "$OUT/ws.log"; echo "the user image build failed" >&2; exit 1; }
         tail -1 "$OUT/ws.log"
     fi
-    python3 "$HERE/scripts/usb-push.py" console "$HERE/metallium/stage/user/build/user.elf" --image || rc=1
+    for d in "${drivers[@]}"; do
+        python3 "$HERE/scripts/usb-push.py" "$d" "$HERE/metallium/stage/user/build/user.elf" --image || rc=1
+        # (a new modem driver waits for the modem's firmware as after a boot)
+        if [ "$d" = modem ] && [ $rc = 0 ]; then sleep 5; python3 -I "$HERE/scripts/usb-load.py" "${RVP:-$HOME/Downloads/rvp/firmware}/modem" || rc=1; fi
+    done
 fi
 exit $rc
