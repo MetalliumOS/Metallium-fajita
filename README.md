@@ -4,11 +4,11 @@
 
 The port of [MetalliumOS](https://github.com/MetalliumOS/Metallium-kernel) to the OnePlus 6T (Qualcomm SDM845, codename *fajita*): the kernel's
 platform layer for the phone and its drivers, the display and disk drivers, the device tree the boot loader needs, and scripts that build a
-boot image, start it **from RAM** (nothing is flashed) and read its log back afterwards.
+boot image, flash it and read its log over the USB cable.
 
-**Status: it boots and runs on the phone** (from RAM with `fastboot boot`; nothing of the phone's own system is overwritten). Working today:
+**Status: it is the phone's system** (the image is flashed; no other OS is needed). Working today:
 the display (two scanned-out buffers, tear-free flips), touch (ten fingers), the volume and power keys, the USB-C port as a live log and command
-serial port, persistent encrypted data in the last gigabyte of the data partition (guarded UFS writes), the Metallium-window-service
+serial port, persistent encrypted data in the data partition (guarded UFS writes), Wi-Fi (scan, join, a saved network rejoined after login) with DHCP, DNS and HTTPS, the camera viewfinder, battery status, the Metallium-window-service
 desktop (its lock screen is the login screen), and the Adreno 630 GPU: 2D fills and copies, the 3D pipeline (blends, textures, triangles, meshes), blur and glass panes, and kept pictures
 that the compositor draws parts of (the home screen's pages slide as GPU pictures). The modem is started from its signed firmware and reports READY;
 the data stack on top of it (mobile data) is not done. Audio is experimental: the loudspeaker plays, and the handset microphone records (WCD9340 over SLIMbus into the ADSP's capture path; the audio service's on-demand record service, the SDK's `audio::Recorder`, the kernel-enforced microphone permission and the Recorder app; details in `docs/mic-oneplus6t-wiring.md`). Not audited, and it is one developer's phone: expect rough edges.
@@ -26,7 +26,7 @@ MetalliumOS itself (Apache-2.0 OR MIT) contains none of this code, and nothing f
 | `metallium/overlay/kernel/src/platform/fdt.rs` | reads the device tree ABL passes (DRAM banks, reserved ranges, initrd, kaslr-seed), byte by byte, MMU on or off |
 | `…/platform/mdp.rs` | finds the display pipe ABL left scanning the splash framebuffer and "kicks" the command-mode panel to show a new frame |
 | `…/platform/fbcon.rs` | the kernel log drawn on the screen until the display driver takes over |
-| `…/platform/ramlog.rs` | the kernel log written into the pstore console zone, readable from LineageOS after a reboot (the 6T has no serial port) |
+| `…/platform/ramlog.rs` | the kernel log written into the pstore console zone, readable after a reboot through the crash dump (`scripts/read-dump-log.sh`; the 6T has no serial port) |
 | `…/platform/spmi.rs` | read-only access to the PM8998 PMIC over SPMI: the volume keys at boot (the self-test chord) |
 | `metallium/overlay/user/src/buttons.rs` | the input task's hardware keys: volume up, volume down and power, polled through the PMIC arbiter's read-only observer channels (kernel objects 62 and 63, slots 16 and 17), debounced, reported as the key numbers 115, 114 and 116 |
 | `metallium/overlay/user/src/touch.rs` | the touchscreen (Synaptics S3706, RMI4): up to ten fingers as multitouch contacts, the first finger down also as the pointer the console uses |
@@ -40,7 +40,8 @@ MetalliumOS itself (Apache-2.0 OR MIT) contains none of this code, and nothing f
 | `scripts/build-metallium.sh` | stage the general tree, lay the overlay over it, build, pack `boot.img` |
 | `scripts/pull-device-info.sh` | read-only: copy the phone's device tree and key facts into `boot/live/` (git-ignored) |
 | `scripts/boot-ram.sh` | `fastboot boot` the image (RAM only, one boot) |
-| `scripts/read-log.sh` | after the phone is back in LineageOS: print Metallium's log from pstore |
+| `scripts/gui-image.sh`, `scripts/phone-flash.sh` | build the image with the desktop; flash it and send the modem its firmware |
+| `scripts/phone-push.sh` | replace programs, the window service or drivers on the running phone |
 
 Input uses the general tree's input driver unchanged: it drives the DWC3 as an xHCI host, so a USB keyboard on a **powered** OTG adapter
 should work if the USB bring-up succeeds (see PORT-PLAN.md).
@@ -60,16 +61,15 @@ Options: `PHONE_DTB=1` appends the phone's own device tree (from `scripts/pull-d
 `FAJITA_PHYS_TIMER=1` keeps the general tree's physical timer (see PORT-PLAN.md); `DESKTOP=<checkout>` (e.g. `../Metallium-window-service`) links a desktop into the screen task and puts its programs on the RAM disk; `FAJITA_WFE_IDLE=1` idles with `wfe` and an event stream instead of `wfi` (the old workaround, see below); `METALLIUM_NET` / `METALLIUM_ENTROPY` point at the
 sibling repositories when they are not next to the general tree; `DISK` names another disk image.
 
-## Running (one boot from RAM)
+## Running
 
 ```sh
-scripts/boot-ram.sh          # adb reboot bootloader; fastboot boot metallium/out/boot.img
-# ... Metallium runs; it restarts the phone itself 15 s after it stops, or hold power + volume-up ~10 s ...
-scripts/read-log.sh          # once LineageOS is back: Metallium's log
+scripts/gui-image.sh         # the image with the desktop and all drivers
+scripts/to-bootloader.sh     # to fastboot, without buttons
+scripts/phone-flash.sh       # flash, boot, and send the modem its firmware
 ```
 
-Hold **volume-down** while it starts to run the self-test suite instead of the console. `fastboot boot` writes no partition: the next
-restart is LineageOS as before.
+After any later boot the modem waits for its firmware again: `python3 -I scripts/usb-load.py <firmware dir>/modem`. `scripts/usb-cmd.sh reboot` restarts the phone. Hold **volume-down** while it starts to run the self-test suite instead of the console.
 
 ## Debug builds
 `FAJITA_SCREENLOG=1` keeps the kernel log on the screen for the whole run (a restart cannot carry the log out: the phone resets cold and the pstore header decays, so LineageOS
@@ -78,7 +78,7 @@ discards it). `FAJITA_PMIC_SURVEY=1` dumps the power chips' registers (charger, 
 
 ## Reading the log without a screen photo
 `FAJITA_WATCHDOG=20 FAJITA_CRASH_DUMP=<seconds>` runs the image for that long, then stops the phone in Qualcomm crash dump mode on purpose; `scripts/read-dump-log.sh` then reads the whole kernel log
-(the pstore console zone, via Sahara memory debug over USB) and restarts the phone into LineageOS. Use the phone normally during the wait. A real crash ends in the same mode, so its log is readable too.
+(the pstore console zone, via Sahara memory debug over USB) and restarts the phone. Use the phone normally during the wait. A real crash ends in the same mode, so its log is readable too.
 `FAJITA_SHOW_POINTER=1` draws the mouse arrow (hidden by default: a phone has no mouse). A full-screen app window needs 4936 pages of buffers on this screen (see `SHM_MAX_PAGES` in the
 general kernel and `MAX_POOL_PAGES` in the old desktop's protocol), which is why those limits are 16384 pages and the console's quota (`CONSOLE_HEAP_PAGES`) is 40000.
 
@@ -127,7 +127,7 @@ The USB-C port is a USB device by default (`platform/usbdev.rs`). Plugged into t
 (`/dev/ttyACM0`) that carries the whole kernel log: everything since boot is replayed when a program opens the port, then new lines arrive live. It works before the desktop is up, so a boot
 that hangs can be read where it stopped, and it needs no watchdog, crash dump mode or timer.
 
-- `scripts/usb-log.sh [seconds [file]]` reads the log into a file. `scripts/usb-cmd.sh reboot` restarts the phone into LineageOS; `scripts/usb-cmd.sh bootloader` stops it in crash dump mode,
+- `scripts/usb-log.sh [seconds [file]]` reads the log into a file. `scripts/usb-cmd.sh reboot` restarts the phone; `scripts/usb-cmd.sh bootloader` stops it in crash dump mode,
   from where `scripts/to-bootloader.sh` takes it to fastboot (no buttons).
 - `scripts/phone-run.sh [seconds [file]]` is one whole cycle: to fastboot, start the built image from RAM, read the log.
 - The port is a host or a device, not both: `FAJITA_USB_HOST=1` builds the old host mode (a keyboard on a powered OTG adapter). Debug: `FAJITA_USB_RUN=<seconds>` polls the device that long during boot and prints its state.
@@ -140,7 +140,7 @@ that hangs can be read where it stopped, and it needs no watchdog, crash dump mo
   `../Metallium-window-service`), makes each named program's package signed with the general tree's dev key (the image must come from the same checkout) and sends it (`scripts/usb-push.py`,
   the `load` command). The conductor (slot 31: the staging buffer, read-only) writes it into the logged-in session's `/data/programs` with a `.dev` note, and the program manager stops the
   program and starts it from the new package; a push takes a few seconds. The pushed copy lasts until the next boot or login: the manager then drops it and the image's own package is back.
-  Named `window-service` or a driver (`gpu touch wlannet netd audio power modem camera`), it replaces that task instead (on a kernel that takes it, until the next boot); the kernel and storage still need a new image. `modem` sends the modem's firmware again; a restarted `modemd` stops the old modem first and leaves the IPA as it is.
+  Named `window-service` or a driver (`gpu touch wlannet netd audio power modem camera`), it replaces that task instead (on a kernel that takes it, until the next boot); the kernel and storage still need a new image. `modem` sends the modem's firmware again; a restarted `modemd` stops the old modem first and leaves the IPA as it is (see *Restarting a driver* in `HARDWARE-NOTES.md`).
 
 ## Debug options for the boot address
 

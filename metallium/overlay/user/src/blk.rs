@@ -55,10 +55,13 @@ pub fn blk_driver() -> ! {
         }
     }
     let ram_sectors = pages * 8;
-    // `FAJITA_UFS=1`: the data partition (from `LFS_BASE` on) lives on the phone's flash (`ufsd::open_region`); the system partition stays on the RAM disk. If the flash cannot be used the whole
+    // `FAJITA_UFS=1`: the data partition (from `lfs_base` on) lives on the phone's flash (`ufsd::open_region`); the system partition stays on the RAM disk. If the flash cannot be used the whole
     // disk stays in RAM, as without the flag.
-    const LFS_BASE: u64 = 17408;
-    let flash_open = if option_env!("FAJITA_UFS").is_some() && ram_sectors > LFS_BASE { crate::ufsd::open_region(8) } else { None };
+    // (the system partition is as big as its image: where the data partition starts is in the disk's first sector, `tools/mkdisk.py`)
+    // SAFETY: the RAM disk is mapped and at least a sector long when `ram_sectors` is not 0.
+    let written = if ram_sectors > 0 { u64::from_le(unsafe { core::ptr::read_unaligned((va(RAMDISK_VA) + 48) as *const u64) }) } else { 0 };
+    let lfs_base: u64 = if (17408..1 << 32).contains(&written) { written } else { 17408 };
+    let flash_open = if option_env!("FAJITA_UFS").is_some() && ram_sectors > lfs_base { crate::ufsd::open_region(8) } else { None };
     // `FAJITA_RAM_DATA=1` (tests of a first boot): the flash is open (the boot loader request, the radio partitions) but the data partition is the RAM disk's, blank:
     // the phone's own is neither read nor written
     let flash_sectors = flash_open.filter(|_| option_env!("FAJITA_RAM_DATA").is_none());
@@ -66,7 +69,7 @@ pub fn blk_driver() -> ! {
         println!("[blk] FAJITA_RAM_DATA: the flash is open, but the data partition is the RAM disk's (the phone's is not touched)");
     }
     let sectors = match flash_sectors {
-        Some(n) => LFS_BASE + n,
+        Some(n) => lfs_base + n,
         None => ram_sectors,
     };
     let disk = va(RAMDISK_VA) as *mut u8;
@@ -84,10 +87,10 @@ pub fn blk_driver() -> ! {
     // the copy of one request (always succeeds: RAM)
     let io = |write: bool, sector: u64, nsec: u64, mine: *mut u8| -> bool {
         if flash_sectors.is_some() {
-            if sector >= LFS_BASE {
-                return crate::ufsd::transfer(write, (sector - LFS_BASE) * 512, mine, nsec as usize * 512);
+            if sector >= lfs_base {
+                return crate::ufsd::transfer(write, (sector - lfs_base) * 512, mine, nsec as usize * 512);
             }
-            if sector + nsec > LFS_BASE {
+            if sector + nsec > lfs_base {
                 return false; // (a request across the line between the two)
             }
         }

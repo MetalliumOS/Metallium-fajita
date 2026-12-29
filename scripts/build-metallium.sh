@@ -313,4 +313,9 @@ RAMDISK_OFFSET=0x01000000
 mkbootimg --header_version 0 --pagesize 4096 --base 0x00000000 --kernel_offset 0x00008000 --ramdisk_offset "$RAMDISK_OFFSET" --tags_offset 0x00000100 \
     --os_version 15.0.0 --os_patch_level 2025-05 --cmdline "metallium" \
     --kernel "$OUT/Image.gz-dtb" --ramdisk "$RAMDISK" -o "$OUT/boot.img"
+# The one limit on the system image: the whole boot image has to fit the phone's boot partition (the system partition inside it has no size of its own).
+BOOT_PART=$((64 * 1024 * 1024))
+BOOT_BYTES=$(stat -c %s "$OUT/boot.img")
+echo "boot image: $((BOOT_BYTES / 1024 / 1024)) MiB of the boot partition's $((BOOT_PART / 1024 / 1024)) MiB"
+[ "$BOOT_BYTES" -le "$BOOT_PART" ] || { echo "error: boot.img does not fit the boot partition" >&2; rm -f "$OUT/boot.img"; exit 1; }
 ls -l "$OUT/boot.img"
