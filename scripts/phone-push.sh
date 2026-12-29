@@ -27,7 +27,9 @@ drivers=()
 for a in "$@"; do
     case "$a" in
         window-service) ws=1; drivers+=(console) ;;
-        gpu|touch|wlannet|netd|audio|power|modem|camera) ws=1; drivers+=("$a") ;;
+        # (the window service keeps its pictures in the display driver: it is started again after it)
+        gpu) ws=1; drivers+=(gpu console) ;;
+        touch|wlannet|netd|audio|power|modem|camera) ws=1; drivers+=("$a") ;;
         *) ids+=("$a") ;;
     esac
 done
@@ -65,7 +67,8 @@ if [ $ws = 1 ]; then
         tail -1 "$OUT/ws.log"
     fi
     for d in "${drivers[@]}"; do
-        python3 "$HERE/scripts/usb-push.py" "$d" "$HERE/metallium/stage/user/build/user.elf" --image || rc=1
+        if ! python3 "$HERE/scripts/usb-push.py" "$d" "$HERE/metallium/stage/user/build/user.elf" --image; then rc=1; break; fi
+        if [ "$d" = gpu ]; then sleep 8; fi  # (its start-up tests run before it serves anyone)
         # (a new modem driver waits for the modem's firmware as after a boot)
         if [ "$d" = modem ] && [ $rc = 0 ]; then sleep 5; python3 -I "$HERE/scripts/usb-load.py" "${RVP:-$HOME/Downloads/rvp/firmware}/modem" || rc=1; fi
     done

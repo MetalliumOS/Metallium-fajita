@@ -180,6 +180,41 @@ fn pdc(base: usize, reg: usize, v: u32) {
 }
 
 /// `a6xx_gmu_rpmh_init`: the RSC's and the PDC's sequencer programs for the GPU's sleep and wake-up (SDM845: the PDC is ours, not the AOP's).
+/// Power down a GPU that is running, as Linux does before it takes power away (`a6xx_gmu_shutdown`, legacy GMU): the graphics core reset while it is still powered,
+/// its shader power off, the GMU asked to slumber (it takes the core's power off), its processor held in reset and the RSC stopped. Every step goes on when one fails.
+fn shut_down_running() {
+    const GMU_RPMH_POWER_STATE: usize = 0x1F8EC;
+    const GMU_AO_AHB_FENCE_CTRL: usize = 0x23B10;
+    const GMU_AHB_FENCE_STATUS_CLR: usize = 0x23B14;
+    const RBBM_SW_RESET_CMD: usize = 0x43;
+    println!("[gpu] the GPU is running already: shutting it down first");
+    gmu_w(GMU_GMU2HOST_INTR_CLR, !0);
+    // (the core is powered while the GMU is told it is in use)
+    let awake = oob_set(OOB_GPU_SET);
+    if awake {
+        w(GPU + RBBM_SW_RESET_CMD * 4, 1);
+        let _ = r(GPU + RBBM_SW_RESET_CMD * 4);
+        sleep_us(200);
+        w(GPU + RBBM_SW_RESET_CMD * 4, 0);
+        gmu_w(GMU_HOST2GMU_INTR_SET, 1 << OOB_GPU_SET.1);
+    }
+    gmu_w(GMU_GX_SPTPRAC_POWER_CONTROL, 0x77_8001);
+    let sptprac_off = micros_wait(|| gmu(GMU_SPTPRAC_PWR_CLK_STATUS) & 4 != 0, 10_000);
+    gmu_w(GMU_BOOT_SLUMBER_OPTION, 1);
+    let asked = oob_set(OOB_BOOT_SLUMBER);
+    gmu_w(GMU_HOST2GMU_INTR_SET, 1 << OOB_BOOT_SLUMBER.1);
+    let slumbers = micros_wait(|| gmu(GMU_RPMH_POWER_STATE) == 0x0F, 10_000);
+    gmu_w(GMU_AHB_FENCE_STATUS_CLR, 7);
+    gmu_w(GMU_AO_AHB_FENCE_CTRL, 0);
+    gmu_w(GMU_HFI_CTRL_INIT, 0);
+    gmu_w(GMU_CM3_SYSRESET, 1);
+    gmu_w(0x23B07, 1);
+    let rsc_off = wait(|| r(RSCC + 4 * 4) & 1 << 16 != 0);
+    gmu_w(0x23B07, 0);
+    gmu_w(GMU_GMU2HOST_INTR_CLR, !0);
+    println!("[gpu] shut down: awake {awake}, shader power off {sptprac_off}, slumber asked {asked} done {slumbers}, RSC off {rsc_off}");
+}
+
 fn rpmh_init() {
     const PDC_ADDRESS_OFFSET: u32 = 0x30080;
     rscc(0x0004, 1 << 24); // GPU_RSCC_RSC_STATUS0_DRV0: disable SDE clock gating
@@ -837,6 +872,10 @@ pub fn bring_up(setup: Setup) -> Result<Gpu, &'static str> {
     if gmu_fw().len() != 0x8000 {
         println!("[gpu] GMU firmware: {} bytes (the legacy A630 image is 32768): not loaded", gmu_fw().len());
         return Err("no usable GMU firmware in this build");
+    }
+    // a driver that was restarted finds the GMU its predecessor left running: a start over that is not acknowledged
+    if gmu(GMU_CM3_SYSRESET) == 0 && gmu(GMU_CM3_FW_INIT_RESULT) == 0xBABE_FACE {
+        shut_down_running();
     }
     rpmh_init();
     // the legacy image is one block for the instruction memory (`a6xx_gmu_fw_load`, gmu->legacy)

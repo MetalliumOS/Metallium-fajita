@@ -3131,6 +3131,20 @@ pub fn gpu_driver() -> ! {
             }
         };
         let (op, mut buffer) = (m.w[0] & 0xFF, (m.w[0] >> BUFFER_SHIFT) as usize & 0xFF);
+        // (a driver that was restarted has forgotten what was bound at boot: the consoles of ttys 1 to 3 are the tasks of role 22, in that order, and their presents go to
+        // their own buffers, not to the screen in front)
+        if m.sender != 0 && m.sender < u16::MAX as u64 && !bound.iter().any(|b| b.0 as u64 == m.sender) {
+            let console = |t: u64| {
+                let r = sysinfo_at(3, t);
+                r[0] == 0 && r[3] != 0 && r[5] == 22
+            };
+            if console(m.sender) {
+                let tty = 1 + (0..m.sender).filter(|&t| console(t)).count();
+                if let Some(e) = bound.iter_mut().find(|e| e.0 == u16::MAX).filter(|_| tty < p.buffers) {
+                    *e = (m.sender as u16, tty as u8);
+                }
+            }
+        }
         if let Some(b) = bound.iter().find(|b| b.0 as u64 == m.sender) {
             buffer = b.1 as usize;
         }
