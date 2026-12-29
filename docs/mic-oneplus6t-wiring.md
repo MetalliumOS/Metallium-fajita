@@ -104,7 +104,17 @@ No clocks/pinctrl listed for the slim pads in mainline (SLIMbus CLK/DATA are ded
 - Downstream micbias all 2700 mV (fajita.dtsi `&wcd934x_cdc`), static supplies on pm8998_s4.
 - Physical location: no source found stating which of AMIC1/AMIC5 is bottom vs top. Press reports (Android Police Jan 2019 etc.: https://www.androidpolice.com/2019/01/30/oneplus-6-and-6t-wrecking-audio-quality-by-using-the-wrong-mic-in-some-apps-like-snapchat-and-whatsapp/) say the bottom mic is the main one and the top mic is used for noise cancellation; some apps wrongly use the top mic. Likely: AMIC5 ("Handset Mic") = bottom/main, AMIC1 = top/noise-cancel -- UNCONFIRMED inference. A third mic (near camera/back) exists on some units' spec, not seen in routing.
 
+## 6b. What the phone showed (2026-12-28/29, measured)
+
+- The handset microphone is **AMIC4 on ADC4 with MIC BIAS1** (`ANA_MICB1` 0x0622, `TX_NEW_AMIC_4_5_SEL` 0x0727 bit 7 = 0 for AMIC4); **AMIC3 / ADC3 / MIC BIAS4** is the second mic. AMIC1, AMIC2 and AMIC5 hear nothing. This supersedes the inference above that AMIC5 is the handset mic.
+- The codec is at slim ids 0x217:0x250, reset on TLMM GPIO 64, supply PM8998 S4 (1.8 V), MCLK 9.6 MHz; the ADSP is the SLIMbus master and the apps side drives NGD instance 1 (BAM pipes rx 3, tx 4, EE 1). Logical addresses seen: generic device 0xcf, interface device 0xce; TX port 0 is slim channel 128.
+- **The codec must be brought up from its reset pin at every recording.** After the first stream ends, the DSP and the codec both lose their state; re-sending only the slim channel messages and the capture-path registers gave recordings of all zeros (peak 0) from the second one on. Running the whole bring-up (reset low 20 ms, high 20 ms, address query, register script, channel) at every start fixed it.
+- Code: `metallium/overlay/user/src/audiod/mic.rs` (engine), `audiod.rs` (record service, ops 7 to 9), `Metallium-window-service/os/src/bin/recorder.rs` (app).
+
 ## 7. Open questions / what we cannot know without hardware
+
+(Items 1 and 7 are answered by section 6b: AMIC4 works, the data is non-zero.)
+
 
 1. Which of AMIC1 / AMIC5 is which physical mic; whether AMIC1 actually works on the 6T (mainline lists it, downstream lists it).
 2. Whether the ADSP firmware on the user's phone (adsp.mbn, Android vendor image) comes up with the audio protection domain and a SLIMbus master without further apps-side setup (e.g. LPASS/AOSS power, `qcom,qmp` aoss_qmp votes, remoteproc handover/smp2p state, GLINK intents 512x20, APR q6core handshake, PDR "msm/adsp/audio_pd" service registry via QRTR, "qcom,protection-domain" notifications). This is the largest unknown for a bare-metal OS: the whole stack (SMEM/GLINK/QRTR/QMI/PDR/APR) is a prerequisite; none of the register-level details of the NGD are reachable without QMI power-up first.

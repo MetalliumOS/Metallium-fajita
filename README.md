@@ -11,7 +11,7 @@ the display (two scanned-out buffers, tear-free flips), touch (ten fingers), the
 serial port, persistent encrypted data in the last gigabyte of the data partition (guarded UFS writes), the Metallium-window-service
 desktop (its lock screen is the login screen), and the Adreno 630 GPU: 2D fills and copies, the 3D pipeline (blends, textures, triangles, meshes), blur and glass panes, and kept pictures
 that the compositor draws parts of (the home screen's pages slide as GPU pictures). The modem is started from its signed firmware and reports READY;
-the data stack on top of it (mobile data) is not done. Audio is experimental. Not audited, and it is one developer's phone: expect rough edges.
+the data stack on top of it (mobile data) is not done. Audio is experimental: the loudspeaker plays, and the handset microphone records (WCD9340 over SLIMbus into the ADSP's capture path; the audio service's on-demand record service, the SDK's `audio::Recorder`, the kernel-enforced microphone permission and the Recorder app; details in `docs/mic-oneplus6t-wiring.md`). Not audited, and it is one developer's phone: expect rough edges.
 `PORT-PLAN.md` has the plan, the risks and the order things were tested in.
 
 Like the ROCK 3C port, the drivers were written using Linux sources as reference for register offsets and sequences, so **this whole repository is
