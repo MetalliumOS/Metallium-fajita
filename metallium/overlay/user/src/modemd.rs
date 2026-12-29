@@ -1447,12 +1447,12 @@ fn ipa_regs_probe(when: &str) {
     println!("[modemd] gsi: {when}: STATUS {:#x}; HW_PARAM_2? {:#x}; ERROR_LOG {:#x}; EE 0 channel words {:x?}", rd(gsi, 0x1_F000), rd(gsi, 0x1_F040), rd(gsi, 0x1_F200), ch);
 }
 
-/// INIT_DRIVER to the modem's IPA server `m` (our microcontroller flag: first boot, so the modem loads it); on success our server learns that the modem's IPA driver is ready.
+/// INIT_DRIVER to the modem's IPA server `m` (the modem loads the microcontroller on the first boot; after a restart of this task it is told to skip that, it runs still); on success our server learns that the modem's IPA driver is ready.
 fn ipa_init_driver(s: &mut metallium_qcom::Session, node: &mut metallium_qcom::qrtr::Node, m: metallium_qcom::qrtr::Server, at_ms: u64) {
     use metallium_qcom::{ipa_qmi, qmi::Message};
     let (mut req, mut rsp) = ([0u8; 256], [0u8; 256]);
     let txn = node.next_txn();
-    let Some(n) = ipa_qmi::init_driver_request(&mut req, txn, false) else { return };
+    let Some(n) = ipa_qmi::init_driver_request(&mut req, txn, restarted()) else { return };
     println!("[modemd] ipa: at {at_ms} ms the modem's IPA server is at {}:{:#x}: INIT_DRIVER ({n} bytes)", m.node, m.port);
     // (Linux waits up to a minute for the answer)
     match node.call(s, m, &req[..n], &mut rsp, 60_000) {
@@ -1630,7 +1630,8 @@ fn wlfw_probe(s: &mut metallium_qcom::Session, node: &mut metallium_qcom::qrtr::
         }
         let r = mem_assign(SLOT_WLAN_MSA, addr - WLAN_MSA_PA, size as u64, &[VMID_HLOS], &dests);
         println!("[modemd] wlfw: region {addr:#x}+{size:#x} (secure {secure}) to the modem, the WLAN firmware{}: {r}", if secure { "" } else { " and its copy engines" });
-        if r != 0 {
+        // (after a restart the region is still shared as the task before shared it, so the call is refused)
+        if r != 0 && !restarted() {
             return;
         }
     }
@@ -2966,6 +2967,8 @@ fn qrtr_probe(s: &mut metallium_qcom::Session, slave: &dyn Fn() -> u32) {
     let mut server = rmtfs::Rmtfs { files: &mut files, backing: &mut store, buf: core::ptr::null_mut(), buf_len: (RMTFS_BYTES - 2 * RMTFS_GUARD) as usize, buf_pa: RMTFS_PA + RMTFS_GUARD, requests: 0, refused: 0, moves: 0 };
     // the IPA handshake's server (ours, instance 1): the modem registers for INIT_COMPLETE and reports its microcontroller there
     let mut ipa = ipa_qmi::HostServer::new();
+    // (after a restart the microcontroller is up already: the new modem sends no word about it)
+    ipa.uc_ready = restarted();
     // FAJITA_WLAN builds: what the modem needs from us before it starts its WLAN domain (and with it the WLAN firmware service, 0x45): the service-registry locator
     // (pd-mapper's job) with the domains of the phone's own modemr.jsn / modemuw.jsn, and the file server (tqftpserv's job) with the WLAN domain's image
     const DOMAINS: [metallium_qcom::servreg::Domain; 4] =
@@ -3067,7 +3070,7 @@ fn qrtr_probe(s: &mut metallium_qcom::Session, slave: &dyn Fn() -> u32) {
     }
     let served = node.release() > 1;
     println!("[modemd] ipa: handshake {}: INIT_DRIVER ok {}, microcontroller up {}, indication asked {} sent {}, {} requests", if ipa.complete() { "complete" } else { "not complete" }, ipa.modem_ready, ipa.uc_ready, ipa.indication_requested, ipa.indication_sent, ipa.requests);
-    if option_env!("FAJITA_IPA_SETUP").is_some() && ipa.complete() {
+    if option_env!("FAJITA_IPA_SETUP").is_some() && ipa.complete() && !restarted() {
         match ipa_modem_start() {
             Ok(()) => println!("[modemd] ipa: modem data path started"),
             Err(e) => println!("[modemd] ipa: modem data path not started: {e}"),
@@ -3495,6 +3498,78 @@ fn deliver() {
     DELIVERED.store(bad == 0 && n > 0, core::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether this is not the first modem task since the machine started: the one before it left the modem running and its memory with the modem's side.
+fn restarted() -> bool {
+    (0..128u64).any(|t| {
+        let r = sysinfo_at(3, t);
+        r[0] == 0 && r[3] != 0 && r[5] == 25 && r[4] > 0
+    })
+}
+
+/// Take down the modem the task before this one left running, as `q6v5_stop` and `q6v5_mss_reclaim` do, before anything here writes to its memory (a write to memory the modem's
+/// side owns stops the whole machine): the bus ports halted, the modem held in reset, its memory and the boot agent's given back, its power votes dropped, and what its
+/// shared-memory entries said (ready, above all) cleared.
+fn stop_old_modem(w: &Windows) {
+    println!("[modemd] restarted: stopping the modem that is running");
+    // (the Wi-Fi chip too: it stays as the old session set it up, and the new modem's Wi-Fi firmware dies on it unless it starts from off)
+    println!("[modemd] Wi-Fi chip off: {:?}", powerd::ask(SLOT_POWERD, OP_WLAN_POWER, 0));
+    let ports = [w.halt_port(HALT_Q6), w.halt_port(HALT_MODEM), w.halt_port(HALT_NC)];
+    println!("[modemd] bus ports halted: Q6 {}, modem {}, NoC {}", ports[0], ports[1], ports[2]);
+    w.reset_assert();
+    let _ = give(SLOT_MBA, 0, MBA_BYTES, VMID_MSS_MSA, VMID_HLOS, PERM_RWX);
+    // The boot agent locked the image's memory when it checked it, and a reset leaves the lock: the agent started once more takes it off (Linux's `q6v5_reload_mba`
+    // before it reads a stopped modem's memory). Only then is the memory taken back.
+    println!("[modemd] power on: {:?}", ask(SLOT_POWERD, OP_MODEM_POWER, 1));
+    w.reset_deassert();
+    w.copy_mba();
+    let lent = give(SLOT_MBA, 0, MBA_BYTES, VMID_HLOS, VMID_MSS_MSA, PERM_RW);
+    wr(w.rmb, RMB_MBA_IMAGE, MBA_PA);
+    let pbl = w.boot_q6();
+    let mut status = 0;
+    wait_us(5_000_000, || {
+        status = rd(w.rmb, RMB_MBA_STATUS);
+        status != 0
+    });
+    println!("[modemd] boot agent started again: lent {lent}, boot ROM {pbl:?}, status {status:#x}");
+    let region = give(SLOT_REGION, 0, REGION_BYTES, VMID_MSS_MSA, VMID_HLOS, PERM_RWX);
+    let ports = [w.halt_port(HALT_Q6), w.halt_port(HALT_MODEM), w.halt_port(HALT_NC)];
+    println!("[modemd] bus ports halted: Q6 {}, modem {}, NoC {}", ports[0], ports[1], ports[2]);
+    w.reset_assert();
+    let mba = give(SLOT_MBA, 0, MBA_BYTES, VMID_MSS_MSA, VMID_HLOS, PERM_RWX);
+    println!("[modemd] its memory back to the apps: {region}, the boot agent's: {mba}");
+    println!("[modemd] power off: {:?}", ask(SLOT_POWERD, OP_MODEM_POWER, 0));
+    // (writing the image into memory that is still locked stops the machine: without the agent's word, give up here and leave the phone running)
+    // (a refused hand-back means the memory is with the apps already: the task before took it back itself)
+    if !matches!(status, 1 | 2) {
+        println!("[modemd] the old modem's memory could not be unlocked: no modem until the next boot");
+        loop {
+            sleep(60_000);
+        }
+    }
+    if let Some((item, _)) = smem_item_present() {
+        let base = va(SMEM_VA);
+        for i in 0..((rd(base, item + 12) >> 16) as usize).min(16) {
+            wr(base, item + 20 + 20 * i + 16, 0);
+        }
+        println!("[modemd] its shared-memory flags cleared");
+    }
+    // (and the message link's read and write positions, item 478, as Linux sets them to 0 when it attaches again: the new modem would read the old session's from them)
+    if let Some(base) = smem_base() {
+        let toc = SMEM_BYTES - 0x1000;
+        for i in 0..(rd(base, toc + 8) as usize).min(12) {
+            let e = toc + 32 + 48 * i;
+            let (off, size, hosts) = (rd(base, e) as usize, rd(base, e + 4) as usize, rd(base, e + 12));
+            if off != 0 && off + size <= SMEM_BYTES && hosts & 0xFFFF == 0 && hosts >> 16 == 1 {
+                if let Some(desc) = smem_find(base, off, 478) {
+                    (0..8).for_each(|k| wr(base, desc + 4 * k, 0));
+                    println!("[modemd] the message link's positions cleared");
+                }
+            }
+        }
+    }
+    sleep_us(500_000);
+}
+
 pub fn modemd() -> ! {
     println!("[modemd] starting");
     fetch_images();
@@ -3504,6 +3579,9 @@ pub fn modemd() -> ! {
         exit(1)
     }
     let w = Windows { q6: va(Q6_VA), rmb: va(RMB_VA), aoss: va(AOSS_VA), pdc: va(PDC_VA), halt: va(HALT_VA), mba: va(MBA_VA), meta: va(META_VA), region: va(REGION_VA) };
+    if restarted() {
+        stop_old_modem(&w);
+    }
     if option_env!("FAJITA_MODEM_LOAD").is_some() {
         deliver();
     }
@@ -3514,7 +3592,10 @@ pub fn modemd() -> ! {
     if option_env!("FAJITA_MODEM_GLINKPRE").is_some() {
         glink_prealloc();
     }
-    if option_env!("FAJITA_IPA_START").is_some() {
+    // (after a restart the packet block is left as it is, firmware, microcontroller and channels, as Linux leaves it when the modem crashes)
+    if restarted() {
+        println!("[modemd] IPA clock: {:?}", ask(SLOT_POWERD, OP_IPA_CLOCK, 1));
+    } else if option_env!("FAJITA_IPA_START").is_some() {
         // Lineage has the IPA's own firmware loaded and running before it boots the modem (the notifier tells the IPA driver "before power up" first)
         let mode = option_env!("FAJITA_IPA_START").unwrap_or("1");
         if mode != "fw" {

@@ -140,7 +140,7 @@ that hangs can be read where it stopped, and it needs no watchdog, crash dump mo
   `../Metallium-window-service`), makes each named program's package signed with the general tree's dev key (the image must come from the same checkout) and sends it (`scripts/usb-push.py`,
   the `load` command). The conductor (slot 31: the staging buffer, read-only) writes it into the logged-in session's `/data/programs` with a `.dev` note, and the program manager stops the
   program and starts it from the new package; a push takes a few seconds. The pushed copy lasts until the next boot or login: the manager then drops it and the image's own package is back.
-  Only programs of the program manager can be pushed (home, systemui, lockscreen, apps); the window service, the drivers and the kernel still need a new image.
+  Named `window-service` or a driver (`gpu touch wlannet netd audio power modem camera`), it replaces that task instead (on a kernel that takes it, until the next boot); the kernel and storage still need a new image. `modem` sends the modem's firmware again; a restarted `modemd` stops the old modem first and leaves the IPA as it is.
 
 ## Debug options for the boot address
 

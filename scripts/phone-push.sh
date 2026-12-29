@@ -70,7 +70,7 @@ if [ $ws = 1 ]; then
         if ! python3 "$HERE/scripts/usb-push.py" "$d" "$HERE/metallium/stage/user/build/user.elf" --image; then rc=1; break; fi
         if [ "$d" = gpu ]; then sleep 8; fi  # (its start-up tests run before it serves anyone)
         # (a new modem driver waits for the modem's firmware as after a boot)
-        if [ "$d" = modem ] && [ $rc = 0 ]; then sleep 5; python3 -I "$HERE/scripts/usb-load.py" "${RVP:-$HOME/Downloads/rvp/firmware}/modem" || rc=1; fi
+        if [ "$d" = modem ]; then sleep 8; python3 -I "$HERE/scripts/usb-load.py" "${RVP:-$HOME/Downloads/rvp/firmware}/modem" || rc=1; fi
     done
 fi
 exit $rc
