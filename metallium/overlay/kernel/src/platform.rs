@@ -447,6 +447,10 @@ pub fn usb_control(arg: u64) -> i64 {
 }
 
 pub fn coproc_start(role: u8, id: u64) -> i64 {
+    if (role, id) == (29, 9) {
+        usbdev::mtp_kick(); // the file-transfer service filled or emptied a buffer: no secure-monitor work, so not behind `PAS_BUSY`
+        return 0;
+    }
     let load = match (role, id) {
         (20, 1) => audio::coproc_start as fn(u64) -> i64,
         (20, 2) => |_| slim_smmu_setup(),
@@ -896,6 +900,10 @@ pub const PUSH_PAGES: usize = 4096 + 1;
 /// The size of the buffer the `load` command fills ([`STAGE_AT`]).
 pub const LOAD_PAGES: usize = if option_env!("FAJITA_USB_PUSH").is_some() { PUSH_PAGES } else { STAGE_PAGES };
 pub const OBJ_PUSH_STAGE: u16 = PLATFORM_EXT_FIRST + 90;
+/// The buffers between the USB controller and the file-transfer service (role 29, `user/src/mtpd.rs`): a page of counters, [`MTP_BUF_PAGES`] from the computer, as many to it.
+pub const OBJ_MTP: u16 = PLATFORM_EXT_FIRST + 91;
+pub const MTP_BUF_PAGES: usize = 16;
+pub static MTP_AT: AtomicUsize = AtomicUsize::new(0);
 /// Physical address of the modem's staging buffer (0: none).
 pub static MODEM_STAGE_AT: AtomicUsize = AtomicUsize::new(0);
 /// The conductor's slot for the staging buffer in FAJITA_USB_PUSH builds (the contract is the general tree's `user/src/programs.rs`, `dev_push`: a program package the host
@@ -1234,6 +1242,9 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
         grant(0, Kind::Endpoint, crate::ipc::EP_FWD, R_RECV);
         grant(1, Kind::Memory, OBJ_FW_ARCHIVE, R_MAP | R_INFO); // read-only: the store never writes it
     }
+    if role == 29 && MTP_AT.load(Relaxed) != 0 {
+        grant(7, Kind::Memory, OBJ_MTP, R_MAP | R_WRITE);
+    }
     if role == 0 && option_env!("FAJITA_USB_PUSH").is_some() && STAGE_AT.load(Relaxed) != 0 {
         grant(PUSH_SLOT, Kind::Memory, OBJ_PUSH_STAGE, R_MAP); // read-only: what the host pushed
     }
@@ -1310,6 +1321,10 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
 
 pub fn spawn_extra_tasks() {
     crate::task::spawn(24, "powerd", metallium_sched::Class::Interactive, true);
+    // file transfer to a computer on the cable (MTP)
+    if MTP_AT.load(Relaxed) != 0 {
+        crate::task::spawn(29, "mtpd", metallium_sched::Class::Interactive, true);
+    }
     // the camera's task (FAJITA_CAMERA=1 at build time): only debug builds run it for now
     if option_env!("FAJITA_CAMERA").is_some() {
         crate::task::spawn(28, "camerad", metallium_sched::Class::Interactive, true);
@@ -1431,6 +1446,17 @@ pub fn probe_devices() {
     // (the display's buffers and the GPU's 256 MiB, before the other buffers: the GPU needs one run below 4 GiB, and each allocation after the first ones may cut the low memory up)
     display();
     gpu3d();
+    match mem::alloc_contig(1 + 2 * MTP_BUF_PAGES, mem::OWNER_KERNEL) {
+        Some(pa) => {
+            let bytes = (1 + 2 * MTP_BUF_PAGES) * mem::PAGE;
+            // SAFETY: the pages just allocated, kernel owned, in the direct map.
+            unsafe { core::ptr::write_bytes(crate::frame::phys::va(pa) as *mut u8, 0, bytes) };
+            crate::cache::clean(pa, bytes);
+            set(OBJ_MTP, ObjKind::Dma, pa, 1 + 2 * MTP_BUF_PAGES, 0);
+            MTP_AT.store(pa, Relaxed);
+        }
+        None => kprintln!("[usbdev] no memory for file transfer (MTP)"),
+    }
     if option_env!("FAJITA_USB_PUSH").is_some() {
         match mem::alloc_contig(PUSH_PAGES, mem::OWNER_KERNEL) {
             Some(pa) => {

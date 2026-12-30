@@ -84,6 +84,10 @@ const EP0_IN: usize = 1;
 /// The bulk-IN endpoint (0x81) and the bulk-OUT endpoint (0x02).
 const EP_BULK_IN: usize = 3;
 const EP_BULK_OUT: usize = 4;
+/// The file-transfer (MTP) function's endpoints: bulk IN (0x82), bulk OUT (0x03) and the event interrupt IN (0x84).
+const EP_MTP_IN: usize = 5;
+const EP_MTP_OUT: usize = 6;
+const EP_MTP_EVT: usize = 9;
 
 // layout of the one DMA page: every TRB gets a cache line of its own (the controller writes a finished TRB back; a clean of a neighbour must not undo that)
 const EVT: usize = 0x000;
@@ -93,6 +97,22 @@ const TRB_SETUP: usize = 0x140;
 const TRB_EP0: usize = 0x180;
 const TRB_BIN: usize = 0x1C0;
 const TRB_BOUT: usize = 0x200;
+const TRB_MOUT: usize = 0x240;
+const TRB_MIN: usize = 0x280;
+const TRB_EVT: usize = 0x2C0;
+const EVT_BUF: usize = 0xE00;
+/// One MTP transfer takes up to this many bytes (the buffers' size).
+const MTP_LEN: u32 = (super::MTP_BUF_PAGES * 4096) as u32;
+/// The words of the MTP buffers' counter page (the file-transfer service's `user/src/mtpd.rs` has the same).
+const M_ALLOWED: usize = 0;
+const M_RESETS: usize = 1;
+const M_OUT_SEQ: usize = 2;
+const M_OUT_LEN: usize = 3;
+const M_OUT_DONE: usize = 4;
+const M_IN_SEQ: usize = 5;
+const M_IN_LEN: usize = 6;
+const M_IN_END: usize = 7;
+const M_IN_DONE: usize = 8;
 const EP0_BUF: usize = 0x300;
 const TX_BUF: usize = 0x400;
 const RX_BUF: usize = 0x600;
@@ -102,11 +122,54 @@ const BULK_MPS: u32 = 512;
 static ALLOWED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// Set when the switch goes off: a half-typed command or a half-received `load` is forgotten before the next byte is looked at.
 static FORGET: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Whether the computer may see the files (the "file access" switch, and the phone unlocked): the window service says. Off at every start.
+static FILES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// The computer is to be told that the storage came or went (an MTP event).
+static FILES_CHANGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The MTP counter page's word `i`.
+fn mtp_word(i: usize) -> Option<*mut u32> {
+    let pa = super::MTP_AT.load(Relaxed);
+    (pa != 0).then(|| (crate::frame::phys::va(pa) as *mut u32).wrapping_add(i))
+}
+
+fn mtp_get(i: usize) -> u32 {
+    // SAFETY: a word of the counter page, kernel owned memory in the direct map; the service writes it at any time, so volatile.
+    mtp_word(i).map_or(0, |p| unsafe { read_volatile(p) })
+}
+
+fn mtp_set(i: usize, v: u32) {
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    if let Some(p) = mtp_word(i) {
+        // SAFETY: as `mtp_get`.
+        unsafe { write_volatile(p, v) };
+    }
+}
+
+/// Look at the controller and the MTP buffers from its interrupt: raise the line from software.
+pub fn mtp_kick() {
+    if UP.load(Relaxed) {
+        let id = usb::IRQ_ID as usize;
+        let d = super::gicv3::GICD.load(Relaxed);
+        // SAFETY: as in `kick`.
+        unsafe { write_volatile((d + 0x200 + 4 * (id / 32)) as *mut u32, 1 << (id % 32)) };
+    }
+}
 
 /// `arg` 0 off, 1 on, 2 asks; answers 0 or 1.
 pub fn control(arg: u64) -> i64 {
     if !UP.load(Relaxed) {
         return crate::syscall::E_NOSYS;
+    }
+    // (4 file access off, 5 on: the window service's, which has the switch and knows whether the phone is locked)
+    if arg == 4 || arg == 5 {
+        if FILES.swap(arg == 5, Relaxed) != (arg == 5) {
+            mtp_set(M_ALLOWED, (arg == 5) as u32);
+            FILES_CHANGED.store(true, Relaxed);
+            crate::kprintln!("[usbdev] file access {}", if arg == 5 { "on" } else { "off" });
+            mtp_kick();
+        }
+        return 0;
     }
     if arg < 2 && ALLOWED.swap(arg == 1, Relaxed) != (arg == 1) {
         if arg == 0 {
@@ -163,8 +226,12 @@ struct Gadget {
     stage: Stage,
     /// NotReady events seen for the data (1) and status (2) phases since the setup was armed.
     nrdy: u8,
-    rsc: [u8; 8],
-    active: [bool; 8],
+    rsc: [u8; 16],
+    active: [bool; 16],
+    mtp_in_busy: bool,
+    mtp_out_busy: bool,
+    /// The transfer to the computer that is under way ends a container on a packet boundary: an empty one follows.
+    mtp_zlp: bool,
     configured: bool,
     open: bool,
     tx_cur: u64,
@@ -294,7 +361,7 @@ impl Gadget {
     fn start(&mut self, ep: usize, trb: usize) -> bool {
         // (a bulk transfer is over when its XferComplete event has been taken: `active` is cleared there. One that is still active here was never completed, say because the host went
         // away: it is ended first.)
-        if (ep == EP_BULK_IN || ep == EP_BULK_OUT) && self.active[ep] {
+        if matches!(ep, EP_BULK_IN | EP_BULK_OUT | EP_MTP_IN | EP_MTP_OUT | EP_MTP_EVT) && self.active[ep] {
             self.end(ep);
             delay_us(1000);
         }
@@ -365,6 +432,11 @@ impl Gadget {
         }
         let ok = self.ep_config(EP_BULK_IN, 2, BULK_MPS, 0) && self.ep_config(EP_BULK_OUT, 2, BULK_MPS, 0);
         self.configured = ok;
+        let mtp = self.ep_config(EP_MTP_IN, 2, BULK_MPS, 0) && self.ep_config(EP_MTP_OUT, 2, BULK_MPS, 0) && self.ep_config(EP_MTP_EVT, 3, 28, 5);
+        if !mtp {
+            crate::kprintln!("[usbdev] file transfer (MTP): its endpoints did not configure");
+        }
+        self.mtp_reset();
         self.tx_busy = false;
         self.rx_busy = false;
         if ok {
@@ -379,6 +451,71 @@ impl Gadget {
         }
         self.trb(TRB_BOUT, RX_BUF, RX_LEN, TRBCTL_NORMAL);
         self.rx_busy = self.start(EP_BULK_OUT, TRB_BOUT);
+    }
+
+    /// Hand the controller one transfer of `len` bytes at the physical address `at`.
+    fn mtp_trb(&mut self, trb: usize, at: usize, len: u32, csp: bool) {
+        let flags = TRB_HWO | TRB_LST | TRB_IOC | if csp { TRB_CSP } else { 0 };
+        let words = [at as u32, ((at as u64) >> 32) as u32, len & 0xFF_FFFF, TRBCTL_NORMAL | flags];
+        for (i, v) in words.iter().enumerate() {
+            // SAFETY: the TRB's 16 bytes inside the DMA page; aligned 32-bit volatile writes.
+            unsafe { write_volatile((self.va + trb + 4 * i) as *mut u32, *v) };
+        }
+        self.clean(trb, 16);
+    }
+
+    /// What is left of a finished MTP transfer's size.
+    fn mtp_left(&self, trb: usize) -> u32 {
+        self.invalidate(trb, 16);
+        // SAFETY: the TRB's size word inside the DMA page, after the invalidate.
+        unsafe { read_volatile((self.va + trb + 8) as *const u32) & 0xFF_FFFF }
+    }
+
+    /// The computer started again (a reset, a cancel): what was under way is dropped, and the service is told.
+    fn mtp_reset(&mut self) {
+        for ep in [EP_MTP_IN, EP_MTP_OUT, EP_MTP_EVT] {
+            self.end(ep);
+        }
+        (self.mtp_in_busy, self.mtp_out_busy, self.mtp_zlp) = (false, false, false);
+        mtp_set(M_IN_DONE, mtp_get(M_IN_SEQ));
+        mtp_set(M_RESETS, mtp_get(M_RESETS).wrapping_add(1));
+    }
+
+    /// Keep the file-transfer pipes going: a transfer from the computer whenever the service has taken the last one, one to it whenever the service filled the buffer.
+    fn pump_mtp(&mut self) {
+        let pa = super::MTP_AT.load(Relaxed);
+        if pa == 0 || !self.configured {
+            return;
+        }
+        if !self.mtp_out_busy && mtp_get(M_OUT_DONE) == mtp_get(M_OUT_SEQ) {
+            let at = pa + 4096;
+            crate::cache::invalidate(at, MTP_LEN as usize);
+            self.mtp_trb(TRB_MOUT, at, MTP_LEN, true);
+            self.mtp_out_busy = self.start(EP_MTP_OUT, TRB_MOUT);
+        }
+        if !self.mtp_in_busy && mtp_get(M_IN_SEQ) != mtp_get(M_IN_DONE) {
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            let at = pa + 4096 + MTP_LEN as usize;
+            let len = mtp_get(M_IN_LEN).min(MTP_LEN);
+            crate::cache::clean(at, len as usize);
+            self.mtp_zlp = mtp_get(M_IN_END) != 0 && len != 0 && len % BULK_MPS == 0;
+            self.mtp_trb(TRB_MIN, at, len, false);
+            self.mtp_in_busy = self.start(EP_MTP_IN, TRB_MIN);
+        }
+        if FILES_CHANGED.swap(false, Relaxed) {
+            // StoreAdded / StoreRemoved of the one storage: an event container of 16 bytes
+            let code: u16 = if FILES.load(Relaxed) { 0x4004 } else { 0x4005 };
+            let mut ev = [0u8; 16];
+            ev[0] = 16;
+            ev[4] = 4;
+            ev[6..8].copy_from_slice(&code.to_le_bytes());
+            ev[12..16].copy_from_slice(&0x0001_0001u32.to_le_bytes());
+            self.end(EP_MTP_EVT); // (one nobody took is dropped)
+            self.put(EVT_BUF, &ev);
+            self.clean(EVT_BUF, 16);
+            self.mtp_trb(TRB_EVT, self.pa + EVT_BUF, 16, false);
+            self.start(EP_MTP_EVT, TRB_EVT);
+        }
     }
 
     /// Keep one transfer of the log going.
@@ -449,7 +586,7 @@ impl Gadget {
             (0x00, 6) if dir_in => {
                 // GET_DESCRIPTOR
                 let (kind, index) = ((value >> 8) as u8, (value & 0xFF) as u8);
-                let mut buf = [0u8; 80];
+                let mut buf = [0u8; 128];
                 let n = match kind {
                     1 => copy(&mut buf, &DEVICE),
                     2 => {
@@ -462,7 +599,7 @@ impl Gadget {
                         let n = copy(&mut buf, &CONFIG);
                         buf[1] = 7;
                         // (other-speed: full speed, bulk packets of 64)
-                        for off in [CFG_BULK_OUT_MPS, CFG_BULK_IN_MPS] {
+                        for off in [CFG_BULK_OUT_MPS, CFG_BULK_IN_MPS, CFG_MTP_IN_MPS, CFG_MTP_OUT_MPS] {
                             buf[off] = 64;
                             buf[off + 1] = 0;
                         }
@@ -507,6 +644,18 @@ impl Gadget {
                 crate::kprintln!("[usbdev] port {} by the host", if self.open { "opened" } else { "closed" });
                 self.stage = Stage::WantStatus { three: false, out: false };
             }
+            // MTP: what Windows and libmtp ask to learn that the third interface is one (the "OS descriptor", named by string 0xEE)
+            (0x40, MS_VENDOR) if dir_in && s[4] == 4 => self.data_in(&MS_COMPAT_ID, len),
+            // MTP's class requests: cancel, reset, and the status asked after either
+            (0x20, 0x64) if class && !dir_in => {
+                self.mtp_reset();
+                self.stage = Stage::WantDataOut(len.min(64));
+            }
+            (0x20, 0x66) if class && !dir_in => {
+                self.mtp_reset();
+                self.stage = Stage::WantStatus { three: false, out: false };
+            }
+            (0x20, 0x67) if class && dir_in => self.data_in(&[4, 0, 0x01, 0x20], len),
             _ => return self.stall(),
         }
         // the status stage's direction follows the data stage's
@@ -572,6 +721,27 @@ impl Gadget {
                     self.tx_cur += self.tx_len;
                     self.tx_busy = false;
                 }
+                (EP_MTP_IN, 1) | (EP_MTP_IN, 2) => {
+                    self.active[EP_MTP_IN] = false;
+                    if self.mtp_zlp {
+                        self.mtp_zlp = false;
+                        let at = super::MTP_AT.load(Relaxed) + 4096 + MTP_LEN as usize;
+                        self.mtp_trb(TRB_MIN, at, 0, false);
+                        self.mtp_in_busy = self.start(EP_MTP_IN, TRB_MIN);
+                    } else {
+                        self.mtp_in_busy = false;
+                        mtp_set(M_IN_DONE, mtp_get(M_IN_SEQ));
+                    }
+                }
+                (EP_MTP_OUT, 1) | (EP_MTP_OUT, 2) => {
+                    self.active[EP_MTP_OUT] = false;
+                    self.mtp_out_busy = false;
+                    let got = MTP_LEN.saturating_sub(self.mtp_left(TRB_MOUT));
+                    crate::cache::invalidate(super::MTP_AT.load(Relaxed) + 4096, MTP_LEN as usize);
+                    mtp_set(M_OUT_LEN, got);
+                    mtp_set(M_OUT_SEQ, mtp_get(M_OUT_SEQ).wrapping_add(1));
+                }
+                (EP_MTP_EVT, 1) | (EP_MTP_EVT, 2) => self.active[EP_MTP_EVT] = false,
                 (EP_BULK_OUT, 1) | (EP_BULK_OUT, 2) => {
                     self.active[EP_BULK_OUT] = false;
                     self.invalidate(TRB_BOUT, 16);
@@ -738,6 +908,7 @@ impl Gadget {
         for ep in [EP_BULK_IN, EP_BULK_OUT] {
             self.end(ep);
         }
+        self.mtp_reset();
         w(DALEPENA, r(DALEPENA) & 3);
         self.configured = false;
         self.open = false;
@@ -824,8 +995,14 @@ fn string(index: u8, out: &mut [u8]) -> usize {
             return 4;
         }
         1 => b"Metallium-OS",
-        2 => b"Metallium-OS serial log",
+        2 => b"MetalliumOS phone",
         3 => b"0001",
+        4 => b"MTP",
+        0xEE => {
+            // "MSFT100" and the vendor request that asks for the compatible ID
+            out[..18].copy_from_slice(&[18, 3, b'M', 0, b'S', 0, b'F', 0, b'T', 0, b'1', 0, b'0', 0, b'0', 0, MS_VENDOR, 0]);
+            return 18;
+        }
         _ => return 0,
     };
     out[0] = 2 + 2 * text.len() as u8;
@@ -838,14 +1015,20 @@ fn string(index: u8, out: &mut [u8]) -> usize {
 }
 
 // ---- descriptors (USB 2.0 chapter 9; CDC 1.2 and PSTN 1.2 for the ACM function) -------------------------------------------------------------------
-const DEVICE: [u8; 18] = [18, 1, 0x00, 0x02, 0x02, 0, 0, 64, 0x09, 0x12, 0x01, 0x00, 0x00, 0x01, 1, 2, 3, 1];
-const QUALIFIER: [u8; 10] = [10, 6, 0x00, 0x02, 0x02, 0, 0, 64, 1, 0];
+// (class EF/02/01: several functions, grouped by interface associations; release 2.00, so a computer that kept what the serial port alone looked like reads again)
+const DEVICE: [u8; 18] = [18, 1, 0x00, 0x02, 0xEF, 0x02, 0x01, 64, 0x09, 0x12, 0x01, 0x00, 0x00, 0x02, 1, 2, 3, 1];
+const QUALIFIER: [u8; 10] = [10, 6, 0x00, 0x02, 0xEF, 0x02, 0x01, 64, 1, 0];
 /// Where the two bulk endpoints' packet sizes are in `CONFIG` (low byte; the high byte follows).
 const CFG_BULK_OUT_MPS: usize = 65;
 const CFG_BULK_IN_MPS: usize = 72;
-const CONFIG: [u8; 80 - 5] = [
-    // configuration: 75 bytes, 2 interfaces, value 1, self powered
-    9, 2, 75, 0, 2, 1, 0, 0xC0, 50,
+const CFG_MTP_IN_MPS: usize = 88;
+const CFG_MTP_OUT_MPS: usize = 95;
+/// The vendor request of the OS descriptor, and its answer: interface 2 is compatible with "MTP".
+const MS_VENDOR: u8 = 0x4D;
+const MS_COMPAT_ID: [u8; 40] = [40, 0, 0, 0, 0x00, 0x01, 4, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 1, b'M', b'T', b'P', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+const CONFIG: [u8; 105] = [
+    // configuration: 105 bytes, 3 interfaces, value 1, self powered
+    9, 2, 105, 0, 3, 1, 0, 0xC0, 50,
     // interface association: the two interfaces are one ACM function
     8, 0x0B, 0, 2, 0x02, 0x02, 0x00, 0,
     // communication interface: one interrupt endpoint
@@ -859,6 +1042,11 @@ const CONFIG: [u8; 80 - 5] = [
     9, 4, 1, 0, 2, 0x0A, 0, 0, 0,
     7, 5, 0x02, 2, 0x00, 0x02, 0,
     7, 5, 0x81, 2, 0x00, 0x02, 0,
+    // file transfer (MTP): bulk IN 2, bulk OUT 3, event interrupt IN 4
+    9, 4, 2, 0, 3, 0xFF, 0xFF, 0x00, 4,
+    7, 5, 0x82, 2, 0x00, 0x02, 0,
+    7, 5, 0x03, 2, 0x00, 0x02, 0,
+    7, 5, 0x84, 3, 28, 0, 6,
 ];
 
 // ---- the SMMU --------------------------------------------------------------------------------------------------------------------------------
@@ -1045,8 +1233,11 @@ pub fn start() -> Result<(), &'static str> {
             ev_pos: 0,
             stage: Stage::Setup,
             nrdy: 0,
-            rsc: [0; 8],
-            active: [false; 8],
+            rsc: [0; 16],
+            active: [false; 16],
+            mtp_in_busy: false,
+            mtp_out_busy: false,
+            mtp_zlp: false,
             configured: false,
             open: false,
             tx_cur: 0,
@@ -1106,6 +1297,7 @@ pub fn poll() {
         gd.event(ev);
     }
     gd.pump();
+    gd.pump_mtp();
 }
 
 /// From now on the controller's own interrupt drives it: events interrupt (SPI 133, routed to core 0), and a new line of log asks for one (`kick`). Until this is called the
