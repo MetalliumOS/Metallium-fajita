@@ -441,6 +441,11 @@ pub fn map_devices(l1: &mut [u64; 512]) {
 static PAS_BUSY: AtomicBool = AtomicBool::new(false);
 
 /// `COPROC_START`: the audio DSP is coprocessor 1 (`audio.rs`, the audio service's to start), the GPU's zap shader 2 (`gpu_sec.rs`, the display driver's).
+/// The "USB control" switch (`POWER` op 3): whether the computer on the cable is listened to and sent the log. Off at every start (the session service restores a remembered "on").
+pub fn usb_control(arg: u64) -> i64 {
+    usbdev::control(arg)
+}
+
 pub fn coproc_start(role: u8, id: u64) -> i64 {
     let load = match (role, id) {
         (20, 1) => audio::coproc_start as fn(u64) -> i64,

@@ -80,6 +80,6 @@ for line in seen.decode(errors="replace").splitlines():
 if not done:
     if received:
         sys.exit("the phone received the package (CRC matches) but has not said it installed it: it may still be busy, look at its log before pushing again")
-    sys.exit("no answer from the phone: it did not even receive the package (is it a FAJITA_USB_PUSH build, with somebody logged in?)")
+    sys.exit("no answer from the phone: it did not even receive the package (is \"USB control\" on in Settings > Developer options, with somebody logged in?)")
 if not any(l.startswith(f"[push] {pid}:") and ("started again (ok)" in l or "not running" in l or "the task was ended" in l) for l in seen.decode(errors="replace").splitlines()):
     sys.exit(1)

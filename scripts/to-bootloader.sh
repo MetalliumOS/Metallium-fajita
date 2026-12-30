@@ -10,6 +10,7 @@
 #   each crash+reset cycle decrements the boot-slot retry count by one and after a few cycles
 #   ABL sees count=0 and auto-enters fastboot mode without any button press.
 # If the phone is already in LineageOS or fastboot it just carries on from there.
+# Metallium takes the command only while "USB control" is on (Settings > Developer options; off until somebody turns it on).
 set -e
 HERE="$(cd "$(dirname "$0")" && pwd)"
 
@@ -55,4 +56,4 @@ for attempt in $(seq 1 10); do
     fastboot devices 2>/dev/null | grep -q . && { echo "in fastboot"; exit 0; }
     adb devices 2>/dev/null | grep -q "device$" && { adb reboot bootloader; sleep 15; fastboot devices | grep -q . && { echo "in fastboot"; exit 0; }; }
 done
-echo "the phone did not reach fastboot after 10 attempts" >&2; exit 1
+echo "the phone did not reach fastboot after 10 attempts: is \"USB control\" on (Settings > Developer options)? Else hold Vol Up + Power." >&2; exit 1

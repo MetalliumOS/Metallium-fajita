@@ -97,6 +97,27 @@ const EP0_BUF: usize = 0x300;
 const TX_BUF: usize = 0x400;
 const RX_BUF: usize = 0x600;
 const BULK_MPS: u32 = 512;
+/// The "USB control" switch (Settings, Developer options): off at every start, until the session service turns a remembered "on" back. Off, the computer on the cable gets nothing and can do nothing: no log (screen dumps travel in it),
+/// and what it sends (restart commands, `load`: apps and drivers, touches) is thrown away. The port itself stays enumerated.
+static ALLOWED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Set when the switch goes off: a half-typed command or a half-received `load` is forgotten before the next byte is looked at.
+static FORGET: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// `arg` 0 off, 1 on, 2 asks; answers 0 or 1.
+pub fn control(arg: u64) -> i64 {
+    if !UP.load(Relaxed) {
+        return crate::syscall::E_NOSYS;
+    }
+    if arg < 2 && ALLOWED.swap(arg == 1, Relaxed) != (arg == 1) {
+        if arg == 0 {
+            FORGET.store(true, Relaxed);
+        }
+        crate::kprintln!("[usbdev] USB control {}", if arg == 1 { "on" } else { "off" });
+        kick();
+    }
+    ALLOWED.load(Relaxed) as i64
+}
+
 /// One bulk-OUT transfer takes up to this many bytes (four packets; a short packet ends it earlier).
 const RX_LEN: u32 = 4 * BULK_MPS;
 
@@ -363,7 +384,7 @@ impl Gadget {
     /// Keep one transfer of the log going.
     fn pump(&mut self) {
         TX_IDLE.store(self.configured && !self.tx_busy, Relaxed);
-        if !self.configured || self.tx_busy {
+        if !self.configured || self.tx_busy || !ALLOWED.load(Relaxed) {
             return;
         }
         let total = ramlog::total();
@@ -559,6 +580,11 @@ impl Gadget {
                     let got = RX_LEN.saturating_sub(left).min(RX_LEN) as u64;
                     self.rx_bytes += got;
                     self.invalidate(RX_BUF, RX_LEN as usize);
+                    if FORGET.swap(false, Relaxed) {
+                        (self.rx_len, self.load_left, self.load_len) = (0, 0, 0);
+                    }
+                    // (USB control off: what came is not looked at)
+                    let got = if ALLOWED.load(Relaxed) { got } else { 0 };
                     let mut i = 0usize;
                     while (i as u64) < got {
                         if self.load_left > 0 {
@@ -576,7 +602,7 @@ impl Gadget {
                         }
                     }
                     self.rx_busy = false;
-                    if self.logged < 40 && self.load_len == 0 {
+                    if self.logged < 40 && self.load_len == 0 && got > 0 {
                         self.logged += 1;
                         crate::kprintln!("[usbdev] {got} bytes from the host ({} so far)", self.rx_bytes);
                     }
