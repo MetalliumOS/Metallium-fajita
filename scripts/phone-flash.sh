@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
-# Flash the built image, boot it, and send the modem its firmware (scripts/usb-load.py). A FAJITA_MODEM_LOAD image waits for that load after every boot; without it
-# the Wi-Fi has nothing to talk to and Settings' Scan does nothing.
+# Flash the built image and boot it. An image with the modem firmware in it (FAJITA_MODEM_BUNDLE, as scripts/gui-image.sh builds) needs nothing more; a
+# FAJITA_MODEM_LOAD image without it waits for the firmware over USB after every boot (scripts/usb-load.py, sent here): without it the Wi-Fi does not work.
 #   scripts/phone-flash.sh [log-file]      (the boot log is read for 40 s first; the load log is <log-file>.modem)
 HERE="$(cd "$(dirname "$0")" && pwd)"
 M="${RVP:-$HOME/Downloads/rvp/firmware}/modem"

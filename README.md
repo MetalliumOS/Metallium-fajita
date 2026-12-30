@@ -45,7 +45,7 @@ MetalliumOS itself (Apache-2.0 OR MIT) contains none of this code, and nothing f
 | `scripts/build-metallium.sh` | stage the general tree, lay the overlay over it, build, pack `boot.img` |
 | `scripts/pull-device-info.sh` | read-only: copy the phone's device tree and key facts into `boot/live/` (git-ignored) |
 | `scripts/boot-ram.sh` | flash the image to `boot_a` and reboot (this phone's boot loader refuses a RAM-only `fastboot boot` of it) |
-| `scripts/gui-image.sh`, `scripts/phone-flash.sh` | build the image with the desktop; flash it and send the modem its firmware |
+| `scripts/gui-image.sh`, `scripts/phone-flash.sh` | build the image with the desktop; flash it |
 | `scripts/phone-push.sh` | replace programs, the window service or drivers on the running phone |
 
 Input is the general tree's input driver with the touchscreen and the keys hooked in by the build script. In a `FAJITA_USB_HOST=1` build it also
@@ -75,10 +75,10 @@ sibling repositories when they are not next to the general tree (`METALLIUM_AUDI
 ```sh
 scripts/gui-image.sh         # the image with the desktop and all drivers (pulls the latest repos; --no-pull does not; needs the vendor firmware, see the script)
 scripts/to-bootloader.sh     # to fastboot, without buttons
-scripts/phone-flash.sh       # flash, boot, and send the modem its firmware
+scripts/phone-flash.sh       # flash and boot
 ```
 
-After any later boot the modem waits for its firmware again: `python3 -I scripts/usb-load.py <firmware dir>/modem`. `scripts/usb-cmd.sh reboot` restarts the phone. Hold **volume-down** while it starts to run the self-test suite instead of the console.
+The modem firmware is inside the image (`FAJITA_MODEM_BUNDLE`), so no computer is needed after a reboot; such a `boot.img` holds proprietary firmware and must not be shared. An image built without the bundle waits for `python3 -I scripts/usb-load.py <firmware dir>/modem` after every boot. `scripts/usb-cmd.sh reboot` restarts the phone. Hold **volume-down** while it starts to run the self-test suite instead of the console.
 
 ## Debug builds
 `FAJITA_SCREENLOG=1` keeps the kernel log on the screen for the whole run (a restart cannot carry the log out: the phone resets cold and the pstore header decays, so LineageOS

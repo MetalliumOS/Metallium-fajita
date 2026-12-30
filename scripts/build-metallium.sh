@@ -302,9 +302,17 @@ if [ -n "${FAJITA_WLAN:-}" ]; then
     # and the WLAN chip's board data (the phone's own bdwlan.bin, beside it): image 13
     [ -f "$FAJITA_WLAN_FW/bdwlan.bin" ] && WLAN_BDF="$FAJITA_WLAN_FW/bdwlan.bin"
 fi
+# the modem image's segments (FAJITA_MODEM_BUNDLE=<directory with modem.mdt and modem.bNN>, with FAJITA_MODEM_LOAD): image 14, which the kernel unpacks into the modem's
+# staging buffer at boot, so no computer has to send them
+MODEM_FW=""
+if [ -n "${FAJITA_MODEM_BUNDLE:-}" ]; then
+    [ -n "${FAJITA_MODEM_LOAD:-}" ] || { echo "FAJITA_MODEM_BUNDLE needs FAJITA_MODEM_LOAD=1" >&2; exit 1; }
+    MODEM_FW="$OUT/modem-segments.bin"
+    python3 -I "$HERE/scripts/usb-load.py" "$FAJITA_MODEM_BUNDLE" --out "$MODEM_FW" >/dev/null || { echo "cannot read the modem image in $FAJITA_MODEM_BUNDLE" >&2; exit 1; }
+fi
 # (the images are packed with the project's own Zstandard encoder, which the kernel's allocation-free decoder reads: tools/fwzstd)
 ( cd "$HERE/tools/fwzstd" && cargo build --release --offline -q ) || { echo "cannot build tools/fwzstd" >&2; exit 1; }
-FWZSTD="$HERE/tools/fwzstd/target/release/fwzstd" python3 "$HERE/scripts/mkfwarchive.py" "$DISK" "$RAMDISK" "1=${FAJITA_MBA:-}" "2=${FAJITA_MODEM_META:-}" "3=${FAJITA_MODEM_HEAD:-}" "6=$GMU_BIN" "7=$SQE_BIN" "8=$TFA_BIN" "4=$ADSP_BIN" "5=$ZAP_BIN" "9=$IPA_BIN" "12=$WLAN_DSP" "13=$WLAN_BDF"
+FWZSTD="$HERE/tools/fwzstd/target/release/fwzstd" python3 "$HERE/scripts/mkfwarchive.py" "$DISK" "$RAMDISK" "1=${FAJITA_MBA:-}" "2=${FAJITA_MODEM_META:-}" "3=${FAJITA_MODEM_HEAD:-}" "6=$GMU_BIN" "7=$SQE_BIN" "8=$TFA_BIN" "4=$ADSP_BIN" "5=$ZAP_BIN" "9=$IPA_BIN" "12=$WLAN_DSP" "13=$WLAN_BDF" "14=$MODEM_FW"
 
 # boot image header version 0 (kernel + appended tree + ramdisk), 4 KiB pages, the offsets LineageOS uses for this phone. The OS version and
 # patch level only matter to the keymaster; they are set to the installed LineageOS's so ABL has nothing to complain about.

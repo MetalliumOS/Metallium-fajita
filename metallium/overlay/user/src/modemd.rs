@@ -3419,7 +3419,7 @@ fn crc_update(c: u32, b: u8) -> u32 {
     CRC[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8)
 }
 
-/// The modem image over USB: wait for the kernel's `load` to finish (the host sent the segments' bytes), check the staged copy against the kernel's CRC-32, copy each segment to its
+/// The modem image: wait until the kernel's staging buffer is full (from the boot image, or a `load` from the host), check the staged copy against the kernel's CRC-32, copy each segment to its
 /// address in the modem's memory, read it back, and compare the CRC-32 of the two copies segment by segment.
 fn deliver() {
     if mem_map(SLOT_STAGE, STAGE_VA, false) != 0 {
@@ -3429,7 +3429,11 @@ fn deliver() {
     let hdr = va(STAGE_VA) as *const u32;
     // SAFETY: the first page of the mapped staging buffer; aligned 32-bit volatile reads.
     let word = |i: usize| unsafe { read_volatile(hdr.add(i)) };
-    println!("[modemd] load: waiting for the host (scripts/usb-load.py)");
+    if word(0) == 0x4441_4F4C && word(1) == 1 {
+        println!("[modemd] load: the modem image is there (from the boot image)");
+    } else {
+        println!("[modemd] load: waiting for the host (scripts/usb-load.py)");
+    }
     let total: u64 = segments().map(|(_, f, _)| f as u64).sum();
     // (a `load` that is not the modem image, such as a program pushed over USB by `phone-push.sh` while this waits, is ignored: the buffer is shared, and the next load is waited for)
     let mut skip = u32::MAX;

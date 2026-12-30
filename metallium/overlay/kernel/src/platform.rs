@@ -883,8 +883,16 @@ pub const OBJ_MSS_STAGE: u16 = PLATFORM_EXT_FIRST + 37;
 /// written; entry `n` is the four words at 4 + 4 * (n % 60): [kind (0 down, 1 move, 2 up), x, y (pixels), n].
 pub const OBJ_INJECT: u16 = PLATFORM_EXT_FIRST + 47;
 pub static INJECT_AT: AtomicUsize = AtomicUsize::new(0);
-/// The staging buffer's size: the modem image's 57.5 MiB of segments, rounded up, and the header page; 16 MiB for packages alone (FAJITA_USB_PUSH).
-pub const STAGE_PAGES: usize = if option_env!("FAJITA_MODEM_LOAD").is_some() { 15360 + 1 } else { 4096 + 1 };
+/// The modem's staging buffer (FAJITA_MODEM_LOAD): the modem image's 57.5 MiB of segments, rounded up, and the header page.
+pub const STAGE_PAGES: usize = 15360 + 1;
+/// The buffer of the USB `load` command in FAJITA_USB_PUSH builds (packages and drivers): 16 MiB and the header page. Its own memory, so a push never overwrites the modem
+/// image, which a restarted modem driver reads again.
+pub const PUSH_PAGES: usize = 4096 + 1;
+/// The size of the buffer the `load` command fills ([`STAGE_AT`]).
+pub const LOAD_PAGES: usize = if option_env!("FAJITA_USB_PUSH").is_some() { PUSH_PAGES } else { STAGE_PAGES };
+pub const OBJ_PUSH_STAGE: u16 = PLATFORM_EXT_FIRST + 90;
+/// Physical address of the modem's staging buffer (0: none).
+pub static MODEM_STAGE_AT: AtomicUsize = AtomicUsize::new(0);
 /// The conductor's slot for the staging buffer in FAJITA_USB_PUSH builds (the contract is the general tree's `user/src/programs.rs`, `dev_push`: a program package the host
 /// sent, installed for the session and restarted without a new boot). Debugging only: anyone with the cable can replace a program then (it must still be signed with a key
 /// the image trusts), so such a build is never shared.
@@ -954,14 +962,14 @@ static FW_AT: (AtomicUsize, AtomicUsize) = (AtomicUsize::new(0), AtomicUsize::ne
 pub const FW_ADSP: u32 = 4;
 pub const FW_ZAP: u32 = 5;
 pub const FW_IPA: u32 = 9;
+/// The modem image's segments (FAJITA_MODEM_BUNDLE), unpacked at boot into the modem's staging buffer ([`OBJ_MSS_STAGE`]).
+pub const FW_MODEM: u32 = 14;
 
 /// What the packer's blocks need as scratch in the decoder (`scripts/mkfwarchive.py`, `BLOCK`), in pages.
 const FW_SCRATCH_PAGES: usize = 8;
 
-/// Call `f` with image `id` of the firmware archive. The archive's table (see `user/src/fwd.rs`) is checked against the archive's size, so a bad table gives `None`. An image stored packed
-/// (a Zstandard frame) is unpacked first into frames taken for the purpose and given back after `f`; `None` too when there is no memory for them or the frame is bad. The kernel only passes
-/// these bytes to the secure monitor, which decides whether they are genuine; no task can write the archive (the store maps it read-only).
-pub fn fw_with<R>(id: u32, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+/// Image `id` of the archive: the stored bytes and the real length.
+fn fw_find(id: u32) -> Option<(&'static [u8], usize)> {
     let (pa, len) = (FW_AT.0.load(Relaxed), FW_AT.1.load(Relaxed));
     if pa == 0 || len < 8 {
         return None;
@@ -978,38 +986,60 @@ pub fn fw_with<R>(id: u32, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
             continue;
         }
         let (off, stored, raw) = (le(e + 4)?, le(e + 8)?, le(e + 12)?);
-        let packed = a.get(off..off.checked_add(stored)?)?;
-        if stored == raw {
-            return Some(f(packed));
-        }
-        if stored > raw || raw > 64 << 20 {
-            return None;
-        }
-        let pages = raw.div_ceil(mem::PAGE);
-        let Some(at) = mem::alloc_contig(pages + FW_SCRATCH_PAGES, mem::OWNER_KERNEL) else {
-            kprintln!("[fw] no contiguous memory to unpack image {id} ({raw} bytes)");
-            return None;
-        };
-        // SAFETY: the run just allocated is `pages` pages for the image and `FW_SCRATCH_PAGES` for the decoder, both ours alone until freed below.
-        let (out, scratch) = unsafe {
-            (
-                core::slice::from_raw_parts_mut(crate::frame::phys::va(at) as *mut u8, raw),
-                core::slice::from_raw_parts_mut(crate::frame::phys::va(at + pages * mem::PAGE) as *mut u8, FW_SCRATCH_PAGES * mem::PAGE),
-            )
-        };
-        let r = match metallium_zstd::lite::decompress_with(packed, out, scratch) {
-            Ok(n) if n == raw => Some(f(out)),
-            _ => {
-                kprintln!("[fw] image {id}: the stored frame does not unpack to {raw} bytes");
-                None
-            }
-        };
-        for p in 0..pages + FW_SCRATCH_PAGES {
-            mem::free(at + p * mem::PAGE);
-        }
-        return r;
+        return (stored <= raw && raw <= 64 << 20).then_some((a.get(off..off.checked_add(stored)?)?, raw));
     }
     None
+}
+
+/// Unpack image `id` into the start of `out` (no second copy of a large image): its length, or `None` when there is none, it does not fit or does not unpack.
+fn fw_into(id: u32, out: &mut [u8]) -> Option<usize> {
+    let (packed, raw) = fw_find(id)?;
+    let out = out.get_mut(..raw)?;
+    if packed.len() == raw {
+        out.copy_from_slice(packed);
+        return Some(raw);
+    }
+    let at = mem::alloc_contig(FW_SCRATCH_PAGES, mem::OWNER_KERNEL)?;
+    // SAFETY: the run just allocated, ours alone until freed below.
+    let scratch = unsafe { core::slice::from_raw_parts_mut(crate::frame::phys::va(at) as *mut u8, FW_SCRATCH_PAGES * mem::PAGE) };
+    let r = metallium_zstd::lite::decompress_with(packed, out, scratch);
+    for p in 0..FW_SCRATCH_PAGES {
+        mem::free(at + p * mem::PAGE);
+    }
+    (r == Ok(raw)).then_some(raw)
+}
+
+/// Call `f` with image `id` of the firmware archive. The archive's table (see `user/src/fwd.rs`) is checked against the archive's size, so a bad table gives `None`. An image stored packed
+/// (a Zstandard frame) is unpacked first into frames taken for the purpose and given back after `f`; `None` too when there is no memory for them or the frame is bad. The kernel only passes
+/// these bytes to the secure monitor, which decides whether they are genuine; no task can write the archive (the store maps it read-only).
+pub fn fw_with<R>(id: u32, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    let (packed, raw) = fw_find(id)?;
+    if packed.len() == raw {
+        return Some(f(packed));
+    }
+    let pages = raw.div_ceil(mem::PAGE);
+    let Some(at) = mem::alloc_contig(pages + FW_SCRATCH_PAGES, mem::OWNER_KERNEL) else {
+        kprintln!("[fw] no contiguous memory to unpack image {id} ({raw} bytes)");
+        return None;
+    };
+    // SAFETY: the run just allocated is `pages` pages for the image and `FW_SCRATCH_PAGES` for the decoder, both ours alone until freed below.
+    let (out, scratch) = unsafe {
+        (
+            core::slice::from_raw_parts_mut(crate::frame::phys::va(at) as *mut u8, raw),
+            core::slice::from_raw_parts_mut(crate::frame::phys::va(at + pages * mem::PAGE) as *mut u8, FW_SCRATCH_PAGES * mem::PAGE),
+        )
+    };
+    let r = match metallium_zstd::lite::decompress_with(packed, out, scratch) {
+        Ok(n) if n == raw => Some(f(out)),
+        _ => {
+            kprintln!("[fw] image {id}: the stored frame does not unpack to {raw} bytes");
+            None
+        }
+    };
+    for p in 0..pages + FW_SCRATCH_PAGES {
+        mem::free(at + p * mem::PAGE);
+    }
+    r
 }
 /// The last 16 bytes of the initrd when it carries an archive: this magic, then the archive's length in bytes. The archive (a multiple of 8 bytes) lies right before them, after the disk image
 /// (padded to whole pages by `scripts/build-metallium.sh`).
@@ -1200,7 +1230,7 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
         grant(1, Kind::Memory, OBJ_FW_ARCHIVE, R_MAP | R_INFO); // read-only: the store never writes it
     }
     if role == 0 && option_env!("FAJITA_USB_PUSH").is_some() && STAGE_AT.load(Relaxed) != 0 {
-        grant(PUSH_SLOT, Kind::Memory, OBJ_MSS_STAGE, R_MAP); // read-only: what the host pushed
+        grant(PUSH_SLOT, Kind::Memory, OBJ_PUSH_STAGE, R_MAP); // read-only: what the host pushed
     }
     if role == 25 {
         if FW_UP.load(Relaxed) {
@@ -1218,8 +1248,8 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
         grant(6, Kind::Memory, OBJ_MSS_MBA, R_MAP | R_WRITE | R_INFO);
         grant(7, Kind::Memory, OBJ_MSS_META, R_MAP | R_WRITE | R_INFO);
         grant(8, Kind::Memory, OBJ_MSS_REGION, R_MAP | R_WRITE | R_INFO);
-        if STAGE_AT.load(Relaxed) != 0 {
-            grant(10, Kind::Memory, OBJ_MSS_STAGE, R_MAP | R_INFO); // what the host sent over the USB port
+        if MODEM_STAGE_AT.load(Relaxed) != 0 {
+            grant(10, Kind::Memory, OBJ_MSS_STAGE, R_MAP | R_INFO); // the modem image's segments: from the boot image, or sent over the USB port
             grant(11, Kind::Memory, OBJ_SMEM_ALL, R_MAP | R_WRITE | R_INFO); // the shared memory, to see whether the modem's firmware runs
             grant(16, Kind::Memory, OBJ_MSS_MBOX, R_MAP | R_WRITE | R_INFO); // the apps' mailbox to the other processors' interrupts (the SMP2P handshake's kick)
             grant(17, Kind::Memory, OBJ_MSS_MUTEX, R_MAP | R_WRITE | R_INFO); // the shared memory's hardware lock
@@ -1373,22 +1403,40 @@ fn gpu3d() {
     kprintln!("[gpu3d] the GPU's memory is set aside at {pa:#x}; the display driver brings it up");
 }
 
+/// Fill the modem's staging buffer at `pa`: from the boot image's firmware archive (FAJITA_MODEM_BUNDLE), else it is left for the USB `load` command.
+fn modem_stage(pa: usize) {
+    // SAFETY: the header page of kernel owned memory just allocated: no stale header is read as a load.
+    unsafe { core::ptr::write_bytes(crate::frame::phys::va(pa) as *mut u8, 0, mem::PAGE) };
+    crate::cache::clean(pa, mem::PAGE);
+    // SAFETY: the data pages after the header page of the same run, ours alone until a task is given the object.
+    let data = unsafe { core::slice::from_raw_parts_mut(crate::frame::phys::va(pa + mem::PAGE) as *mut u8, (STAGE_PAGES - 1) * mem::PAGE) };
+    if let Some(n) = fw_into(FW_MODEM, data) {
+        usbdev::publish_loaded(pa, n);
+        kprintln!("[dev] modem image: {n} bytes unpacked from the boot image");
+    } else if option_env!("FAJITA_USB_PUSH").is_none() {
+        STAGE_AT.store(pa, Relaxed);
+        kprintln!("[dev] modem image: not in the boot image; send it over USB (scripts/usb-load.py)");
+    } else {
+        kprintln!("[dev] modem image: not in the boot image (build with FAJITA_MODEM_BUNDLE)");
+    }
+}
+
 pub fn probe_devices() {
     ram_disk();
     // (the display's buffers and the GPU's 256 MiB, before the other buffers: the GPU needs one run below 4 GiB, and each allocation after the first ones may cut the low memory up)
     display();
     gpu3d();
-    if option_env!("FAJITA_USB_PUSH").is_some() && option_env!("FAJITA_MODEM_LOAD").is_none() {
-        match mem::alloc_contig(STAGE_PAGES, mem::OWNER_KERNEL) {
+    if option_env!("FAJITA_USB_PUSH").is_some() {
+        match mem::alloc_contig(PUSH_PAGES, mem::OWNER_KERNEL) {
             Some(pa) => {
                 // SAFETY: the header page of kernel owned memory just allocated, in the direct map: no stale header is read as a package.
                 unsafe { core::ptr::write_bytes(crate::frame::phys::va(pa) as *mut u8, 0, 4096) };
                 crate::cache::clean(pa, 4096);
-                set(OBJ_MSS_STAGE, ObjKind::Dma, pa, STAGE_PAGES, 0);
+                set(OBJ_PUSH_STAGE, ObjKind::Dma, pa, PUSH_PAGES, 0);
                 STAGE_AT.store(pa, Relaxed);
-                kprintln!("[dev] staging buffer for packages pushed over USB (`load`): {} MiB at {pa:#x}", STAGE_PAGES * mem::PAGE >> 20);
+                kprintln!("[dev] staging buffer for packages pushed over USB (`load`): {} MiB at {pa:#x}", PUSH_PAGES * mem::PAGE >> 20);
             }
-            None => kprintln!("[dev] no contiguous memory for the {} MiB push buffer", STAGE_PAGES * mem::PAGE >> 20),
+            None => kprintln!("[dev] no contiguous memory for the {} MiB push buffer", PUSH_PAGES * mem::PAGE >> 20),
         }
     }
     if option_env!("FAJITA_MODEM_LOAD").is_some() {
@@ -1451,10 +1499,10 @@ pub fn probe_devices() {
         match mem::alloc_contig(STAGE_PAGES, mem::OWNER_KERNEL) {
             Some(pa) => {
                 set(OBJ_MSS_STAGE, ObjKind::Dma, pa, STAGE_PAGES, 0);
-                STAGE_AT.store(pa, Relaxed);
-                kprintln!("[dev] staging buffer for the USB `load` command: {} MiB at {pa:#x}", STAGE_PAGES * mem::PAGE >> 20);
+                MODEM_STAGE_AT.store(pa, Relaxed);
+                modem_stage(pa);
             }
-            None => kprintln!("[dev] no contiguous memory for the {} MiB staging buffer", STAGE_PAGES * mem::PAGE >> 20),
+            None => kprintln!("[dev] no contiguous memory for the {} MiB modem staging buffer", STAGE_PAGES * mem::PAGE >> 20),
         }
     }
     // The input task: the general registry starts it for a keyboard device, so the keyboard's objects exist (as empty pages: the virtio

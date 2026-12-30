@@ -33,7 +33,8 @@ const MAX_ID: usize = 13;
 
 const SVC_EP: u64 = 0;
 const SLOT_ARCHIVE: u64 = 1;
-const ARCHIVE_VA: usize = 0xB000_0000;
+/// (below the copies: with the modem image in it the archive is over 40 MiB, and a mapping that ran into [`COPY_VA`]'s slots left no room for the first images' copies)
+const ARCHIVE_VA: usize = 0xA800_0000;
 const COPY_VA: usize = 0xB100_0000; // + id * 0x100_0000: the copies the clients get, as mapped by the store (big handles, 16 MiB apart)
 const ROLE_MODEM: u64 = 25;
 const ROLE_GPU: u64 = 12;

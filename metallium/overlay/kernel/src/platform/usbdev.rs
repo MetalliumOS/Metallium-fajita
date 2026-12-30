@@ -654,8 +654,8 @@ impl Gadget {
         let pa = super::STAGE_AT.load(core::sync::atomic::Ordering::Relaxed);
         if pa == 0 {
             crate::kprintln!("[usbdev] load: this build has no staging buffer (FAJITA_MODEM_LOAD, FAJITA_USB_PUSH)");
-        } else if n == 0 || n > ((super::STAGE_PAGES - 1) * 4096) as u64 {
-            crate::kprintln!("[usbdev] load: {n} bytes do not fit the staging buffer ({} bytes)", (super::STAGE_PAGES - 1) * 4096);
+        } else if n == 0 || n > ((super::LOAD_PAGES - 1) * 4096) as u64 {
+            crate::kprintln!("[usbdev] load: {n} bytes do not fit the staging buffer ({} bytes)", (super::LOAD_PAGES - 1) * 4096);
         } else {
             self.load_left = n;
             self.load_len = n;
@@ -719,6 +719,15 @@ impl Gadget {
         self.rx_busy = false;
         self.config_value = 0;
     }
+}
+
+/// Mark the staging buffer at `pa` as holding `len` bytes after its header page, as a finished `load` does (the modem image the boot image carries).
+pub fn publish_loaded(pa: usize, len: usize) {
+    // SAFETY: the caller filled `len` bytes after the header page of its buffer; the kernel's direct map.
+    let data = unsafe { core::slice::from_raw_parts(crate::frame::phys::va(pa + 4096) as *const u8, len) };
+    let crc = !data.iter().fold(!0u32, |c, &b| CRC[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8));
+    crate::cache::clean(pa + 4096, len);
+    Gadget::stage_header(pa, 1, len as u64, crc);
 }
 
 /// `load <bytes>` at the end of a typed line (leftovers in front are ignored): the byte count.

@@ -2,6 +2,7 @@
 """Send the modem image's segments to the phone over the USB serial port (FAJITA_MODEM_LOAD builds).
 
 usage: usb-load.py MODEM_DIR [PORT]
+       usb-load.py MODEM_DIR --out FILE    (only write the bytes to FILE: scripts/build-metallium.sh puts them in the image, FAJITA_MODEM_BUNDLE)
 
 MODEM_DIR holds modem.mdt and the segment files modem.bNN (the Linux firmware layout). The segments' file bytes are sent back to back in the metadata's order (the
 order `modemd` walks them: loadable, not the hash segment, not empty), after the line `load <bytes>`. The phone logs a CRC-32 of what it received and `modemd` one per
@@ -27,6 +28,9 @@ for i in range(phnum):
 for pa, n, c in segs:
     print(f"segment at {pa:#x}, {n} bytes, CRC-32 {c:08x}")
 print(f"{len(segs)} segments, {len(data)} bytes, CRC-32 {zlib.crc32(data):08x}", flush=True)
+if port == "--out":
+    open(sys.argv[3], "wb").write(data)
+    sys.exit(0)
 
 fd = os.open(port, os.O_RDWR | os.O_NOCTTY)
 a = termios.tcgetattr(fd)
