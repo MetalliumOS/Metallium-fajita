@@ -2040,7 +2040,7 @@ fn draw_scene(g: Option<&mut Gpu3d>, buffer: usize, w: [u64; 3]) -> u64 {
         match word(0) & 0xFF {
             0 => {
                 // (no clear under a picture that replaces the whole screen: a full-screen pass saved)
-                if e + 1 < n && word(8) & 0xFFFF == 1 {
+                if word(4) == 0 && e + 1 < n && word(8) & 0xFFFF == 1 {
                     let (x, y) = place(word(8 + 3));
                     let (pw, ph) = size(word(8 + 4));
                     if x <= 0 && y <= 0 && x + pw >= sw && y + ph >= sh && g.pics.get(word(9) as usize).copied().flatten().is_some_and(|p| x + pw.min(p.w as i32 - (word(10) & 0xFFFF) as i32) >= sw && y + ph.min(p.h as i32 - (word(10) >> 16) as i32) >= sh) {
@@ -2054,8 +2054,14 @@ fn draw_scene(g: Option<&mut Gpu3d>, buffer: usize, w: [u64; 3]) -> u64 {
                     ok = false;
                     break;
                 };
-                let (fw, fh) = (W as f32, H as f32);
-                for (i, &(px, py)) in [(0.0, 0.0), (fw, 0.0), (fw, fh), (0.0, 0.0), (fw, fh), (0.0, fh)].iter().enumerate() {
+                // (a clear with a size fills that rectangle alone)
+                let (x0, y0, fw, fh) = if word(4) == 0 {
+                    (0.0, 0.0, W as f32, H as f32)
+                } else {
+                    let ((x, y), (cw, ch)) = (place(word(3)), size(word(4)));
+                    (x as f32, y as f32, (x + cw) as f32, (y + ch) as f32)
+                };
+                for (i, &(px, py)) in [(x0, y0), (fw, y0), (fw, fh), (x0, y0), (fw, fh), (x0, fh)].iter().enumerate() {
                     for (j, wd) in a6xx::vertex_words(&a6xx::Vertex { x: px, y: py, rgba }).iter().enumerate() {
                         // SAFETY: inside the pool block just taken (6 vertices of 12 bytes).
                         unsafe { write_volatile((va_ + (i * 3 + j) * 4) as *mut u32, *wd) };
