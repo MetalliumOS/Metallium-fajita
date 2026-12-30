@@ -3,7 +3,7 @@
 > Part of [MetalliumOS](https://github.com/MetalliumOS). A board port: it is not in the top-level [MetalliumOS](https://github.com/MetalliumOS/MetalliumOS) clone, because the QEMU build does not need it.
 
 The port of [MetalliumOS](https://github.com/MetalliumOS/Metallium-kernel) to the OnePlus 6T (Qualcomm SDM845, codename *fajita*): the kernel's
-platform layer for the phone and its drivers, the display and disk drivers, the device tree the boot loader needs, and scripts that build a
+platform layer for the phone, its drivers (as user tasks), the device tree the boot loader needs, and scripts that build a
 boot image, flash it and read its log over the USB cable.
 
 **Status: it is the phone's system** (the image is flashed; no other OS is needed). Working today:
@@ -35,36 +35,45 @@ MetalliumOS itself (Apache-2.0 OR MIT) contains none of this code, and nothing f
 | `…/platform/wdog.rs` | switches off the APSS watchdog |
 | `…/platform/geni.rs` | the debug UART (QUP SE9), **off** by default (the pads are inside the phone) |
 | `metallium/overlay/user/src/gpu.rs` | display driver (role 12): 1080x2340, back buffers in RAM, copy to the splash buffer + panel kick |
-| `metallium/overlay/user/src/blk.rs` | block driver (role 4): a RAM disk from the boot image's ramdisk |
+| `metallium/overlay/user/src/blk.rs` | block driver (role 4): the system partition on a RAM disk from the boot image's ramdisk; with `FAJITA_UFS=1` the data partition is on the phone's flash |
+| `metallium/overlay/user/src/ufsd.rs` | the UFS flash driver `blk.rs` uses; it writes only the data region (all of `userdata`) and, with `FAJITA_UFS_MARK=1`, the boot slot flags |
+| `…/user/src/powerd.rs`, `fwd.rs` | the power service (role 24: clocks, pins, supplies) and the firmware store (role 26) |
+| `…/user/src/modemd.rs`, `wlannet.rs` | the modem and Wi-Fi task (role 25) and the network driver `netd` uses (role 18) |
+| `…/user/src/audiod.rs` (and `audiod/`), `camerad.rs` | the audio service (role 20: loudspeaker, microphone) and the camera service (role 28) |
+| `…/user/src/gauge.rs`, `power.rs`, `haptics.rs` | battery gauge, battery status, vibration motor (in the input task) |
 | `boot/fajita.dts` | the minimal device tree appended to the kernel (board ids for ABL, memory and chosen for ABL to fill in) |
 | `scripts/build-metallium.sh` | stage the general tree, lay the overlay over it, build, pack `boot.img` |
 | `scripts/pull-device-info.sh` | read-only: copy the phone's device tree and key facts into `boot/live/` (git-ignored) |
-| `scripts/boot-ram.sh` | `fastboot boot` the image (RAM only, one boot) |
+| `scripts/boot-ram.sh` | flash the image to `boot_a` and reboot (this phone's boot loader refuses a RAM-only `fastboot boot` of it) |
 | `scripts/gui-image.sh`, `scripts/phone-flash.sh` | build the image with the desktop; flash it and send the modem its firmware |
 | `scripts/phone-push.sh` | replace programs, the window service or drivers on the running phone |
 
-Input uses the general tree's input driver unchanged: it drives the DWC3 as an xHCI host, so a USB keyboard on a **powered** OTG adapter
-should work if the USB bring-up succeeds (see PORT-PLAN.md).
+Input is the general tree's input driver with the touchscreen and the keys hooked in by the build script. In a `FAJITA_USB_HOST=1` build it also
+drives the DWC3 as an xHCI host, so a USB keyboard on a **powered** OTG adapter should work if the USB bring-up succeeds (see PORT-PLAN.md).
 
 ## Building
 
 ```sh
 git clone https://github.com/MetalliumOS/Metallium-kernel.git
-git clone https://github.com/MetalliumOS/Metallium-networking.git   # next to metallium-os
-git clone https://github.com/MetalliumOS/Metallium-entropy.git      # next to metallium-os
-(cd metallium-os && make disk)                                                    # the disk image that becomes the RAM disk
+git clone https://github.com/MetalliumOS/Metallium-networking.git   # next to Metallium-kernel, like the four below
+git clone https://github.com/MetalliumOS/Metallium-entropy.git
+git clone https://github.com/MetalliumOS/Metallium-audio.git
+git clone https://github.com/MetalliumOS/Metallium-qcom.git
+git clone https://github.com/MetalliumOS/Metallium-graphics.git
+(cd Metallium-kernel && make programs)                                                # the programs packed into the RAM disk
 METALLIUM_OS=$PWD/Metallium-kernel Metallium-fajita/scripts/build-metallium.sh        # -> Metallium-fajita/metallium/out/boot.img
 ```
 
-Needs: the Rust toolchain the general tree uses (`aarch64-unknown-none-softfloat`), `aarch64-linux-gnu-objcopy`, `dtc`, `mkbootimg`, `gzip`.
+Needs: the Rust toolchain the general tree uses (`aarch64-unknown-none-softfloat`), `aarch64-linux-gnu-objcopy`, `dtc`, `mkbootimg`, `gzip`, `python3`, `xxd`.
+The system partition has no fixed size (it is as big as its contents); the limit is the 64 MiB boot partition, which the build checks.
 Options: `PHONE_DTB=1` appends the phone's own device tree (from `scripts/pull-device-info.sh`) instead of `boot/fajita.dts`;
 `FAJITA_PHYS_TIMER=1` keeps the general tree's physical timer (see PORT-PLAN.md); `DESKTOP=<checkout>` (e.g. `../Metallium-window-service`) links a desktop into the screen task and puts its programs on the RAM disk; `FAJITA_WFE_IDLE=1` idles with `wfe` and an event stream instead of `wfi` (the old workaround, see below); `METALLIUM_NET` / `METALLIUM_ENTROPY` point at the
-sibling repositories when they are not next to the general tree; `DISK` names another disk image.
+sibling repositories when they are not next to the general tree (`METALLIUM_AUDIO`, `METALLIUM_QCOM` and `METALLIUM_GRAPHICS` likewise); `DISK` names another disk image.
 
 ## Running
 
 ```sh
-scripts/gui-image.sh         # the image with the desktop and all drivers
+scripts/gui-image.sh         # the image with the desktop and all drivers (pulls the latest repos; --no-pull does not; needs the vendor firmware, see the script)
 scripts/to-bootloader.sh     # to fastboot, without buttons
 scripts/phone-flash.sh       # flash, boot, and send the modem its firmware
 ```
@@ -73,8 +82,8 @@ After any later boot the modem waits for its firmware again: `python3 -I scripts
 
 ## Debug builds
 `FAJITA_SCREENLOG=1` keeps the kernel log on the screen for the whole run (a restart cannot carry the log out: the phone resets cold and the pstore header decays, so LineageOS
-discards it). `FAJITA_PMIC_SURVEY=1` dumps the power chips' registers (charger, fuel gauge, haptics, PON: first in full, then what changes every 2 s) and prints the battery gauge every 5 s; `FAJITA_ADSP_START=1` (with `FAJITA_ADSP_FW=<directory with adsp.mdt and adsp.b00..b13 from the phone's /vendor/firmware_mnt/image>` and `FAJITA_TFA_CNT=<the amplifier's tfa98xx.cnt from /vendor/etc/firmware>`) turns the loudspeaker on: the kernel clocks I2C engine 4 and sets the amplifier and MI2S pins, and the audio service (role 20, `metallium/overlay/user/src/audiod.rs`) starts the audio DSP through `COPROC_START` at the first sound, speaks to it (shared memory, GLINK, APR), loads the amplifier's protection DSP and plays the shell's audio ring (the firmware makes the image 13 MB: the build then raises the kernel's image table count and the ramdisk offset; neither file is committed). `FAJITA_AUDIO_TEST=1` (debug) has the service queue one second of 1 kHz at 50 % at start. The service implements `Output` of `Metallium-audio`, so the build needs `Metallium-audio` next to this repository or `METALLIUM_AUDIO=<checkout>`, and `Metallium-qcom` (shared memory, SMP2P, GLINK, APR) likewise or `METALLIUM_QCOM=<checkout>`; `FAJITA_BACKLIGHT_TEST=1` has the display driver dim the panel to 10 % for a second at start and back; `FAJITA_TOUCH_LOG=1` prints a line for every finger that goes down or up (slot, position, pressure); the keys always log their presses (`[buttons] power pressed`). `FAJITA_TOUCH_STATUS=1` prints a status line of the touch driver every 5 s (reads, finger samples, how often it is polled, how long a sleep really takes);
-`FAJITA_GPU3D=1` brings the Adreno 630 up (the display driver's `user/src/gpu/adreno.rs`: GPU power through the power service, the GMU's firmware and boot, the HFI exchange, the CP's microcode and ring, a command that writes memory; the kernel's `platform/gpu_sec.rs` sets up the GPU's SMMU and loads the zap shader (`ZAP_FW=<the phone's own a630_zap.elf>`); each step is logged before the next block is touched, so the last line says where a hang stopped); `FAJITA_GPU_TIMING=1` prints one line every 5 s from the display driver (presents, slowest copy and kick). `FAJITA_MODEM=1` starts the modem task (power, reset release; nothing loaded yet); `FAJITA_MODEM_POWER_TEST=1` turns the modem's clocks and rails on and off again and logs the branches; `FAJITA_HAPTIC_TEST=1` plays three buzzes at boot and logs what the haptics peripheral reports; `FAJITA_WATCHDOG=<seconds>` restarts the phone after that time.
+discards it). `FAJITA_PMIC_SURVEY=1` dumps the power chips' registers (charger, fuel gauge, haptics, PON: first in full, then what changes every 2 s) and prints the battery gauge every 5 s; `FAJITA_ADSP_START=1` (with `FAJITA_ADSP_FW=<directory with adsp.mdt and adsp.b00..b13 from the phone's /vendor/firmware_mnt/image>` and `FAJITA_TFA_CNT=<the amplifier's tfa98xx.cnt from /vendor/etc/firmware>`) turns the loudspeaker on: the kernel clocks I2C engine 4 and sets the amplifier and MI2S pins, and the audio service (role 20, `metallium/overlay/user/src/audiod.rs`) starts the audio DSP through `COPROC_START` at the first sound, speaks to it (shared memory, GLINK, APR), loads the amplifier's protection DSP and plays the shell's audio ring (neither file is committed; the build puts them in the firmware archive after the RAM disk). `FAJITA_AUDIO_TEST=1` (debug) has the service queue one second of 1 kHz at 50 % at start. The service implements `Output` of `Metallium-audio`, so the build needs `Metallium-audio` next to this repository or `METALLIUM_AUDIO=<checkout>`, and `Metallium-qcom` (shared memory, SMP2P, GLINK, APR, SLIMbus) likewise or `METALLIUM_QCOM=<checkout>`; `FAJITA_BACKLIGHT_TEST=1` has the display driver dim the panel to 10 % for a second at start and back; `FAJITA_TOUCH_LOG=1` prints a line for every finger that goes down or up (slot, position, pressure); the keys always log their presses (`[buttons] power pressed`). `FAJITA_TOUCH_STATUS=1` prints a status line of the touch driver every 5 s (reads, finger samples, how often it is polled, how long a sleep really takes);
+`FAJITA_GPU3D=1` brings the Adreno 630 up (the display driver's `user/src/gpu/adreno.rs`: GPU power through the power service, the GMU's firmware and boot, the HFI exchange, the CP's microcode and ring, a command that writes memory; the kernel's `platform/gpu_sec.rs` sets up the GPU's SMMU and loads the zap shader (`ZAP_FW=<the phone's own a630_zap.elf>`); each step is logged before the next block is touched, so the last line says where a hang stopped); `FAJITA_GPU_TIMING=1` prints one line every 5 s from the display driver (presents, slowest copy and kick). `FAJITA_MODEM=1` starts the modem task (with the `FAJITA_MODEM_*` and `FAJITA_WLAN` options of `scripts/gui-image.sh` it loads the modem and brings up Wi-Fi); `FAJITA_MODEM_POWER_TEST=1` turns the modem's clocks and rails on and off again and logs the branches; `FAJITA_HAPTIC_TEST=1` plays three buzzes at boot and logs what the haptics peripheral reports; `FAJITA_WATCHDOG=<seconds>` restarts the phone after that time.
 
 ## Reading the log without a screen photo
 `FAJITA_WATCHDOG=20 FAJITA_CRASH_DUMP=<seconds>` runs the image for that long, then stops the phone in Qualcomm crash dump mode on purpose; `scripts/read-dump-log.sh` then reads the whole kernel log
@@ -103,7 +112,7 @@ The window service's two screen buffers (`OBJ_GPU_FB`, `OBJ_GPU_FB_BACK`) are di
 
 **The GPU compositor is the default.** `scripts/build-metallium.sh` turns `FAJITA_GPU3D` on by itself whenever the three firmware files can be found: the GMU firmware and the CP microcode (`GMU_FW=`, `SQE_FW=`, or the system's `/usr/lib/firmware/qcom/a630_gmu.bin[.zst]` and `a630_sqe.fw[.zst]`) and the phone's own zap shader (`ZAP_FW=`, or `local-firmware/a630_zap.elf`, a folder git ignores). They are proprietary and are never committed. Without them the build says so and uses the CPU compositor; `FAJITA_GPU3D=0` turns the GPU off, `FAJITA_GPU3D=1` insists on it.
 
-`FAJITA_GPU3D` (with `ZAP_FW=<the phone's own a630_zap.elf>`): the kernel brings the Adreno 630 up at boot and leaves it on; the display driver task gets its ring and register page and proves it with a fence of its own.
+`FAJITA_GPU3D` (with `ZAP_FW=<the phone's own a630_zap.elf>`): the display driver task brings the Adreno 630 up when it starts (before it serves anyone); the kernel only sets up the GPU's SMMU, its memory and the zap shader.
 
 With `FAJITA_GPU3D=1` the display driver also fills rectangles of its buffers with the GPU's 2D engine (`GPU_FILL`, op 41); `FAJITA_GPU2D=<n>` (debug) sends only part of the fill's command list.
 
@@ -127,16 +136,16 @@ The USB-C port is a USB device by default (`platform/usbdev.rs`). Plugged into t
 (`/dev/ttyACM0`) that carries the whole kernel log: everything since boot is replayed when a program opens the port, then new lines arrive live. It works before the desktop is up, so a boot
 that hangs can be read where it stopped, and it needs no watchdog, crash dump mode or timer.
 
-- `scripts/usb-log.sh [seconds [file]]` reads the log into a file. `scripts/usb-cmd.sh reboot` restarts the phone; `scripts/usb-cmd.sh bootloader` stops it in crash dump mode,
-  from where `scripts/to-bootloader.sh` takes it to fastboot (no buttons).
-- `scripts/phone-run.sh [seconds [file]]` is one whole cycle: to fastboot, start the built image from RAM, read the log.
+- `scripts/usb-log.sh [seconds [file]]` reads the log into a file. `scripts/usb-cmd.sh reboot` restarts the phone; `scripts/usb-cmd.sh bootloader` marks both boot slots
+  unbootable and restarts it, so that the boot loader enters fastboot (images built with `FAJITA_UFS_MARK`; older ones stop in crash dump mode). `scripts/to-bootloader.sh` gets to fastboot from either (no buttons).
+- `scripts/phone-run.sh [seconds [file]]` is one whole cycle: to fastboot, flash the built image to `boot_a` and reboot, read the log.
 - The port is a host or a device, not both: `FAJITA_USB_HOST=1` builds the old host mode (a keyboard on a powered OTG adapter). Debug: `FAJITA_USB_RUN=<seconds>` polls the device that long during boot and prints its state.
 - At boot the kernel waits for the host to enumerate the device (until 0.3 s after it configured it; 1 s with no cable, 5 s at most), because user programs start later and a device that does not answer is given up on. The host's later requests (the port being opened) are answered from the interrupt, and the log is replayed on every open, so nothing is lost. A transfer that keeps failing logs its first few errors and then one in 512.
 - The ABL leaves the USB PHY off and the SMMU without an entry for the controller's stream (0x740), so `usbdev.rs` starts the PHY itself (Linux's `phy-qcom-qusb2.c` sequence) and lets the stream
   through the way Linux's Qualcomm SMMU driver does when the firmware turns a bypass entry into a fault: the stream goes to the last context bank, with its translation off.
 - ModemManager may open the new serial port first and take part of the log: a udev rule `ENV{ID_MM_DEVICE_IGNORE}="1"` for 1209:0001 stops that.
 - The device uses the open test pair 1209:0001 (pid.codes); a released system needs its own VID:PID.
-- **Updating programs without a new boot** (`FAJITA_USB_PUSH=1`, debug: never share such a build): `scripts/phone-push.sh` (no ID: whatever changed since the last push; `all`; or named programs such as `start systemui`) builds the desktop's programs (`DESKTOP`, default
+- **Updating programs without a new boot** (`FAJITA_USB_PUSH=1`, debug: never share such a build): `scripts/phone-push.sh [--no-build]` (no ID: whatever changed since the last push; `all`; or named programs such as `start systemui`) builds the desktop's programs (`DESKTOP`, default
   `../Metallium-window-service`), makes each named program's package signed with the general tree's dev key (the image must come from the same checkout) and sends it (`scripts/usb-push.py`,
   the `load` command). The conductor (slot 31: the staging buffer, read-only) writes it into the logged-in session's `/data/programs` with a `.dev` note, and the program manager stops the
   program and starts it from the new package; a push takes a few seconds. The pushed copy lasts until the next boot or login: the manager then drops it and the image's own package is back.

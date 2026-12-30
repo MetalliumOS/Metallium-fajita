@@ -1,6 +1,7 @@
 # Camera DMA: VFE write master and the apps SMMU (design, for approval)
 
-Status: **proposal, nothing built.** Written 2026-12-20. The rest of the camera chain (clocks, GDSC, CSID, CSID test pattern generator) is proven on the phone; this is the part that can hurt it.
+Status: **built** (2026-12-21): stages 0 to 4 passed on the phone and the real sensor's frames land in the pool (`HARDWARE-NOTES.md`, *Camera DMA* and stage 3i). It uses the bypass bank; the pool is now 16 MiB.
+The text below is the proposal as written. Written 2026-12-20. The rest of the camera chain (clocks, GDSC, CSID, CSID test pattern generator) is proven on the phone; this is the part that can hurt it.
 
 ## Why this part is dangerous
 

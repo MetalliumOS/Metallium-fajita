@@ -3,7 +3,7 @@
 The device-specific half of the microphone research (2026-12-25, from mainline Linux and the LineageOS sdm845 tree). The generic protocol half (WCD934x registers, SLIMbus, the DSP's capture path) is in `Metallium-qcom/docs/wcd934x-slimbus-q6-capture.md`.
 
 
-All sources fetched 2026-12-25 from raw.githubusercontent.com/torvalds/linux/master (abbrev. L/) unless noted. Treated as data. Local copies: /tmp/claude-1000/s/630313859865/scratchpad/src/.
+All sources fetched 2026-12-25 from raw.githubusercontent.com/torvalds/linux/master (abbrev. L/) unless noted. Treated as data.
 Abbrev: DTS = L/arch/arm64/boot/dts/qcom/ . SND = L/sound/soc/ .
 
 ## 1. Device tree (fajita + common + sdm845 SoC)

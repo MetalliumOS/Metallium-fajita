@@ -1,5 +1,7 @@
 # OnePlus 6T port plan
 
+**This is the original plan, kept as a record.** The port is past it: the image is flashed to `boot_a`, the desktop runs, data is stored on the UFS flash and the USB port is a serial log by default. See `README.md` for the current state.
+
 Goal: MetalliumOS's console on the 6T's screen, typed into with a USB keyboard, started with `fastboot boot` (nothing flashed).
 
 ## Design in one paragraph
@@ -44,6 +46,8 @@ command-mode panel. The disk is the boot image's ramdisk. The phone's UFS storag
    removed from `init_devices`.
 
 ## Next
+Since done: the buttons (`user/src/buttons.rs`), the touchscreen, the SoC's random generator, the QUSB2 PHY (for USB device mode) and UFS storage. The OTG boost is still not switched on.
+
 - Phone buttons as input (volume up/down/power through `spmi.rs`), so the console is usable without a keyboard.
 - Touchscreen (Synaptics S3706 over RMI4 on a GENI I2C engine; needs its power rails from the PMIC).
 - The SoC's random generator (PRNG at 0x0079_3000) for entropy beyond ABL's kaslr-seed.

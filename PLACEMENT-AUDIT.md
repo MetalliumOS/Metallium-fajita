@@ -33,6 +33,8 @@ This audit lists every file of `metallium/overlay/` (this repository's kernel an
 |---|---|
 | `gpu.rs` (1029) display + GPU driver, `touch.rs` (574) Synaptics RMI4 driver, `buttons.rs` (267), `gauge.rs` (99), `power.rs` (107), `i2c.rs` (175) GENI I2C master, `blk.rs` (184) RAM disk | right place: device drivers of this phone, as user tasks |
 | `fwd.rs` (new, role 26) | the firmware store: parses the archive, unpacks an image into a per-client shared object and grants it read-only; role-checked (modem 25: ids 1-3, display/GPU 12: 6-7, audio 20: 8); refuses the console slot | right place: a board user task, confined, no hardware access; the general tree only has the stub (`user/src/fwd.rs`) and `EP_FWD` |
+| `powerd.rs` (role 24), `camerad.rs` + `camerad_tables.rs` (role 28), `audiod.rs` + `audiod/` (role 20), added after this audit | power service, camera driver, audio driver | right place: board user tasks |
+| `ufsd.rs` (in `blk.rs`'s task, and the survey task, role 27), `wlannet.rs` (role 18), `haptics.rs`, added after this audit | UFS flash driver, the network driver over `modemd`, vibration motor | right place |
 | `modemd.rs` (role 25) | now takes its images from the store, and the AOSS reset waits as Linux does (`pulse`) | right place |
 
 Nothing in them is a stack. (The RMI4 and bq27xxx register layouts are specific to these chips.)
@@ -42,6 +44,7 @@ Nothing in them is a stack. (The RMI4 and bq27xxx register layouts are specific 
 | Repository | Verdict |
 |---|---|
 | Metallium-audio | right: the stack (format, mixer, tone, `Output` trait); depends on no driver |
+| Metallium-camera, Metallium-qcom | right: a camera stack and the Qualcomm protocols; they depend on no driver |
 | Metallium-networking, -entropy, -input | right: stacks and services in their own repositories |
 | MetalliumOS-rock3c | right: board drivers (its `audiod.rs` is the model for the 6T's) |
 | Metallium-kernel (general tree) | `uart`, `gic`, `smmu`, `pci`: interrupt controller, IOMMU, bus enumeration: kernel mechanism, right. Drivers there are user tasks (`blk`, `gpu`, `kbd`, `xhci`, virtio) |
