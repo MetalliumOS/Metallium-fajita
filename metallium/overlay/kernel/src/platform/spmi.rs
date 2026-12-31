@@ -3,7 +3,8 @@
 //! the volume keys, which are PM8998 GPIOs: volume down is GPIO 5, volume up GPIO 6, both inputs with pull-ups (pressed = 0), from the phone's
 //! own device tree and `sdm845-oneplus-common.dtsi`.
 //!
-//! Nothing is ever written to the PMIC: a channel's command register in the observer region only starts a read.
+//! A channel's command register in the observer region only starts a read. The one thing this file writes to the PMIC is what the phone does when the SoC lets go of PS_HOLD
+//! ([`arm_power_off`]); the haptics' registers are the power service's, through a window on their own write channel.
 //!
 //! Arbiter layout: Linux `drivers/spmi/spmi-pmic-arb.c` (v2/v3: the APID table at core + 0x800 + 4*apid, entry bits 19:8 = PPID; the channel of
 //! `apid` at `0x1000*ee + 0x8000*apid`; command = opcode << 27 | (register & 0xff) << 4 | (bytes - 1); STATUS bit 0 done, bits 1..3 failure;
@@ -56,6 +57,53 @@ pub fn write_channel(ppid: u32) -> Option<usize> {
         v != 0 && (v >> 8) & 0xFFF == ppid && r32(CNFG + 0x700 + 4 * apid) & 7 == EE as u32
     })?;
     Some(0x0C60_0000 + 0x10000 * apid)
+}
+
+/// The PM8998's power-on peripheral (slave 0, peripheral 0x08) and its registers, as Linux `drivers/input/misc/pm8941-pwrkey.c` uses them.
+const PON_PPID: u32 = 0x008;
+const PON_REV2: u32 = 0x801;
+const PON_PS_HOLD_RST_CTL: u32 = 0x85A;
+const PON_PS_HOLD_RST_CTL2: u32 = 0x85B;
+const PON_PS_HOLD_ENABLE: u8 = 0x80;
+const PON_PS_HOLD_SHUTDOWN: u8 = 4;
+
+fn write(channel: usize, addr: u32, v: u8) -> bool {
+    // SAFETY: the data and command registers of a PMIC arbiter write channel this environment owns (`write_channel`), in the device block `map_devices` maps; aligned volatile writes.
+    unsafe {
+        write_volatile((channel + 0x10) as *mut u32, v as u32);
+        write_volatile((channel + CMD) as *mut u32, (addr & 0xFF) << 4); // (opcode 0: extended write long; one byte)
+    }
+    for _ in 0..100_000 {
+        let st = r32(channel + STATUS);
+        if st & 0b1110 != 0 {
+            return false;
+        }
+        if st & 1 != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// What the power-on block is set to, for the log: (its write channel if this environment owns it, revision, PS_HOLD control, PS_HOLD control 2).
+pub fn power_on_state() -> (Option<usize>, Option<u8>, Option<u8>, Option<u8>) {
+    (write_channel(PON_PPID), read(0, PON_REV2), read(0, PON_PS_HOLD_RST_CTL), read(0, PON_PS_HOLD_RST_CTL2))
+}
+
+/// Have the PMIC switch the phone off, rather than reset it, when PS_HOLD drops (PSCI SYSTEM_OFF drops it). Without this the "switched off" phone kept its state, and the next
+/// boot stopped where it loads the IPA's firmware. The order is Linux's: the function off, three sleep clock cycles, the kind, the function on. `false`: nothing to do it with.
+pub fn arm_power_off(pause: impl Fn()) -> bool {
+    let (Some(ch), Some(rev), Some(ctl), Some(ctl2)) = power_on_state() else { return false };
+    let (enable_at, enable) = if rev == 0 { (PON_PS_HOLD_RST_CTL, ctl) } else { (PON_PS_HOLD_RST_CTL2, ctl2) };
+    if !write(ch, enable_at, enable & !PON_PS_HOLD_ENABLE) {
+        return false;
+    }
+    pause();
+    let kind = write(ch, PON_PS_HOLD_RST_CTL, (ctl & !0x0F) | PON_PS_HOLD_SHUTDOWN);
+    pause();
+    // (on again whether or not the kind was taken: PS_HOLD must keep doing something)
+    let after = if enable_at == PON_PS_HOLD_RST_CTL { (ctl & !0x0F) | PON_PS_HOLD_SHUTDOWN } else { enable };
+    write(ch, enable_at, after | PON_PS_HOLD_ENABLE) && kind
 }
 
 /// Read one register (`sid`: the chip's slave id, 0 for PM8998; `addr`: 16-bit register address).

@@ -50,7 +50,7 @@ fn ours(c: usize) -> bool {
     })
 }
 
-/// Find (or start) the console zone. Starts a fresh log: the previous one is what Linux already showed. (MMU on.)
+/// Find (or start) the console zone. Starts a fresh log, with the end of the previous one repeated first. (MMU on.)
 pub fn init() {
     for c in STALE {
         if rd32(c) == SIG && ours(c) {
@@ -61,11 +61,45 @@ pub fn init() {
     if option_env!("FAJITA_PSTORE_PROBE").is_some() {
         probe_pmsg();
     }
+    let kept = keep_previous();
     BASE.store(CONSOLE_ZONE, Relaxed);
     START.store(0, Relaxed);
     USED.store(0, Relaxed);
     TOTAL.store(0, Relaxed);
     header();
+    if kept > 0 {
+        b"---- the end of the log before this start ----\n".iter().for_each(|&b| putc(b));
+        for i in 0..kept {
+            // SAFETY: a byte `keep_previous` just wrote, inside the pmsg zone, through the low device window.
+            putc(unsafe { read_volatile(super::fdt::low_ptr((KEPT_ZONE + HEADER + i) as u64) as *const u8) });
+        }
+        b"\n---- end of the log before this start ----\n".iter().for_each(|&b| putc(b));
+    }
+}
+
+/// Where the end of the previous log waits while the zone is started again: the pmsg zone (after console and ftrace), which nothing else uses.
+const KEPT_ZONE: usize = CONSOLE_ZONE + 0x8_0000;
+/// How much of it is repeated at the start of the new log.
+const KEPT: usize = 0x1_8000;
+
+/// Copy the end of the log the last start left (if its header is sound) aside, so a phone that froze and had to be restarted by hand still tells why; the bytes kept.
+fn keep_previous() -> usize {
+    let (start, used) = (rd32(CONSOLE_ZONE + 4) as usize, rd32(CONSOLE_ZONE + 8) as usize);
+    if rd32(CONSOLE_ZONE) != SIG || start >= CAPACITY || used > CAPACITY || used == 0 {
+        return 0;
+    }
+    let n = used.min(KEPT);
+    for i in 0..n {
+        let from = (start + CAPACITY - n + i) % CAPACITY;
+        // SAFETY: `from < CAPACITY` (inside the console zone's ring) and `i < KEPT` (inside the 2 MiB pmsg zone), both in the reserved ramoops area, through the low device window.
+        unsafe {
+            let b = read_volatile(super::fdt::low_ptr((CONSOLE_ZONE + HEADER + from) as u64) as *const u8);
+            // (memory that lost its contents is not text: said as dots, so the log stays readable)
+            let b = if b == b'\n' || (0x20..0x7F).contains(&b) { b } else { b'.' };
+            write_volatile(super::fdt::low_ptr((KEPT_ZONE + HEADER + i) as u64) as *mut u8, b);
+        }
+    }
+    n
 }
 
 fn header() {

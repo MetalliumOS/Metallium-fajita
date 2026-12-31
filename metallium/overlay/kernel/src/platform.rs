@@ -511,7 +511,27 @@ pub fn iommu_setup(device: u64, op: u64) -> i64 {
     gpu_sec::iommu_setup(device, op)
 }
 
+/// The machine's restart (`reset`) or switch-off (`POWER` ops 1 and 0). A restart is the warm one: after Settings' "Restart" made a plain SYSTEM_RESET the phone ended in crash dump
+/// mode, the saved log being of a boot that stopped at the IPA firmware's start (2026-12-31); the warm reset (the USB `reboot` command's) comes back.
 pub fn psci_power(reset: bool) {
+    if reset {
+        warm_reset();
+    }
+    audio::ipa_stop();
+    if !reset {
+        // (about 200 us by the generic timer: more than the three cycles of the 32 kHz sleep clock the PMIC needs between these writes)
+        let armed = spmi::arm_power_off(|| {
+            let (mut now, freq): (u64, u64);
+            // SAFETY: reading the generic timer's frequency and count.
+            unsafe { core::arch::asm!("mrs {0}, cntfrq_el0", "mrs {1}, cntpct_el0", out(reg) freq, out(reg) now) };
+            let end = now + freq / 5000;
+            while now < end {
+                // SAFETY: as above.
+                unsafe { core::arch::asm!("mrs {0}, cntpct_el0", out(reg) now) };
+            }
+        });
+        kprintln!("[fajita] power off: PMIC set to switch off: {armed}; state {:x?}", spmi::power_on_state());
+    }
     <Psci as crate::hal::PowerControl>::power(reset)
 }
 
@@ -520,10 +540,11 @@ pub fn psci_power(reset: bool) {
 /// in four changed), and the pstore log is then thrown away by Linux; Linux itself restarts warm, which is why its pstore survives.
 pub fn warm_reset() {
     const SYSTEM_RESET2: u64 = 0xC400_0012;
+    audio::ipa_stop();
     if smc(0x8400_000A, SYSTEM_RESET2, 0, 0) >= 0 {
         smc(SYSTEM_RESET2, 0, 0, 0);
     }
-    psci_power(true);
+    <Psci as crate::hal::PowerControl>::power(true);
 }
 
 /// "Restart into the boot loader" (the shell's Boot loader button, POWER op 2, and the USB `bootloader` command). The 6T's firmware does not take a software request for fastboot from here:
@@ -898,9 +919,9 @@ pub const STAGE_PAGES: usize = 15360 + 1;
 /// The buffer of the USB `load` command in FAJITA_USB_PUSH builds (packages and drivers): 16 MiB and the header page. Its own memory, so a push never overwrites the modem
 /// image, which a restarted modem driver reads again.
 pub const PUSH_PAGES: usize = 4096 + 1;
-pub const OBJ_PUSH_STAGE: u16 = PLATFORM_EXT_FIRST + 90;
+pub const OBJ_PUSH_STAGE: u16 = PLATFORM_EXT_FIRST + 95;
 /// The buffers between the USB controller and the file-transfer service (role 29, `user/src/mtpd.rs`): a page of counters, [`MTP_BUF_PAGES`] from the computer, as many to it.
-pub const OBJ_MTP: u16 = PLATFORM_EXT_FIRST + 91;
+pub const OBJ_MTP: u16 = PLATFORM_EXT_FIRST + 96;
 /// The USB device driver's (role 30) windows: the controller, the wrapper's page, the DMA page, the kernel log's ring and the switches' page (`usbdev.rs`).
 pub const OBJ_USBD_REGS: u16 = PLATFORM_EXT_FIRST + 84;
 pub const OBJ_USBD_WRAPPER: u16 = PLATFORM_EXT_FIRST + 85;
@@ -1278,6 +1299,9 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
     if role == 29 && MTP_AT.load(Relaxed) != 0 {
         grant(7, Kind::Memory, OBJ_MTP, R_MAP | R_WRITE);
     }
+    if role == 31 && usbdev::CTL_AT.load(Relaxed) != 0 {
+        grant(7, Kind::Memory, OBJ_USBD_LOG, R_MAP | R_INFO); // the log keeper: the log ring, read only (and its size)
+    }
     if role == 0 && option_env!("FAJITA_USB_PUSH").is_some() && STAGE_AT.load(Relaxed) != 0 {
         grant(PUSH_SLOT, Kind::Memory, OBJ_PUSH_STAGE, R_MAP); // read-only: what the host pushed
     }
@@ -1354,6 +1378,10 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
 
 pub fn spawn_extra_tasks() {
     crate::task::spawn(24, "powerd", metallium_sched::Class::Interactive, true);
+    // the kernel log kept in files (`/data/logs`)
+    if usbdev::CTL_AT.load(Relaxed) != 0 {
+        crate::task::spawn(31, "logd", metallium_sched::Class::Interactive, true);
+    }
     // file transfer to a computer on the cable (MTP)
     if MTP_AT.load(Relaxed) != 0 {
         crate::task::spawn(29, "mtpd", metallium_sched::Class::Interactive, true);

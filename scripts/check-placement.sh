@@ -16,4 +16,7 @@ for f in "$K"/*; do
 done
 # the old audio driver names must not come back
 for n in adsp.rs smem.rs amp.rs tfa9894.rs adreno.rs rpmh.rs touch.rs gauge.rs; do [ ! -e "$K/$n" ] || { echo "placement: $n is a driver and does not belong in the kernel" >&2; bad=1; }; done
+# two objects with one number: the later one replaces the earlier, and its owner drives the wrong memory (the USB clocks, 2026-12-31: the phone froze)
+twice="$(sed 's://.*$::' "$K.rs" | grep -oE 'PLATFORM_EXT_FIRST \+ [0-9]+' | sort | uniq -d)"
+[ -z "$twice" ] || { echo "placement: object numbers used twice in platform.rs: $twice" >&2; bad=1; }
 exit $bad

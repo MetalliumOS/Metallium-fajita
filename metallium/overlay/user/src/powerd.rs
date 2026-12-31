@@ -574,32 +574,114 @@ impl Windows {
 }
 
 // ---- the USB-C port as a device --------------------------------------------------------------------------------------------------------------
+const USB_BCR: usize = 0x000; // (page 0x0F: GCC_USB30_PRIM_BCR, the controller block's reset)
 const USB_GDSCR: usize = 0x004; // (page 0x0F: USB30_PRIM's power domain; master, sleep and mock UTMI clocks follow)
 const USB_PAGE_CLOCKS: [(usize, usize); 6] = [(0, 0x00C), (0, 0x010), (0, 0x014), (1, 0x02C), (2, 0x01C), (3, 0x004)];
 
 impl Windows {
+    /// Log the port's power domain, reset, clock branches and clock roots (all in the clock controller, which always answers: nothing of the USB block itself is read).
+    fn usb_survey(&self, when: &str) {
+        let port = self.usb[0];
+        if port == 0 {
+            return;
+        }
+        // (the port's whole register group 0x00..0x5C, the PHYs' reference clock switch, the PHY configuration bus and the PHY's power and PLL state: compared between a start the boot
+        // loader left the port on for and one it did not)
+        let group: [u32; 24] = core::array::from_fn(|i| rd(port, 4 * i));
+        println!("[powerd] usb {when}: group {group:x?}");
+        let phy = |off: usize| {
+            // SAFETY: a byte register of the QUSB2 PHY in its one-page window; read only while the configuration bus's clock (the last of `USB_PAGE_CLOCKS`) runs, below.
+            unsafe { read_volatile((self.usb[5] + off) as *const u8) }
+        };
+        let bus = rd(self.usb[3], 0x004);
+        if bus & (CBCR_ENABLE | CBCR_OFF) == CBCR_ENABLE {
+            println!("[powerd] usb {when}: clkref {:#x}, PHY POWERDOWN {:#x}, PLL_STATUS {:#x}", rd(self.g8c, 0x008), phy(0x210), phy(0x1A0));
+        }
+        let c = USB_PAGE_CLOCKS.map(|(page, off)| rd(self.usb[page], off));
+        println!("[powerd] usb {when}: BCR {:#x}, GDSCR {:#x} {:#x} {:#x}, PHY BCR {:#x}", rd(port, USB_BCR), rd(port, USB_GDSCR), rd(port, 0x008), rd(port, 0x058), rd(self.usb[4], 0));
+        println!("[powerd] usb {when}: master {:#x}, sleep {:#x}, utmi {:#x}, cfg_noc {:#x}, aggre {:#x}, ahb2phy {:#x}", c[0], c[1], c[2], c[3], c[4], c[5]);
+        println!("[powerd] usb {when}: master root {:#x} {:#x}, utmi root {:#x} {:#x}", rd(port, 0x018), rd(port, 0x01C), rd(port, 0x030), rd(port, 0x034));
+    }
+
     /// The controller's power domain and clocks on, then `qusb2_phy_init` of Linux's `drivers/phy/qualcomm/phy-qcom-qusb2.c` for `qcom,sdm845-qusb2-phy`: reset the PHY, set its
     /// power-down bits, write the init table, power it up and check that its PLL locks. (Not done: the supply regulators, left as the boot loader has them; the per-chip fuse trim
     /// of TUNE1/TUNE2 and the board's tuning overrides: the table's defaults are used.)
     fn usb_device(&self) -> Result<(), u64> {
-        let [port, _, _, _, bcr, phy] = self.usb;
+        let port = self.usb[0];
         if port == 0 {
             return Err(2);
         }
-        let g = rd(port, USB_GDSCR);
-        if g & GDSC_PWR_ON == 0 {
-            wr(port, USB_GDSCR, g & !GDSC_SW_COLLAPSE);
-            if !spin(|| rd(port, USB_GDSCR) & GDSC_PWR_ON != 0) {
-                println!("[powerd] usb: the USB30_PRIM power domain did not come on");
-                return Err(2);
-            }
+        self.usb_survey("before");
+        // What Linux holds while the port is in use: the crystal, CX and MX (as the modem's vote), and the buses to the controller's registers (CN0, SN3) and from it to memory (SN11).
+        for name in [&b"xo.lvl"[..], b"cx.lvl", b"mx.lvl", b"CN0", b"SN3", b"SN11"] {
+            let shown = core::str::from_utf8(name).unwrap_or("?");
+            let Some(a) = self.address(name) else {
+                println!("[powerd] usb: {shown} is not in the command database");
+                continue;
+            };
+            let v = if name == b"xo.lvl" {
+                3
+            } else if name.ends_with(b".lvl") {
+                // (a rail's vote is the level's place in its list, as Linux's `rpmhpd_send_corner` sends it; the list is padded with zeros)
+                let mut all = [0u16; 16];
+                let n = self.aux_u16(name, &mut all).min(16);
+                all[..n].iter().rposition(|&l| l != 0).unwrap_or(0) as u32
+            } else {
+                1 << 30 | 1 << 29 | 0x3FFF << 14 | 0x3FFF // (a bus vote, `BCM_TCS_CMD`: commit, valid, average and peak at the most, as Linux has them while it boots)
+            };
+            println!("[powerd] usb: vote {shown} ({a:#x}) = {v:#x}: {:?}", self.rpmh_write(&[(a, v)]));
         }
+        // The SuperSpeed PHY's clocks (aux, common aux, pipe), as Linux has them, although that PHY is not used. The pipe clock comes from the PHY, which is not running, so it is
+        // enabled without waiting for it (Linux: `BRANCH_HALT_SKIP`).
+        let ss = (self.branch(port, 0x04C, false), self.branch(port, 0x050, false), self.branch(port, 0x054, true));
+        println!("[powerd] usb: SuperSpeed PHY clocks (aux, common aux, pipe enabled): {ss:?}");
+        // A full power cycle, whatever the boot loader left: clocks off, block in reset, domain off and on, out of reset, clocks on. (Every clock of `USB_PAGE_CLOCKS` must really run
+        // before the driver's first access, or that access never returns and freezes the phone.)
+        for (page, off) in USB_PAGE_CLOCKS.into_iter().take(5) {
+            wr(self.usb[page], off, rd(self.usb[page], off) & !CBCR_ENABLE);
+        }
+        sleep_us(20);
+        wr(port, USB_BCR, 1);
+        wr(port, USB_GDSCR, rd(port, USB_GDSCR) | GDSC_SW_COLLAPSE);
+        let off = spin(|| rd(port, USB_GDSCR) & GDSC_PWR_ON == 0);
+        sleep_us(250);
+        wr(port, USB_GDSCR, rd(port, USB_GDSCR) & !GDSC_SW_COLLAPSE);
+        if !spin(|| rd(port, USB_GDSCR) & GDSC_PWR_ON != 0) {
+            println!("[powerd] usb: the USB30_PRIM power domain did not come on");
+            return Err(2);
+        }
+        sleep_us(50);
+        // the controller's clock from the crystal for the first accesses, and neither root under hardware control (bit 20, which the boot loader leaves set)
+        let roots = (self.usb_root(0x018, 0), self.usb_root(0x030, rd(port, 0x034) & !(1 << 20)));
+        println!("[powerd] usb: roots set (master, utmi): {roots:?}");
+        wr(port, USB_BCR, 0);
+        sleep_us(250);
         for (page, off) in USB_PAGE_CLOCKS {
             if !self.branch(self.usb[page], off, false) {
                 println!("[powerd] usb: the clock at page {page} + {off:#x} did not start");
                 return Err(2);
             }
         }
+        println!("[powerd] usb: power domain cycled (went off: {off})");
+        self.usb_survey("after");
+        Ok(())
+    }
+
+    /// Set a clock root of the port (its command register at `cmd`, the configuration after it) and have it taken. `false`: it was not (say because its branches are off).
+    fn usb_root(&self, cmd: usize, cfg: u32) -> bool {
+        let port = self.usb[0];
+        wr(port, cmd + 4, cfg);
+        wr(port, cmd, rd(port, cmd) | 1);
+        spin(|| rd(port, cmd) & 1 == 0)
+    }
+
+    /// The second half, after the driver has reached the controller's wrapper: the controller's clock at 200 MHz (GPLL0 / 3) and the USB 2 PHY.
+    fn usb_phy(&self) -> Result<(), u64> {
+        let [port, _, _, _, bcr, phy] = self.usb;
+        if port == 0 {
+            return Err(2);
+        }
+        println!("[powerd] usb: master root at 200 MHz: {}", self.usb_root(0x018, 0x105));
         // (byte-wide: the PHY's registers are bytes)
         // SAFETY (both): a register of the QUSB2 PHY inside its one-page window, its clock on (above).
         let pb = |off: usize| unsafe { read_volatile((phy + off) as *const u8) };
@@ -658,7 +740,7 @@ fn allowed(role: u64, op: u64, arg: u64) -> bool {
         (ROLE_CAMERA, OP_CAMERA_RAIL) => arg <= 3,
         (ROLE_CAMERA, OP_CPU_PERF) => arg <= 1,
         (ROLE_AUDIO, OP_CODEC_POWER) => arg <= 1,
-        (ROLE_USB, OP_USB_DEVICE) => arg == 1,
+        (ROLE_USB, OP_USB_DEVICE) => arg <= 2, // (0: log the registers and say whether the power domain is on; 1: power and clocks; 2: the PHY)
         (ROLE_INPUT, OP_PMIC_WRITE) => arg >> 8 == PPID_HAPTICS as u64,
         (ROLE_GPU, OP_LEVELS) => matches!(arg & 0xFF, LIST_GFX | LIST_CX | LIST_MX | LIST_GMXC),
         (ROLE_INPUT, OP_PIN_GROUP) => matches!(arg, GROUP_GAUGE_I2C | GROUP_TOUCH_I2C | GROUP_TOUCH_IRQ),
@@ -898,7 +980,14 @@ pub fn powerd() -> ! {
         } else if m.w[0] == OP_ENGINE_CLOCK {
             engine_clock(&w, m.w[1])
         } else if m.w[0] == OP_USB_DEVICE {
-            w.usb_device().map(|()| 0)
+            if m.w[1] == 0 {
+                w.usb_survey("at boot");
+                Ok((w.usb[0] != 0 && rd(w.usb[0], USB_GDSCR) & GDSC_PWR_ON != 0) as u64)
+            } else if m.w[1] == 2 {
+                w.usb_phy().map(|()| 0)
+            } else {
+                w.usb_device().map(|()| 0)
+            }
         } else if m.w[0] == OP_SUPPLY {
             w.touch_supply().map(|()| 0)
         } else if m.w[0] == OP_PMIC_WRITE {

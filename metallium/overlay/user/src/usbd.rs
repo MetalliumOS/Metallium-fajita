@@ -1168,6 +1168,18 @@ fn map() -> Option<(usize, usize, usize)> {
     Some((pa as usize, mtp, stage))
 }
 
+/// The port has no SuperSpeed PHY set up (it is used as USB 2 only): run the core on the UTMI clock instead of the PIPE clock (`dwc3_qcom_select_utmi_clk` in Linux's
+/// dwc3-qcom.c: disable the PIPE/UTMI clock, select UTMI and a software PHY status, enable again). Only the wrapper's registers are used. **Before any register of the core**:
+/// without a PIPE clock an access to the core can hang, and with it this processor core, then every other one that waits for it (the boot stopped in the secure monitor).
+fn select_utmi() {
+    qw(GENERAL_CFG, qr(GENERAL_CFG) | 1 << 8);
+    delay_us(200);
+    qw(GENERAL_CFG, qr(GENERAL_CFG) | 1 << 0 | 1 << 3);
+    delay_us(200);
+    qw(GENERAL_CFG, qr(GENERAL_CFG) & !(1 << 8));
+    delay_us(200);
+}
+
 /// Bring the controller up as a device from however it was left (by the boot loader, or by this task's last life). `Err` says which step failed.
 fn start(gd: &mut Gadget) -> Result<(), &'static str> {
     if r(DCTL) & DCTL_RUN_STOP != 0 {
@@ -1186,13 +1198,7 @@ fn start(gd: &mut Gadget) -> Result<(), &'static str> {
         return Err("the core soft reset did not finish");
     }
     w(GCTL, (r(GCTL) & !GCTL_PRTCAPDIR_MASK) | GCTL_PRTCAP_DEVICE);
-    // The port has no SuperSpeed PHY set up (it is used as USB 2 only): the core runs on the UTMI clock instead of the PIPE clock (`dwc3_qcom_select_utmi_clk` in
-    // dwc3-qcom.c: disable the PIPE/UTMI clock, select UTMI and a software PHY status, enable again), and neither PHY may be suspended, or the core's commands never finish.
-    qw(GENERAL_CFG, qr(GENERAL_CFG) | 1 << 8);
-    delay_us(200);
-    qw(GENERAL_CFG, qr(GENERAL_CFG) | 1 << 0 | 1 << 3);
-    delay_us(200);
-    qw(GENERAL_CFG, qr(GENERAL_CFG) & !(1 << 8));
+    // (The core runs on the UTMI clock: `select_utmi`.) Neither PHY may be suspended, or the core's commands never finish.
     w(0xC200, r(0xC200) & !(1 << 6 | 1 << 31)); // GUSB2PHYCFG: not suspended, not in reset
     w(0xC2C0, r(0xC2C0) & !(1 << 17 | 1 << 31)); // GUSB3PIPECTL: the same
     delay_us(1000);
@@ -1259,10 +1265,28 @@ pub fn usbd() -> ! {
         errors: 0,
     };
     // Power, clocks and the PHY are the power service's. Nothing of the controller is touched before it says they are on: a register of an unpowered block hangs the chip.
+    // (the boot loader leaves the port's power domain and clocks on or off: the power service sets them up either way)
+    let left_on = matches!(crate::powerd::ask(SL_POWERD, crate::powerd::OP_USB_DEVICE, 0), Ok(1));
+    println!("[usbd] the boot loader left the port {}", if left_on { "on" } else { "off" });
     let mut told = false;
     loop {
-        match crate::powerd::ask(SL_POWERD, crate::powerd::OP_USB_DEVICE, 1) {
-            Ok(_) if r(GSNPSID) >> 16 == 0x5533 => break,
+        // (a line before each step: a hang here stops the whole phone, and the log is all that is left)
+        let mut e = crate::powerd::ask(SL_POWERD, crate::powerd::OP_USB_DEVICE, 1);
+        let mut id = 0;
+        if e.is_ok() {
+            println!("[usbd] reading the wrapper");
+            println!("[usbd] wrapper: GENERAL_CFG {:#x}", qr(GENERAL_CFG));
+            e = crate::powerd::ask(SL_POWERD, crate::powerd::OP_USB_DEVICE, 2);
+        }
+        if e.is_ok() {
+            println!("[usbd] wrapper with the PHY on: GENERAL_CFG {:#x}; selecting the UTMI clock", qr(GENERAL_CFG));
+            select_utmi();
+            println!("[usbd] reading the controller's id");
+            id = r(GSNPSID);
+            println!("[usbd] controller {id:#x}, DCTL {:#x}, DSTS {:#x}", r(DCTL), r(DSTS));
+        }
+        match e {
+            Ok(_) if id >> 16 == 0x5533 => break,
             e => {
                 if !told {
                     println!("[usbd] the port is not powered yet ({e:?}); trying again");

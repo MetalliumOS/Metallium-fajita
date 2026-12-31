@@ -181,6 +181,16 @@ fn pas_load(fw: &[u8], who: &str, pas_id: u64, region: u64, region_size: u64) ->
     Ok(())
 }
 
+/// Before a restart or a switch-off: take the IPA's firmware down again (`PAS_SHUTDOWN`). Left running, it outlives the reset, and the next boot stops in the secure monitor where it
+/// loads it. (A build that never started it asks for nothing.)
+pub fn ipa_stop() {
+    if option_env!("FAJITA_IPA_START").is_none() {
+        return;
+    }
+    let (e, res) = scm(SVC_PIL, 0x06, 0x1, [PAS_ID_IPA, 0, 0, 0]);
+    crate::kprintln!("[ipa] stopped before the reset: error {e}, result {:x?}", res);
+}
+
 /// `COPROC_START` for the modem service: coprocessor 3 is the IPA's firmware.
 pub fn ipa_coproc_start(id: u64) -> i64 {
     if id != 3 || option_env!("FAJITA_IPA_START").is_none() {
