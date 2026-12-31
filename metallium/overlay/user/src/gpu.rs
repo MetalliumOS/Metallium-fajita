@@ -1968,6 +1968,67 @@ fn clip_place(x: i32, y: i32, w: i32, h: i32, cw: i32, ch: i32) -> Option<((usiz
     Some(((x0 as usize, y0 as usize, (x1 - x0) as usize, (y1 - y0) as usize), ((x0 - x) as u32, (y0 - y) as u32)))
 }
 
+/// A turned picture entry (kind 4): the part `(sx, sy, pw, ph)` of a picture, lying flat at `(px, py)` of the screen, turned towards the viewer about the screen's left
+/// edge (`sin`, `cos` of the angle), seen from `dist` pixels away by an eye level with row `cy`. Drawn as narrow upright slices, each with its own height, which is
+/// what gives the perspective. Faded as [`scene_picture_quad`].
+#[allow(clippy::too_many_arguments)]
+fn scene_turned(g: &mut Gpu3d, fd: Dest, (sx, sy, pw, ph): (i32, i32, i32, i32), (px, py): (i32, i32), (sin, cos): (f32, f32), dist: f32, cy: f32, src: a6xx::Source, fade: u32) -> bool {
+    const SLICE: i32 = 16;
+    let n = ((pw + SLICE - 1) / SLICE).clamp(1, 96);
+    // (a column `i` of the slices: where it is seen, its top and bottom there, and its place in the picture)
+    let column = |i: i32| {
+        let d = pw * i / n;
+        let x = (px + d) as f32;
+        let s = dist / (dist - x * sin).max(1.0);
+        (x * cos * s, cy + (py as f32 - cy) * s, cy + ((py + ph) as f32 - cy) * s, (sx + d) as f32)
+    };
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for i in [0, n] {
+        let c = column(i);
+        (x0, y0, x1, y1) = (x0.min(c.0), y0.min(c.1), x1.max(c.0), y1.max(c.2));
+    }
+    let Some((dr, _)) = clip_place(x0 as i32, y0 as i32, x1 as i32 + 1 - x0 as i32, y1 as i32 + 1 - y0 as i32, W as i32, H as i32) else { return true };
+    let fade = fade.min(255);
+    if fade == 255 {
+        return true;
+    }
+    let tmp = if fade == 0 { None } else { g.image_new(dr.2 as u32, dr.3 as u32) };
+    let (ox, oy) = if tmp.is_some() { (dr.0 as f32, dr.1 as f32) } else { (0.0, 0.0) };
+    let Some((vva, vpa)) = g.pool_bytes(n as usize * 6 * 16) else { return false };
+    let (v0, v1) = (sy as f32, (sy + ph) as f32);
+    let mut v = 0usize;
+    for i in 0..n {
+        let (a, b) = (column(i), column(i + 1));
+        for &(qx, qy, qu, qv) in &[(a.0, a.1, a.3, v0), (b.0, b.1, b.3, v0), (b.0, b.2, b.3, v1), (a.0, a.1, a.3, v0), (b.0, b.2, b.3, v1), (a.0, a.2, a.3, v1)] {
+            for (j, wd) in a6xx::textured_vertex_words(qx - ox, qy - oy, qu, qv).iter().enumerate() {
+                // SAFETY: inside the pool block just taken (`n * 6` vertices of 16 bytes).
+                unsafe { write_volatile((vva + (v * 4 + j) * 4) as *mut u32, *wd) };
+            }
+            v += 1;
+        }
+    }
+    metallium_driver_rt::dma::clean(vva, v * 16);
+    let Some(tmp) = tmp else {
+        return g.dest_textured(fd, dr, vpa, v as u32, src, a6xx::Filter::Linear, a6xx::Blend::Premultiplied);
+    };
+    // (faded: into an empty picture at what is left of it, then over the screen; the picture is cleared first, as the slices do not fill it)
+    let Some((cva, cpa)) = g.pool_bytes(6 * 12) else { return false };
+    let (w, h) = (dr.2 as f32, dr.3 as f32);
+    for (i, &(qx, qy)) in [(0.0, 0.0), (w, 0.0), (w, h), (0.0, 0.0), (w, h), (0.0, h)].iter().enumerate() {
+        for (j, wd) in a6xx::vertex_words(&a6xx::Vertex { x: qx, y: qy, rgba: [0.0; 4] }).iter().enumerate() {
+            // SAFETY: inside the pool block just taken (6 vertices of 12 bytes).
+            unsafe { write_volatile((cva + (i * 3 + j) * 4) as *mut u32, *wd) };
+        }
+    }
+    metallium_driver_rt::dma::clean(cva, 6 * 12);
+    if !g.dest_mesh(Dest::Image(tmp), (0, 0, dr.2, dr.3), cpa, 6, a6xx::Blend::None) || !g.dest_textured(Dest::Image(tmp), (0, 0, dr.2, dr.3), vpa, v as u32, src, a6xx::Filter::Linear, a6xx::Blend::Scaled((255 - fade) as u8)) {
+        return false;
+    }
+    let tsrc = g.image_source(&tmp);
+    let vpa = g.put_quad([(dr.0 as f32, dr.1 as f32, 0.0, 0.0), (dr.0 as f32 + w, dr.1 as f32, w, 0.0), (dr.0 as f32 + w, dr.1 as f32 + h, w, h), (dr.0 as f32, dr.1 as f32 + h, 0.0, h)]);
+    g.dest_textured(fd, dr, vpa, 6, tsrc, a6xx::Filter::Nearest, a6xx::Blend::Premultiplied)
+}
+
 /// `GPU_SCENE` (see the constant).
 /// A scene's picture entry: the texels `uv` (x0, y0, x1, y1) of `src` onto the screen rectangle `dr`. Faded by `fade` (out of 255; 0 not at all, the first word's top
 /// byte): the picture scaled by what is left of it into an empty picture first (`Blend::Scaled`: colour and alpha alike, so a premultiplied picture stays one),
@@ -2165,6 +2226,19 @@ fn draw_scene(g: Option<&mut Gpu3d>, buffer: usize, w: [u64; 3]) -> u64 {
                     continue;
                 }
                 ok &= g.scene_glass(screen, (px, py, pw, ph), r, &look);
+            }
+            4 => {
+                let id = word(1) as usize;
+                let Some(pic) = g.pics.get(id).copied().flatten().filter(|_| id < PICS - 1) else { continue };
+                let (sx, sy) = ((word(2) & 0xFFFF) as i32, (word(2) >> 16) as i32);
+                let (pw, ph) = size(word(4));
+                let (pw, ph) = (pw.min(pic.w as i32 - sx), ph.min(pic.h as i32 - sy));
+                if pw <= 0 || ph <= 0 {
+                    continue;
+                }
+                let angle = ((word(5) & 0xFFFF) as f32 / 32767.0, (word(5) >> 16) as f32 / 32767.0);
+                let src = g.image_source(&pic);
+                ok &= scene_turned(g, fd, (sx, sy, pw, ph), place(word(3)), angle, (word(6) & 0xFFFF) as f32, (word(6) >> 16) as f32, src, word(0) >> 24);
             }
             _ => {
                 bad = true;
