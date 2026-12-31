@@ -235,8 +235,6 @@ const TRB_BIN: usize = 0x1C0;
 const TRB_BOUT: usize = 0x200;
 const TRB_MOUT: usize = 0x240;
 const TRB_MIN: usize = 0x280;
-const TRB_EVT: usize = 0x2C0;
-const EVT_BUF: usize = 0xE00;
 /// One MTP transfer takes up to this many bytes (the buffers' size).
 const MTP_LEN: u32 = (MTP_BUF_PAGES * 4096) as u32;
 /// The words of the MTP buffers' counter page (the file-transfer service's `user/src/mtpd.rs` has the same).
@@ -555,24 +553,6 @@ impl Gadget {
             self.mtp_zlp = mtp_get(M_IN_END) != 0 && len != 0 && len % BULK_MPS == 0;
             self.mtp_trb(TRB_MIN, at, len, false);
             self.mtp_in_busy = self.start(EP_MTP_IN, TRB_MIN);
-        }
-        let files = ctl(C_FILES) != 0;
-        if files != self.files {
-            self.files = files;
-            mtp_set(M_ALLOWED, files as u32);
-            println!("[usbd] file access {}", if files { "on" } else { "off" });
-            // StoreAdded / StoreRemoved of the one storage: an event container of 16 bytes
-            let code: u16 = if files { 0x4004 } else { 0x4005 };
-            let mut ev = [0u8; 16];
-            ev[0] = 16;
-            ev[4] = 4;
-            ev[6..8].copy_from_slice(&code.to_le_bytes());
-            ev[12..16].copy_from_slice(&0x0001_0001u32.to_le_bytes());
-            self.end(EP_MTP_EVT); // (one nobody took is dropped)
-            self.put(EVT_BUF, &ev);
-            self.clean(EVT_BUF, 16);
-            self.mtp_trb(TRB_EVT, self.pa + EVT_BUF, 16, false);
-            self.start(EP_MTP_EVT, TRB_EVT);
         }
     }
 
@@ -1290,6 +1270,16 @@ pub fn usbd() -> ! {
             mtp_set(M_ALLOWED, ctl(C_FILES));
         }
         gd.poll();
+        // "Internal storage access" was switched. A computer asks what storage there is when it finds the device, and the usual services do not listen for the MTP
+        // event that says it changed (KDE's never reads events): the device is connected again, as a phone does when its USB mode changes.
+        let files = ctl(C_FILES) != 0;
+        if files != gd.files {
+            gd.files = files;
+            println!("[usbd] file access {}", if files { "on" } else { "off" });
+            if gd.configured && !gd.restart() && gd.loud() {
+                println!("[usbd] the controller did not come back cleanly; trying again later");
+            }
+        }
         if core::mem::take(&mut gd.wedge) {
             gd.reset_state();
             gd.end(EP0_OUT);
