@@ -26,6 +26,15 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 /// The log stream can take another transfer (so a new line of log is worth an interrupt), and one is already asked for.
 static TX_IDLE: AtomicBool = AtomicBool::new(false);
 static KICKED: AtomicBool = AtomicBool::new(false);
+// The watchdog (`tick`): the interrupt drives the gadget from here on; jiffies seen; seconds the host has not had the device configured; the `wedge` test command.
+static LIVE: AtomicBool = AtomicBool::new(false);
+static TICKS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static UNCONFIGURED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static WEDGE: AtomicBool = AtomicBool::new(false);
+/// A computer that reset the bus and has not configured the device after this many seconds has given up (enumeration takes well under one).
+const RETRY_SECS: u32 = 8;
+/// With no bus reset seen (no cable, a charger, or a controller that went deaf) the port is still built again now and then.
+const QUIET_SECS: u32 = 30;
 
 // ---- DWC3 registers (offsets from the core's base) -------------------------------------------------------------------------------------------
 const GEVNTADRLO: usize = 0xC400;
@@ -826,6 +835,9 @@ impl Gadget {
             } else if line.ends_with(b"reboot") {
                 crate::kprintln!("[usbdev] command: reboot");
                 super::warm_reset();
+            } else if line.ends_with(b"wedge") {
+                crate::kprintln!("[usbdev] command: wedge (a test: the port goes deaf, the watchdog is to bring it back)");
+                WEDGE.store(true, Relaxed);
             } else if let Some((kind, x, y)) = parse_touch(line) {
                 inject_touch(kind, x, y);
             } else if let Some(n) = parse_load(line) {
@@ -897,6 +909,44 @@ impl Gadget {
             crate::kprintln!("[usbdev] load: {} bytes received, CRC-32 {crc:08x}", self.load_len);
             self.load_len = 0;
         }
+    }
+
+    /// Take the device off the bus and build the controller up again, as at boot: the computer sees it unplugged and plugged in, and starts over even if it had given up.
+    /// What `start` set up outside the controller's core (power, clocks, the PHY, the SMMU, the wrapper's registers) stays.
+    fn restart(&mut self) -> bool {
+        self.reset_state();
+        self.end(EP0_OUT);
+        self.end(EP0_IN);
+        let dctl = usb::DCTL;
+        w(dctl, r(dctl) & !usb::DCTL_RUN_STOP);
+        // (the controller does not halt while events wait to be taken)
+        let halted = usb::wait(|| {
+            w(GEVNTCOUNT, r(GEVNTCOUNT) & 0xFFFC);
+            r(usb::DSTS) & usb::DSTS_DEVCTRLHLT != 0
+        });
+        delay_us(5000);
+        w(dctl, usb::DCTL_CSFTRST);
+        let reset = usb::wait(|| r(dctl) & usb::DCTL_CSFTRST == 0);
+        let gctl = usb::GCTL;
+        w(gctl, (r(gctl) & !usb::GCTL_PRTCAPDIR_MASK) | GCTL_PRTCAP_DEVICE);
+        w(0xC200, r(0xC200) & !(1 << 6 | 1 << 31));
+        w(0xC2C0, r(0xC2C0) & !(1 << 17 | 1 << 31));
+        delay_us(1000);
+        (self.ev_pos, self.nrdy, self.rsc, self.active) = (0, 0, [0; 16], [false; 16]);
+        (self.stage, self.addr, self.replay, self.reset_seen) = (Stage::Setup, 0, false, false);
+        (self.rx_len, self.load_left, self.load_len) = (0, 0, 0);
+        w(GEVNTADRLO, (self.pa + EVT) as u32);
+        w(GEVNTADRHI, ((self.pa + EVT) >> 32) as u32);
+        w(GEVNTSIZ, EVT_BYTES as u32);
+        w(GEVNTCOUNT, 0);
+        w(DCFG, (r(DCFG) & !(DCFG_DEVADDR_MASK | DCFG_SPEED_MASK)) | SPEED_HIGH);
+        if ep_cmd(EP0_OUT, CMD_STARTNEWCONFIG, 0, 0, 0).is_err() || !self.ep_config(EP0_OUT, 0, 64, 0) || !self.ep_config(EP0_IN, 0, 64, 0) {
+            return false;
+        }
+        w(DEVTEN, 0b1111);
+        self.arm_setup();
+        w(dctl, r(dctl) | usb::DCTL_RUN_STOP);
+        halted && reset && usb::wait(|| r(usb::DSTS) & usb::DSTS_DEVCTRLHLT == 0)
     }
 
     fn reset_state(&mut self) {
@@ -1309,6 +1359,45 @@ pub fn enable_irq() {
     crate::gic::configure_spi(usb::IRQ_ID);
     crate::gic::enable(usb::IRQ_ID);
     w(GEVNTSIZ, EVT_BYTES as u32); // (the interrupt is no longer masked)
+    LIVE.store(true, Relaxed);
+}
+
+/// The watchdog, from core 0's jiffy tick. Every tenth of a second: look at the controller, in case an interrupt was lost. Every second: count how long the computer
+/// has not had the device configured, and past the limit build the port again ([`Gadget::restart`]), so a failed or abandoned enumeration never needs a reboot.
+pub fn tick() {
+    let n = TICKS.fetch_add(1, Relaxed).wrapping_add(1);
+    if n % 10 != 0 || !LIVE.load(Relaxed) || BUSY.swap(true, Relaxed) {
+        return;
+    }
+    poll();
+    if let Some(gd) = g() {
+        if WEDGE.swap(false, Relaxed) {
+            gd.reset_state();
+            gd.end(EP0_OUT);
+            gd.end(EP0_IN);
+            w(usb::DCTL, r(usb::DCTL) & !usb::DCTL_RUN_STOP);
+            gd.reset_seen = true;
+        }
+        if n % 100 == 0 {
+            if gd.configured {
+                UNCONFIGURED.store(0, Relaxed);
+            } else {
+                let secs = UNCONFIGURED.fetch_add(1, Relaxed) + 1;
+                if secs >= if gd.reset_seen { RETRY_SECS } else { QUIET_SECS } {
+                    UNCONFIGURED.store(0, Relaxed);
+                    // (said, with what it looked like, only when a computer was there: it is what tells why it failed)
+                    let seen = gd.reset_seen;
+                    if seen {
+                        crate::kprintln!("[usbdev] not configured after {secs} s (DSTS {:#x}, DCTL {:#x}, events waiting {}, setup armed {}): connecting again", r(usb::DSTS), r(usb::DCTL), r(GEVNTCOUNT) & 0xFFFC, gd.active[EP0_OUT]);
+                    }
+                    if !gd.restart() && loud() {
+                        crate::kprintln!("[usbdev] the controller did not come back cleanly; trying again later");
+                    }
+                }
+            }
+        }
+    }
+    BUSY.store(false, Relaxed);
 }
 
 /// The interrupt: look at the controller (skipped if another core is already doing so; the line stays raised until the events are taken).

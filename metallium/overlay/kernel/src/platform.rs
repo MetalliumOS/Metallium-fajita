@@ -442,6 +442,11 @@ static PAS_BUSY: AtomicBool = AtomicBool::new(false);
 
 /// `COPROC_START`: the audio DSP is coprocessor 1 (`audio.rs`, the audio service's to start), the GPU's zap shader 2 (`gpu_sec.rs`, the display driver's).
 /// The "USB control" switch (`POWER` op 3): whether the computer on the cable is listened to and sent the log. Off at every start (the session service restores a remembered "on").
+/// Core 0's jiffy tick: the USB port's watchdog.
+pub fn tick() {
+    usbdev::tick();
+}
+
 pub fn usb_control(arg: u64) -> i64 {
     usbdev::control(arg)
 }
