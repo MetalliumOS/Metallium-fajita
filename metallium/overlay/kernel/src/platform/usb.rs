@@ -12,7 +12,7 @@
 //! 3. stop the device-mode controller ABL left running for fastboot (DCTL.RunStop = 0, wait for DSTS.DevCtrlHlt), soft-reset the core;
 //! 4. GCTL.PrtCapDir = host; clear the wrapper's "VBUS valid" overrides that device mode uses (`dwc3-qcom.c`).
 //!
-//! Not done here, and what can still keep a keyboard from working (see PORT-PLAN.md): the phone does not power the port (VBUS: the PMI8998's OTG
+//! Not done here, and what can still keep a keyboard from working: the phone does not power the port (VBUS: the PMI8998's OTG
 //! boost is not switched on), so the keyboard needs an OTG adapter or hub with its own power; the USB 2 PHY (QUSB2) is used as ABL left it; and
 //! the controller's DMA passes the SMMU (stream 0x740), whose state ABL leaves is only *reported* (`smmu_report`), not changed.
 use core::ptr::{read_volatile, write_volatile};

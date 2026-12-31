@@ -2,6 +2,8 @@
 
 The device-specific half of the microphone research (2026-12-25, from mainline Linux and the LineageOS sdm845 tree). The generic protocol half (WCD934x registers, SLIMbus, the DSP's capture path) is in `Metallium-qcom/docs/wcd934x-slimbus-q6-capture.md`.
 
+**The microphone works.** Section 6b holds what was measured on the phone and overrides anything read from sources below. The code is `metallium/overlay/user/src/audiod/mic.rs`.
+
 
 All sources fetched 2026-12-25 from raw.githubusercontent.com/torvalds/linux/master (abbrev. L/) unless noted. Treated as data.
 Abbrev: DTS = L/arch/arm64/boot/dts/qcom/ . SND = L/sound/soc/ .
@@ -102,7 +104,7 @@ No clocks/pinctrl listed for the slim pads in mainline (SLIMbus CLK/DATA are ded
   "AMIC5","MIC BIAS3" + "MIC BIAS3","Handset Mic" => AMIC5 = main handset mic (bottom, via ADC4/AMIC4_5 SEL=AMIC5).
   DMIC0..5 routed in downstream (biases 1,1,3,3,4,4) but board has no DMIC evidence. (Enchilada, the 6, routes AMIC5 to MIC BIAS4 and has no AMIC1; 6T differs: it adds AMIC1 and puts both on MIC BIAS3.)
 - Downstream micbias all 2700 mV (fajita.dtsi `&wcd934x_cdc`), static supplies on pm8998_s4.
-- Physical location: no source found stating which of AMIC1/AMIC5 is bottom vs top. Press reports (Android Police Jan 2019 etc.: https://www.androidpolice.com/2019/01/30/oneplus-6-and-6t-wrecking-audio-quality-by-using-the-wrong-mic-in-some-apps-like-snapchat-and-whatsapp/) say the bottom mic is the main one and the top mic is used for noise cancellation; some apps wrongly use the top mic. Likely: AMIC5 ("Handset Mic") = bottom/main, AMIC1 = top/noise-cancel -- UNCONFIRMED inference. A third mic (near camera/back) exists on some units' spec, not seen in routing.
+- What the sources suggest here (AMIC5 as the handset mic) is wrong on the phone: see 6b.
 
 ## 6b. What the phone showed (2026-12-28/29, measured)
 
@@ -110,22 +112,6 @@ No clocks/pinctrl listed for the slim pads in mainline (SLIMbus CLK/DATA are ded
 - The codec is at slim ids 0x217:0x250, reset on TLMM GPIO 64, supply PM8998 S4 (1.8 V), MCLK 9.6 MHz; the ADSP is the SLIMbus master and the apps side drives NGD instance 1 (BAM pipes rx 3, tx 4, EE 1). Logical addresses seen: generic device 0xcf, interface device 0xce; TX port 0 is slim channel 128.
 - **The codec must be brought up from its reset pin at every recording.** After the first stream ends, the DSP and the codec both lose their state; re-sending only the slim channel messages and the capture-path registers gave recordings of all zeros (peak 0) from the second one on. Running the whole bring-up (reset low 20 ms, high 20 ms, address query, register script, channel) at every start fixed it.
 - Code: `metallium/overlay/user/src/audiod/mic.rs` (engine), `audiod.rs` (record service, ops 7 to 9), `Metallium-window-service/os/src/bin/recorder.rs` (app).
-
-## 7. Open questions / what we cannot know without hardware
-
-(Items 1 and 7 are answered by section 6b: AMIC4 works, the data is non-zero.)
-
-
-1. Which of AMIC1 / AMIC5 is which physical mic; whether AMIC1 actually works on the 6T (mainline lists it, downstream lists it).
-2. Whether the ADSP firmware on the user's phone (adsp.mbn, Android vendor image) comes up with the audio protection domain and a SLIMbus master without further apps-side setup (e.g. LPASS/AOSS power, `qcom,qmp` aoss_qmp votes, remoteproc handover/smp2p state, GLINK intents 512x20, APR q6core handshake, PDR "msm/adsp/audio_pd" service registry via QRTR, "qcom,protection-domain" notifications). This is the largest unknown for a bare-metal OS: the whole stack (SMEM/GLINK/QRTR/QMI/PDR/APR) is a prerequisite; none of the register-level details of the NGD are reachable without QMI power-up first.
-3. BAM-lite/slimbam details are only available in Linux's drivers/dma/qcom/bam_dma.c (not read here); SMMU stream IDs 0x1806 (NGD/BAM) and 0x1821 (ASM) imply buffers need IOMMU mapping or Linux-like SMMU bypass config by the secure world/bootloader state.
-4. Exact enumeration timing: ADSP master must see codec out of reset with MCLK (LN_BB_CLK2) running; whether the ADSP (not apps) toggles anything with the codec reset line, and what happens if GPIO64 reset is asserted after ADSP boot (re-enumeration timing). Unknown how long REPORT_PRESENT takes.
-5. Register semantic details: TX hold bit (ANA_AMICn 0x20/0x40 never cleared in code seen), CFG0 power bits, exact WATER_MARK_VAL numeric value (defined in codec .c lines 41-52: (12BYTES<<1)|enable -> 0x05 expected, not printed), gain defaults (analog 0..20 steps), TX volume (CDC_TXn_TX_VOL_CTL) defaults -> capture level; mainline has no calibration so levels may be low/noisy.
-6. Whether the apps-side NGD MMIO region at 0x171c0000 is accessible to non-secure EL1/EL2 on this phone without the Android TZ/XPU (Linux does it, so likely yes); whether the ADSP expects apps NGD EE index 1 (qcom,ee=<1>).
-7. The mainline codec file differs from older docs: it enables MCLK for capture via route {"ADCn", NULL, "MCLK"} (comment in file) -- the fajita.dts only has "RX_BIAS","MCLK" so capture-only relied on that added route; confirm on hardware that analog ADC data is non-zero.
-8. Slim regmap virtual page window: registers whose low byte is 0x00 would alias the page register at 0x800; Linux relies on regmap semantic; unclear how the hardware handles these (none used in the mic path above).
-9. 6T headset/USB-C analog switches (tlmm 103, 36; pmi8998 gpio 6, 10) only matter for headset mic.
-10. Not fetched: drivers/dma/qcom/bam_dma.c, net/qrtr, drivers/soc/qcom/qmi_*.c, rpmsg glink, apr.c, q6core.c (out of the numbered scope); QMI wire format details (TLV encoding) must be taken from qmi_encdec.c.
 
 ## Source URLs (all under raw.githubusercontent.com/torvalds/linux/master/ unless noted)
 arch/arm64/boot/dts/qcom/{sdm845-oneplus-fajita.dts, sdm845-oneplus-common.dtsi, sdm845-wcd9340.dtsi, sdm845.dtsi}; sound/soc/qcom/sdm845.c; sound/soc/codecs/{wcd934x.c, wcd-common.c, wcd-common.h}; drivers/mfd/wcd934x.c; include/linux/mfd/wcd934x/{registers.h, wcd934x.h}; drivers/slimbus/{qcom-ngd-ctrl.c, core.c, messaging.c, stream.c, slimbus.h}; drivers/base/regmap/regmap-slimbus.c; sound/soc/qcom/qdsp6/{q6afe.c, q6afe-dai.c, q6asm.c, q6asm-dai.c, q6adm.c, q6routing.c, q6adm.h}; include/dt-bindings/sound/qcom,q6afe.h.

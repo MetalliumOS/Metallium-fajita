@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! The OnePlus 6T's block device (role 4): a RAM disk. The kernel copied the boot image's initrd (a Metallium-OS disk image) into RAM and hands
 //! it over in slot 1; requests are copies between it and the caller's own buffer (slots 3..5), through the request rings (`dring`, as the general
-//! tree's driver) or the older one-request calls. Nothing is persistent: the phone's UFS storage holds Android and its data, and this port does not
-//! touch it (see PORT-PLAN.md). A ring request is done when it is taken (the copy is the whole job), so a flush has nothing to wait for.
+//! tree's driver) or the older one-request calls. With `FAJITA_UFS=1` the data partition is on the phone's flash instead (`ufsd.rs`) and persists;
+//! without it nothing does. A ring request is done when it is taken (the copy is the whole job), so a flush has nothing to wait for.
 use crate::dring::{status, Next, Push, Server};
 use crate::*;
 

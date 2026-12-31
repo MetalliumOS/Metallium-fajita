@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! The OnePlus 6T's UFS flash driver. Two users: the survey task (role 27, `FAJITA_UFS_SURVEY=1`, reads only) and the block driver (`blk.rs`, `FAJITA_UFS=1`), which keeps the data partition
-//! of the Metallium disk in the last 1 GiB of the phone's `userdata` partition (`open_region`): the only range that is ever written (every write command is checked against it in `scsi`).
+//! of the Metallium disk in the phone's `userdata` partition (`open_region`): the only range that is ever written (every write command is checked against it in `scsi`).
 //! The survey task, as first written: the phone's UFS flash (JESD220 host controller at 0x01D8_4000, UFS 2.1).
 //! The boot loader loaded this image from UFS and leaves the controller running with the link up, so the task adopts it instead of resetting it: it checks the clock controller's status
 //! words for the block first (a read of a gated block hangs the bus), prints the controller's registers, points the controller at a transfer request list of its own in the
 //! DMA window and reads. This step reads only: SCSI INQUIRY, READ CAPACITY(10) and READ(10) of each logical unit's partition table. No command that writes is built anywhere in
-//! this file; a writing step must come with a partition range check (PORT-PLAN.md: "write protection for every other partition").
+//! this file; a writing step must come with a partition range check (write protection for every other partition).
 use crate::*;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
