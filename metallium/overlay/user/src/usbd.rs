@@ -171,6 +171,10 @@ const GEVNTSIZ: usize = 0xC408;
 const GEVNTCOUNT: usize = 0xC40C;
 const DCFG: usize = 0xC700;
 const DEVTEN: usize = 0xC708;
+/// The DWC3 core's id register: "U3" in the upper half.
+const GSNPSID: usize = 0xC120;
+/// The endpoint of the power service (`powerd.rs`), which powers the port.
+const SL_POWERD: u64 = 9;
 const DALEPENA: usize = 0xC720;
 /// The endpoint command registers of physical endpoint `ep` (0 = EP0 OUT, 1 = EP0 IN, 2 = EP1 OUT, 3 = EP1 IN, ...).
 const fn par2(ep: usize) -> usize {
@@ -1254,6 +1258,20 @@ pub fn usbd() -> ! {
         wedge: false,
         errors: 0,
     };
+    // Power, clocks and the PHY are the power service's. Nothing of the controller is touched before it says they are on: a register of an unpowered block hangs the chip.
+    let mut told = false;
+    loop {
+        match crate::powerd::ask(SL_POWERD, crate::powerd::OP_USB_DEVICE, 1) {
+            Ok(_) if r(GSNPSID) >> 16 == 0x5533 => break,
+            e => {
+                if !told {
+                    println!("[usbd] the port is not powered yet ({e:?}); trying again");
+                    told = true;
+                }
+                sleep(200);
+            }
+        }
+    }
     if let Err(e) = start(&mut gd) {
         // (the watchdog below builds it again)
         println!("[usbd] not started: {e}");

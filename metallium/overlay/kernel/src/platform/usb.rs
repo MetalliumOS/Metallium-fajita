@@ -70,7 +70,7 @@ pub(super) fn wait(mut done: impl FnMut() -> bool) -> bool {
     (0..2_000_000).any(|_| done())
 }
 
-/// Power and clock the controller and check that a DWC3 answers; returns its id register. (Shared by host mode here and the device mode in `usbdev.rs`.)
+/// Power and clock the controller and check that a DWC3 answers; returns its id register. (Host mode only: as a device the port is powered by the power service.)
 pub(super) fn power_on() -> Result<u32, &'static str> {
     let g = r(GCC + USB30_PRIM_GDSCR);
     if g & GDSC_PWR_ON == 0 {

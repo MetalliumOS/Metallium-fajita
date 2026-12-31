@@ -588,7 +588,7 @@ pub fn init_devices() {
     if option_env!("FAJITA_ADSP_START").is_some() {
         AUDIO_UP.store(true, Relaxed);
     }
-    // The USB-C port is a device by default: a serial port to the build computer that streams the kernel log (the driver is `user/src/usbd.rs`; `usbdev.rs` powers the port up). FAJITA_USB_HOST=1 makes it a host instead (for a keyboard
+    // The USB-C port is a device by default: a serial port to the build computer that streams the kernel log (the driver is `user/src/usbd.rs`; the power service powers the port up). FAJITA_USB_HOST=1 makes it a host instead (for a keyboard
     // on an OTG adapter, below).
     if option_env!("FAJITA_USB_HOST").is_none() {
         if let Err(e) = usbdev::start() {
@@ -907,6 +907,8 @@ pub const OBJ_USBD_WRAPPER: u16 = PLATFORM_EXT_FIRST + 85;
 pub const OBJ_USBD_DMA: u16 = PLATFORM_EXT_FIRST + 86;
 pub const OBJ_USBD_LOG: u16 = PLATFORM_EXT_FIRST + 87;
 pub const OBJ_USBD_CTL: u16 = PLATFORM_EXT_FIRST + 88;
+/// The power service's USB windows (its slots 24..=29): the clock controller's pages 0x0F, 0x05, 0x82, 0x6A and 0x12, and the USB 2 PHY.
+pub const OBJ_PWR_USB: [u16; 6] = [PLATFORM_EXT_FIRST + 89, PLATFORM_EXT_FIRST + 90, PLATFORM_EXT_FIRST + 91, PLATFORM_EXT_FIRST + 92, PLATFORM_EXT_FIRST + 93, PLATFORM_EXT_FIRST + 94];
 pub const MTP_BUF_PAGES: usize = 16;
 pub static MTP_AT: AtomicUsize = AtomicUsize::new(0);
 /// Physical address of the modem's staging buffer (0: none).
@@ -1220,6 +1222,11 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
         grant(20, Kind::Memory, OBJ_PWR_GCC_G38, R_MAP | R_WRITE | R_INFO);
         grant(22, Kind::Memory, OBJ_PWR_CPUFREQ0, R_MAP | R_WRITE | R_INFO);
         grant(23, Kind::Memory, OBJ_PWR_CPUFREQ1, R_MAP | R_WRITE | R_INFO);
+        if usbdev::CTL_AT.load(Relaxed) != 0 {
+            for (slot, obj) in (24..).zip(OBJ_PWR_USB) {
+                grant(slot, Kind::Memory, obj, R_MAP | R_WRITE | R_INFO);
+            }
+        }
     }
     if role == 4 && option_env!("FAJITA_UFS").is_some() {
         grant(8, Kind::Memory, OBJ_UFS_GCC, R_MAP | R_WRITE | R_INFO);
@@ -1252,6 +1259,7 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
         grant(0, Kind::Memory, OBJ_USBD_REGS, R_MAP | R_WRITE);
         grant(1, Kind::Memory, OBJ_USBD_WRAPPER, R_MAP | R_WRITE);
         grant(2, Kind::Irq, IRQ_USB, R_RECV);
+        grant(9, Kind::Endpoint, crate::ipc::EP_POWERD, R_SEND); // the power service: the port's power and PHY
         grant(3, Kind::Memory, OBJ_USBD_DMA, R_MAP | R_WRITE | R_INFO);
         grant(4, Kind::Memory, OBJ_USBD_LOG, R_MAP);
         grant(5, Kind::Memory, OBJ_USBD_CTL, R_MAP | R_WRITE);
@@ -1478,6 +1486,9 @@ pub fn probe_devices() {
     if usbdev::CTL_AT.load(Relaxed) != 0 {
         set(OBJ_USBD_REGS, ObjKind::Mmio, usb::DWC3, usb::DWC3_PAGES, 0);
         set(OBJ_USBD_WRAPPER, ObjKind::Mmio, usb::QSCRATCH & !0xFFF, 1, 0);
+        for (obj, pa) in OBJ_PWR_USB.into_iter().zip([0x0010_F000, 0x0010_5000, 0x0018_2000, 0x0016_A000, 0x0011_2000, 0x088E_2000]) {
+            set(obj, ObjKind::Mmio, pa, 1, 0);
+        }
         set(OBJ_USBD_DMA, ObjKind::Dma, usbdev::DMA_AT.load(Relaxed), 1, crate::obj::AUX_WRITE_COMBINE);
         set(OBJ_USBD_LOG, ObjKind::Dma, ramlog::ZONE_PA, ramlog::ZONE_PAGES, crate::obj::AUX_WRITE_COMBINE);
         set(OBJ_USBD_CTL, ObjKind::Ram, usbdev::CTL_AT.load(Relaxed), 1, 0);

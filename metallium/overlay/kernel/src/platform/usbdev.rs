@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! What the kernel keeps of the USB-C port as a USB device. The driver is a confined user task (`user/src/usbd.rs`, role 30); only what a task must not or cannot do is
-//! here: the controller's power and clocks, its PHY (whose reset sits in the clock controller), **the SMMU told to let stream 0x740 through** (ABL's entries do not cover
-//! it: an uncovered stream's DMA ends in Qualcomm's crash-dump mode), the memory the task gets, and the page with the "USB control" and "file access" switches.
+//! here: **the SMMU told to let stream 0x740 through** (ABL's entries do not cover it: an uncovered stream's DMA ends in Qualcomm's crash-dump mode), the memory the task
+//! gets, and the page with the "USB control" and "file access" switches. The controller's power, clocks and PHY are the power service's (`user/src/powerd.rs`).
 //!
 //! The task reads the kernel log from the pstore ring itself (mapped read-only); the kernel says in the switches' page how far it is written and raises the controller's
 //! interrupt line from software when there is something new, so the task sleeps on one thing.
@@ -36,20 +36,6 @@ fn set(i: usize, v: u32) {
         // SAFETY: as `get`.
         unsafe { write_volatile(p, v) };
     }
-}
-
-fn delay_us(us: u64) {
-    let now = || {
-        let (c, f): (u64, u64);
-        // SAFETY: reads of the generic timer's counter and frequency registers, always accessible at EL1; no memory is touched.
-        unsafe {
-            core::arch::asm!("isb; mrs {}, cntpct_el0", out(reg) c, options(nomem, nostack));
-            core::arch::asm!("mrs {}, cntfrq_el0", out(reg) f, options(nomem, nostack));
-        }
-        c * 1_000_000 / f.max(1)
-    };
-    let end = now() + us;
-    while now() < end {}
 }
 
 /// Raise the controller's interrupt line from software.
@@ -185,66 +171,6 @@ fn smmu_bypass() -> Result<(), &'static str> {
     }
 }
 
-// ---- the USB 2 PHY (Qualcomm QUSB2, v2) ------------------------------------------------------------------------------------------------------------
-// ABL powers the PHY down before it starts a boot image, so the controller has no UTMI clock and its commands never finish. The start-up is `qusb2_phy_init` of the
-// Linux driver (`drivers/phy/qualcomm/phy-qcom-qusb2.c`) for `qcom,sdm845-qusb2-phy`: reset the PHY, set its power-down bits, write the init table, power it up and
-// check that its PLL locks. (Not done: the supply regulators, which are left as ABL has them; the per-chip fuse trim of TUNE1/TUNE2 and the board's tuning
-// overrides: the table's defaults are used.)
-const QUSB2: usize = 0x088E_2000;
-const QUSB2_BCR: usize = usb::GCC + 0x12000;
-
-fn pb(off: usize) -> u8 {
-    // SAFETY: a register of the QUSB2 PHY, inside the device block `map_devices` maps; byte-wide volatile read (the PHY's registers are bytes).
-    unsafe { read_volatile((QUSB2 + off) as *const u8) }
-}
-
-fn pw(off: usize, v: u8) {
-    // SAFETY: as `pb`, for a write.
-    unsafe { write_volatile((QUSB2 + off) as *mut u8, v) }
-}
-
-fn qusb2_init() -> Result<(), &'static str> {
-    crate::kprintln!("[usbdev] PHY before: POWERDOWN {:#x}, PLL_STATUS {:#x}", pb(0x210), pb(0x1A0));
-    // reset it for 100 us
-    usb::w(QUSB2_BCR, 1);
-    delay_us(150);
-    usb::w(QUSB2_BCR, 0);
-    delay_us(50);
-    // disable it (PWR_CTRL1 VREF_SUPPLY_TRIM | CLAMP_N_EN | POWER_DOWN), then the init table
-    pw(0x210, pb(0x210) | 1 << 5 | 1 << 1 | 1);
-    const TABLE: [(usize, u8); 16] = [
-        (0x004, 0x03), // PLL_ANALOG_CONTROLS_TWO
-        (0x18C, 0x7C), // PLL_CLOCK_INVERTERS
-        (0x02C, 0x80), // PLL_CMODE
-        (0x184, 0x0A), // PLL_LOCK_DELAY
-        (0x0B4, 0x19), // PLL_DIGITAL_TIMERS_TWO
-        (0x194, 0x40), // PLL_BIAS_CONTROL_1
-        (0x198, 0x20), // PLL_BIAS_CONTROL_2
-        (0x214, 0x21), // PWR_CTRL2
-        (0x220, 0x00), // IMP_CTRL1
-        (0x224, 0x58), // IMP_CTRL2
-        (0x240, 0x30), // PORT_TUNE1
-        (0x244, 0x29), // PORT_TUNE2
-        (0x248, 0xCA), // PORT_TUNE3
-        (0x24C, 0x04), // PORT_TUNE4
-        (0x250, 0x03), // PORT_TUNE5
-        (0x23C, 0x00), // CHG_CTRL2
-    ];
-    for (off, v) in TABLE {
-        pw(off, v);
-    }
-    // power it up and give the PLL time to lock
-    pw(0x210, pb(0x210) & !1);
-    delay_us(150);
-    delay_us(110);
-    let st = pb(0x1A0);
-    crate::kprintln!("[usbdev] PHY after: POWERDOWN {:#x}, PLL_STATUS {st:#x}", pb(0x210));
-    if st & 1 == 0 {
-        return Err("the USB PHY's PLL did not lock");
-    }
-    Ok(())
-}
-
 /// A zeroed page for the port, written back and dropped from the cache (the task's mapping of the DMA page is uncached).
 fn page() -> Result<usize, &'static str> {
     let pa = crate::mem::alloc_contig(1, crate::mem::OWNER_KERNEL).ok_or("no memory for the port's pages")?;
@@ -254,19 +180,8 @@ fn page() -> Result<usize, &'static str> {
     Ok(pa)
 }
 
-/// Make the port ready for its driver: power, clocks, the controller halted (so the computer sees nothing until the task starts it), the PHY, the SMMU entry and the
-/// task's pages. `Err` says which step failed.
+/// Make the port ready for its driver: the SMMU entry and the task's pages. (Power, clocks and the PHY are the power service's, which the driver asks.) `Err` says which step failed.
 pub fn start() -> Result<(), &'static str> {
-    let id = usb::power_on()?;
-    crate::kprintln!("[usbdev] DWC3 {id:#x}: powered");
-    qusb2_init()?;
-    let dctl = usb::DWC3 + usb::DCTL;
-    if usb::r(dctl) & usb::DCTL_RUN_STOP != 0 {
-        usb::w(dctl, usb::r(dctl) & !usb::DCTL_RUN_STOP);
-        if !usb::wait(|| usb::r(usb::DWC3 + usb::DSTS) & usb::DSTS_DEVCTRLHLT != 0) {
-            return Err("the controller did not halt");
-        }
-    }
     smmu_bypass()?;
     DMA_AT.store(page()?, Relaxed);
     CTL_AT.store(page()?, Relaxed);

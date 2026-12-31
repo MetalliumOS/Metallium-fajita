@@ -33,7 +33,7 @@ MetalliumOS itself (Apache-2.0 OR MIT) contains none of this code, and nothing f
 | `…/platform/ramlog.rs` | the kernel log written into the pstore console zone, readable after a restart through the crash dump (`scripts/read-dump-log.sh`; the phone has no serial port) |
 | `…/platform/spmi.rs` | the PMIC arbiter: the volume keys at boot (the self-test chord) and the haptics write channel |
 | `…/user/src/usbd.rs` | the USB device driver: the serial log and commands, and file transfer (MTP) |
-| `…/platform/usbdev.rs`, `usb.rs` | what the kernel keeps of the USB-C port (power, PHY, SMMU entry), or host mode with `FAJITA_USB_HOST=1` |
+| `…/platform/usbdev.rs`, `usb.rs` | what the kernel keeps of the USB-C port (SMMU entry, the driver's pages; power and PHY are `powerd.rs`'s), or host mode with `FAJITA_USB_HOST=1` |
 | `…/platform/gpu_sec.rs`, `scm.rs`, `audio.rs` | what only EL1 can do: the GPU's SMMU set-up and zap shader, secure-monitor calls, the audio DSP's and IPA's start |
 | `…/platform/prng.rs`, `wdog.rs`, `geni.rs`, `timertest.rs` | random generator, watchdog off, debug UART (off), timer test (debug) |
 | `metallium/overlay/user/src/gpu.rs`, `gpu/` | display and GPU driver (role 12): GPU compositor, CPU fallback, backlight |

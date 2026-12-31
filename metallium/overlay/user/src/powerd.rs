@@ -4,7 +4,8 @@
 //! `call(EP_POWERD, [op, arg, 0])`, replies `[status, value, 0]`: status 0 done, 1 refused (not that task's), 2 the hardware did not answer, 3 unknown.
 //! It is also the one owner of the apps RSC's active TCS (RPMh: how a core asks the always-on processor to switch a PMIC regulator on).
 //! Clients: the input task (role 14) also writes the haptics peripheral's registers through the PMIC arbiter (`OP_PMIC_WRITE`); the display driver (role 12): the GPU's CX side (clock branches, power domain, the GMU's clocks); the audio service (role 20): the clock of serial engine 4 (the loudspeaker amplifier's I2C master) and the pins of that bus and of the quaternary MI2S port; the
-//! input task (role 14): the clocks of engines 10 (the battery gauge) and 12 (the touchscreen) and the pins of their buses and of the touchscreen's interrupt.
+//! input task (role 14): the clocks of engines 10 (the battery gauge) and 12 (the touchscreen) and the pins of their buses and of the touchscreen's interrupt; the USB driver (role 30): the port's
+//! power domain, clocks and PHY.
 //! Linux `drivers/clk/qcom/gcc-sdm845.c` (`gcc_qupv3_wrap0_*` branches, `gcc_qupv3_wrap0_s4_clk` root), `drivers/pinctrl/qcom/pinctrl-sdm845.c`, `pinctrl-msm.c`
 //! (pin n's CFG at its tile + 0x1000 * n: bits 1:0 pull, 5:2 function, 8:6 drive = mA/2 - 1, 9 output enable).
 use crate::*;
@@ -56,6 +57,9 @@ pub const OP_CPU_PERF: u64 = 11;
 /// The microphone codec's power (arg 1 on, 0 off; only the audio service, role 20): the WCD9340's 1.8 V supply (RPMh `smpa4`, PM8998 S4) and its 9.6 MHz master clock (the RPMh
 /// clock `lnbclka2`, Linux `RPMH_LN_BB_CLK2`; a VRM clock: enable at its address + 4). The reset pin (GPIO 64) is the audio service's own.
 pub const OP_CODEC_POWER: u64 = 12;
+/// The USB-C port as a USB device (arg 1; only the USB driver, role 30): the controller's power domain and clocks, then its USB 2 PHY, which the boot loader powers down. The driver
+/// must have this before it touches a register of the controller: one of an unpowered block hangs the chip.
+pub const OP_USB_DEVICE: u64 = 13;
 pub const ENGINE_AMP: u64 = 4;
 pub const ENGINE_GAUGE: u64 = 10;
 pub const ENGINE_TOUCH: u64 = 12;
@@ -135,6 +139,11 @@ const GCC_G34_VA: usize = 0x8037_0000;
 const GCC_G38_VA: usize = 0x8039_0000;
 const ROLE_MODEM: u64 = 25;
 const ROLE_CAMERA: u64 = 28;
+const ROLE_USB: u64 = 30;
+/// The USB windows (slots 24..=29): the clock controller's pages 0x0F (power domain and controller clocks), 0x05, 0x82 and 0x6A (one bus clock each), 0x12 (the PHY's reset),
+/// and the PHY itself.
+const SVC_USB: [u64; 6] = [24, 25, 26, 27, 28, 29];
+const USB_VA: [usize; 6] = [0xA000_0000, 0xA001_0000, 0xA002_0000, 0xA003_0000, 0xA004_0000, 0xA005_0000]; // (in the big window, `BIG_SHM_LO..`: the small one is full)
 const PMIC_VA: usize = 0xB230_0000;
 const GCC_G44_VA: usize = 0x8036_0000;
 const GCC_G52_VA: usize = 0x803A_0000;
@@ -240,6 +249,8 @@ struct Windows {
     g8a: usize,
     g34: usize,
     g38: usize,
+    /// The USB windows, in the order of `SVC_USB` (all 0: the kernel gave none).
+    usb: [usize; 6],
 }
 
 impl Windows {
@@ -562,6 +573,77 @@ impl Windows {
     }
 }
 
+// ---- the USB-C port as a device --------------------------------------------------------------------------------------------------------------
+const USB_GDSCR: usize = 0x004; // (page 0x0F: USB30_PRIM's power domain; master, sleep and mock UTMI clocks follow)
+const USB_PAGE_CLOCKS: [(usize, usize); 6] = [(0, 0x00C), (0, 0x010), (0, 0x014), (1, 0x02C), (2, 0x01C), (3, 0x004)];
+
+impl Windows {
+    /// The controller's power domain and clocks on, then `qusb2_phy_init` of Linux's `drivers/phy/qualcomm/phy-qcom-qusb2.c` for `qcom,sdm845-qusb2-phy`: reset the PHY, set its
+    /// power-down bits, write the init table, power it up and check that its PLL locks. (Not done: the supply regulators, left as the boot loader has them; the per-chip fuse trim
+    /// of TUNE1/TUNE2 and the board's tuning overrides: the table's defaults are used.)
+    fn usb_device(&self) -> Result<(), u64> {
+        let [port, _, _, _, bcr, phy] = self.usb;
+        if port == 0 {
+            return Err(2);
+        }
+        let g = rd(port, USB_GDSCR);
+        if g & GDSC_PWR_ON == 0 {
+            wr(port, USB_GDSCR, g & !GDSC_SW_COLLAPSE);
+            if !spin(|| rd(port, USB_GDSCR) & GDSC_PWR_ON != 0) {
+                println!("[powerd] usb: the USB30_PRIM power domain did not come on");
+                return Err(2);
+            }
+        }
+        for (page, off) in USB_PAGE_CLOCKS {
+            if !self.branch(self.usb[page], off, false) {
+                println!("[powerd] usb: the clock at page {page} + {off:#x} did not start");
+                return Err(2);
+            }
+        }
+        // (byte-wide: the PHY's registers are bytes)
+        // SAFETY (both): a register of the QUSB2 PHY inside its one-page window, its clock on (above).
+        let pb = |off: usize| unsafe { read_volatile((phy + off) as *const u8) };
+        let pw = |off: usize, v: u8| unsafe { write_volatile((phy + off) as *mut u8, v) };
+        // reset it for 100 us
+        wr(bcr, 0, 1);
+        sleep_us(150);
+        wr(bcr, 0, 0);
+        sleep_us(50);
+        // disable it (PWR_CTRL1 VREF_SUPPLY_TRIM | CLAMP_N_EN | POWER_DOWN), then the init table
+        pw(0x210, pb(0x210) | 1 << 5 | 1 << 1 | 1);
+        const TABLE: [(usize, u8); 16] = [
+            (0x004, 0x03), // PLL_ANALOG_CONTROLS_TWO
+            (0x18C, 0x7C), // PLL_CLOCK_INVERTERS
+            (0x02C, 0x80), // PLL_CMODE
+            (0x184, 0x0A), // PLL_LOCK_DELAY
+            (0x0B4, 0x19), // PLL_DIGITAL_TIMERS_TWO
+            (0x194, 0x40), // PLL_BIAS_CONTROL_1
+            (0x198, 0x20), // PLL_BIAS_CONTROL_2
+            (0x214, 0x21), // PWR_CTRL2
+            (0x220, 0x00), // IMP_CTRL1
+            (0x224, 0x58), // IMP_CTRL2
+            (0x240, 0x30), // PORT_TUNE1
+            (0x244, 0x29), // PORT_TUNE2
+            (0x248, 0xCA), // PORT_TUNE3
+            (0x24C, 0x04), // PORT_TUNE4
+            (0x250, 0x03), // PORT_TUNE5
+            (0x23C, 0x00), // CHG_CTRL2
+        ];
+        for (off, v) in TABLE {
+            pw(off, v);
+        }
+        // power it up and give the PLL time to lock
+        pw(0x210, pb(0x210) & !1);
+        sleep_us(260);
+        let st = pb(0x1A0);
+        println!("[powerd] usb: port powered, PHY POWERDOWN {:#x}, PLL_STATUS {st:#x}", pb(0x210));
+        if st & 1 == 0 {
+            return Err(2);
+        }
+        Ok(())
+    }
+}
+
 /// What a role may ask for: engines and pin groups.
 fn allowed(role: u64, op: u64, arg: u64) -> bool {
     match (role, op) {
@@ -576,6 +658,7 @@ fn allowed(role: u64, op: u64, arg: u64) -> bool {
         (ROLE_CAMERA, OP_CAMERA_RAIL) => arg <= 3,
         (ROLE_CAMERA, OP_CPU_PERF) => arg <= 1,
         (ROLE_AUDIO, OP_CODEC_POWER) => arg <= 1,
+        (ROLE_USB, OP_USB_DEVICE) => arg == 1,
         (ROLE_INPUT, OP_PMIC_WRITE) => arg >> 8 == PPID_HAPTICS as u64,
         (ROLE_GPU, OP_LEVELS) => matches!(arg & 0xFF, LIST_GFX | LIST_CX | LIST_MX | LIST_GMXC),
         (ROLE_INPUT, OP_PIN_GROUP) => matches!(arg, GROUP_GAUGE_I2C | GROUP_TOUCH_I2C | GROUP_TOUCH_IRQ),
@@ -791,7 +874,13 @@ pub fn powerd() -> ! {
     }
     // the PMIC arbiter's write channel of the haptics (optional: a kernel that found none grants nothing, and there is no vibration)
     let pmic = if cap_info(SVC_PMIC).0 >= 0 && mem_map(SVC_PMIC, PMIC_VA, true) == 0 { va(PMIC_VA) } else { 0 };
-    let w = Windows { gcc_se4: va(GCC_SE4_VA), gcc_qup1: va(GCC_QUP1_VA), vote: va(GCC_VOTE_VA), north: va(PINS_NORTH_VA), i2c: va(PINS_I2C_VA), pin99: va(PIN_99_VA), pin125: va(PIN_125_VA), rpmh: va(RPMH_VA), cmddb: va(CMDDB_VA), pin88: va(PIN_88_VA), g44: va(GCC_G44_VA), g52: va(GCC_G52_VA), g71: va(GCC_G71_VA), g8c: va(GCC_G8C_VA), gpucc: va(GPUCC_VA), pmic, g8a: if cap_info(SVC_GCC_G8A).0 >= 0 && mem_map(SVC_GCC_G8A, GCC_G8A_VA, true) == 0 { va(GCC_G8A_VA) } else { 0 }, g34: if cap_info(SVC_GCC_G34).0 >= 0 && mem_map(SVC_GCC_G34, GCC_G34_VA, true) == 0 { va(GCC_G34_VA) } else { 0 }, g38: if cap_info(SVC_GCC_G38).0 >= 0 && mem_map(SVC_GCC_G38, GCC_G38_VA, true) == 0 { va(GCC_G38_VA) } else { 0 } };
+    let w = Windows { usb: [0; 6], gcc_se4: va(GCC_SE4_VA), gcc_qup1: va(GCC_QUP1_VA), vote: va(GCC_VOTE_VA), north: va(PINS_NORTH_VA), i2c: va(PINS_I2C_VA), pin99: va(PIN_99_VA), pin125: va(PIN_125_VA), rpmh: va(RPMH_VA), cmddb: va(CMDDB_VA), pin88: va(PIN_88_VA), g44: va(GCC_G44_VA), g52: va(GCC_G52_VA), g71: va(GCC_G71_VA), g8c: va(GCC_G8C_VA), gpucc: va(GPUCC_VA), pmic, g8a: if cap_info(SVC_GCC_G8A).0 >= 0 && mem_map(SVC_GCC_G8A, GCC_G8A_VA, true) == 0 { va(GCC_G8A_VA) } else { 0 }, g34: if cap_info(SVC_GCC_G34).0 >= 0 && mem_map(SVC_GCC_G34, GCC_G34_VA, true) == 0 { va(GCC_G34_VA) } else { 0 }, g38: if cap_info(SVC_GCC_G38).0 >= 0 && mem_map(SVC_GCC_G38, GCC_G38_VA, true) == 0 { va(GCC_G38_VA) } else { 0 } };
+    let mut usb = core::array::from_fn(|i| if cap_info(SVC_USB[i]).0 >= 0 && mem_map(SVC_USB[i], USB_VA[i], true) == 0 { va(USB_VA[i]) } else { 0 });
+    if usb.contains(&0) {
+        println!("[powerd] usb: a window is missing or did not map ({usb:x?}): the port cannot be powered");
+        usb = [0; 6];
+    }
+    let w = Windows { usb, ..w };
     let cpu: [usize; 2] = core::array::from_fn(|i| if cap_info(SVC_CPUFREQ[i]).0 >= 0 && mem_map(SVC_CPUFREQ[i], CPUFREQ_VA[i], true) == 0 { va(CPUFREQ_VA[i]) + if i == 1 { 0x800 } else { 0 } } else { 0 });
     if option_env!("FAJITA_CPUFREQ_PROBE").is_some() {
         cpufreq_survey(cpu);
@@ -802,12 +891,14 @@ pub fn powerd() -> ! {
             continue;
         }
         let role = sysinfo_at(3, m.sender)[5];
-        let r = if !matches!(m.w[0], OP_ENGINE_CLOCK | OP_PIN_GROUP | OP_SUPPLY | OP_GPU_POWER | OP_LEVELS | OP_PMIC_WRITE | OP_MODEM_POWER | OP_IPA_CLOCK | OP_WLAN_POWER | OP_CAMERA_RAIL | OP_CPU_PERF | OP_CODEC_POWER) {
+        let r = if !matches!(m.w[0], OP_ENGINE_CLOCK | OP_PIN_GROUP | OP_SUPPLY | OP_GPU_POWER | OP_LEVELS | OP_PMIC_WRITE | OP_MODEM_POWER | OP_IPA_CLOCK | OP_WLAN_POWER | OP_CAMERA_RAIL | OP_CPU_PERF | OP_CODEC_POWER | OP_USB_DEVICE) {
             Err(3)
         } else if !allowed(role, m.w[0], m.w[1]) {
             Err(1)
         } else if m.w[0] == OP_ENGINE_CLOCK {
             engine_clock(&w, m.w[1])
+        } else if m.w[0] == OP_USB_DEVICE {
+            w.usb_device().map(|()| 0)
         } else if m.w[0] == OP_SUPPLY {
             w.touch_supply().map(|()| 0)
         } else if m.w[0] == OP_PMIC_WRITE {
