@@ -1322,12 +1322,13 @@ impl Gpu3d {
     /// [`Gpu3d::blur_levels`] reducing until the blur is `least` / 2 to `least` texels (3: 1.5 to 3, 9 to 36 passes; 1.5: 0.75 to 1.5, 2 to 10 passes; the 2 x 2 means and the linear enlarging smooth the rest).
     fn blur_levels_at(&mut self, src: &Image, dst: &Image, blur: u32, least: f32) -> bool {
         let mut l = 0u32;
-        while l < 5 && least * (2u32 << l) as f32 <= 2.0 * blur as f32 {
+        // (six levels: a blur of 160 then takes as few passes as one of 80)
+        while l < 6 && least * (2u32 << l) as f32 <= 2.0 * blur as f32 {
             l += 1;
         }
         let dim = |v: u32, i: u32| ((v + (1 << i) - 1) >> i).max(1);
         // the way down: level 0 is `src` itself
-        let mut down = [*src; 6];
+        let mut down = [*src; 7];
         for i in 1..=l as usize {
             let Some(im) = self.image_new(dim(src.w, i as u32), dim(src.h, i as u32)) else { return false };
             down[i] = im;
