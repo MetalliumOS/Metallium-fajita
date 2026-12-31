@@ -9,6 +9,7 @@ use crate::*;
 use core::ptr::{read_volatile, write_volatile};
 
 include!("camerad_tables.rs");
+include!("camerad_tuning.rs");
 
 /// Capability slots (granted by the platform) and where each window is mapped; the big ones (more than 16 pages) use big handles.
 const SLOT_POWERD: u64 = 0;
@@ -47,6 +48,11 @@ const STILL_OFF: usize = 0x40_0000;
 const STILL_W: usize = 2304;
 const STILL_H: usize = 1728;
 const STILL_ROW: usize = STILL_W * 5 / 4;
+/// The sensor's code for an analogue gain (256 is 1x): gain = 1024 / (1024 - code), codes up to 960 (16x).
+fn gain_code(gain_q8: u64) -> u32 {
+    (1024 - 1024 * 256 / gain_q8.clamp(256, 4096) as u32).min(960)
+}
+
 const CAM_BUSY: u64 = 1; // another program is streaming
 const CAM_BAD: u64 = 2;
 const CAM_NO_BUFFER: u64 = 3; // all buffers are held by the client
@@ -1088,6 +1094,17 @@ impl Cam {
         println!("[camerad] camera off (IFE 0 domain {}, titan_top {})", if ife_off { "off" } else { "still on" }, if titan_off { "off" } else { "still on" });
     }
 
+    /// The sensor module's numbers for the client that develops the pictures (`camerad_tuning.rs`), into the pool where it reads them.
+    fn write_tuning(&self) {
+        if self.pool == 0 {
+            return;
+        }
+        for (i, &w) in TUNING.iter().enumerate() {
+            // SAFETY: `pool` is the mapped capture pool, POOL_PAGES pages; the block lies between the frame buffers and the still, inside it.
+            unsafe { write_volatile((self.pool + TUNING_OFFSET + 4 * i) as *mut u32, w as u32) };
+        }
+    }
+
     /// The camera service (`Metallium-camera/CAMERA-SERVICE-DESIGN.md`, the direct variant): programs with `permission = camera` call `EP_CAMERA` (slot `SVC_EP`); one at a time may stream.
     /// The source is CSID 0's test pattern until the sensor link works. Frames are raw packed RAW10, 720x1280 (`900` bytes a row), in buffer `k` of the pool at `k * CAM_BUF_PITCH`; the
     /// client maps the pool read-only. The hardware is brought up at the first `OPEN` (clocks, PLLs, the SMMU entries).
@@ -1163,6 +1180,7 @@ impl Cam {
                             }
                         }
                         if up {
+                            self.write_tuning();
                             owner = Some(m.sender);
                             busy = [false; CAM_BUFS];
                             armed = None;
@@ -1217,7 +1235,7 @@ impl Cam {
                 CAM_SET => {
                     if sensor_on {
                         let s = &CAM_SENSORS[0];
-                        let (lines, gain) = (a.clamp(1, 6000) as u16, m.w[2].min(960) as u16);
+                        let (lines, gain) = (a.clamp(1, 6000) as u16, gain_code(m.w[2]) as u16);
                         // the exposure cannot be longer than the frame less a margin of 10 lines (the sensor's rule): in the dark the frame is made longer, so fewer frames a second
                         let frame = (lines + 16).max(VF_FRAME_MIN as u16);
                         if sets == 0 {
@@ -1256,7 +1274,7 @@ impl Cam {
                         if armed.take().is_some() {
                             wr(self.vfe0, 0x2200 + 0x08, 1 << 1); // (the capture in flight is dropped: the write master off)
                         }
-                        if self.still(a as u32, m.w[2] as u32, last_set) {
+                        if self.still(a as u32, gain_code(m.w[2]), last_set) {
                             [0, STILL_W as u64 | (STILL_H as u64) << 32, (STILL_OFF as u64) | (STILL_ROW as u64) << 32]
                         } else {
                             [CAM_HARDWARE, 0, 0]

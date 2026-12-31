@@ -4,7 +4,7 @@
 
 usage: usb-push.py ID PACKAGE.map [PORT]
 
-The package goes after the line `load <bytes>` (platform/usbdev.rs) into the staging buffer, framed as the conductor reads it (the general tree's user/src/programs.rs, `DevPush`):
+The package goes after the line `load <bytes>` (user/src/usbd.rs) into the staging buffer, framed as the conductor reads it (the general tree's user/src/programs.rs, `DevPush`):
 "MPKG", version 1, the id (16 bytes, zero padded), the package's length, the package. The conductor writes it into the session's /data/programs beside a `.dev` note, and has
 the program manager stop the program and start it again; the manager drops the copy when it next starts (a new boot or login), so the image's own package is back then.
 This prints the phone's `[push]` line, and anything the program manager said about the program meanwhile.
@@ -66,7 +66,7 @@ while time.time() < end and not done:
     seen += drain(0.2)
     lines = seen.decode(errors="replace").splitlines()
     done = any(l.startswith(f"[push] {pid}:") or l.startswith("[push] refused") for l in lines)
-    got = [l for l in lines if "[usbdev] load:" in l and f"{len(data)} bytes received" in l]  # (this push's: an earlier load's line may still be in the log)
+    got = [l for l in lines if "[usbd] load:" in l and f"{len(data)} bytes received" in l]  # (this push's: an earlier load's line may still be in the log)
     if got and not received:
         received = True
         end = max(end, time.time() + 4 * base_wait)
@@ -75,7 +75,7 @@ while time.time() < end and not done:
             sys.exit(1)
 seen += drain(1.5)  # (what the program says as it comes up)
 for line in seen.decode(errors="replace").splitlines():
-    if line.startswith("[push]") or "[usbdev] load" in line or (line.startswith("[progmgr]") and pid in line):
+    if line.startswith("[push]") or "[usbd] load" in line or (line.startswith("[progmgr]") and pid in line):
         print("phone:", line)
 if not done:
     if received:

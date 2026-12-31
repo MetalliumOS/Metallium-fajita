@@ -6,6 +6,7 @@ set -eu
 K="$(cd "$(dirname "$0")/.." && pwd)/metallium/overlay/kernel/src/platform"
 # kernel mechanism and machine description
 OK="fdt.rs fbcon.rs ramlog.rs geni.rs wdog.rs prng.rs mdp.rs timertest.rs scm.rs gpu_sec.rs"
+# (usbdev.rs is only the port's power-up, PHY, SMMU entry and pages: the driver is user/src/usbd.rs)
 # interim, listed in PLACEMENT-AUDIT.md as to be moved or replaced by a clock/pin/regulator service; they must not grow in number
 DEBT="usb.rs spmi.rs usbdev.rs audio.rs"
 bad=0

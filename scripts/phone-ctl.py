@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
 """Drive the phone from the host over its USB serial port (a debugging image: built with FAJITA_TOUCH_INJECT=1 for the USB `touch` command,
-platform/usbdev.rs, and METALLIUM_SCREEN_DEBUG=1 for the screenshots and recordings; anyone with the cable can then touch the screen and read it, so never share such a build) and record what it does.
+user/src/usbd.rs, and METALLIUM_SCREEN_DEBUG=1 for the screenshots and recordings; anyone with the cable can then touch the screen and read it, so never share such a build) and record what it does.
 
   scripts/phone-ctl.py [--out DIR] [--wait SECS] ACTION...
 

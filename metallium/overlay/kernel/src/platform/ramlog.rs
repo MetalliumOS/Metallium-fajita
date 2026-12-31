@@ -19,6 +19,9 @@ const CONSOLE_ZONE: usize = 0xAC44_0000;
 /// Where earlier versions put their header (see above): wiped if they hold our text, so nothing stale looks like a zone.
 const STALE: [usize; 2] = [0xAC47_F000, 0xAC48_0000];
 const ZONE: usize = 0x4_0000;
+/// The zone as pages, for the USB driver task's read-only view of the log (`user/src/usbd.rs` has the header's and the ring's sizes too).
+pub const ZONE_PA: usize = CONSOLE_ZONE;
+pub const ZONE_PAGES: usize = ZONE / 4096;
 const HEADER: usize = 12;
 const CAPACITY: usize = ZONE - HEADER;
 
@@ -26,7 +29,7 @@ const CAPACITY: usize = ZONE - HEADER;
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static START: AtomicUsize = AtomicUsize::new(0);
 static USED: AtomicUsize = AtomicUsize::new(0);
-/// Every byte ever written this boot (the USB serial log streams from it: byte `i` of the stream is at ring offset `i % CAPACITY` while `i + CAPACITY >= total`).
+/// Every byte ever written this boot (the USB serial log streams from it, `user/src/usbd.rs`: byte `i` of the stream is at ring offset `i % CAPACITY` while `i + CAPACITY >= total`).
 static TOTAL: AtomicU64 = AtomicU64::new(0);
 
 fn ptr(off: usize) -> usize {
@@ -114,12 +117,3 @@ fn probe_pmsg() {
 pub fn total() -> u64 {
     TOTAL.load(Relaxed)
 }
-
-/// Byte `i` of the log stream (the caller keeps `total() - CAPACITY <= i < total()`).
-pub fn byte_at(i: u64) -> u8 {
-    // SAFETY: the offset is inside the ring (`i % CAPACITY < CAPACITY`) in the zone `init` found; single-byte volatile read of DRAM through the device window.
-    unsafe { read_volatile(ptr(HEADER + (i % CAPACITY as u64) as usize) as *const u8) }
-}
-
-/// The ring's size in bytes.
-pub const RING: u64 = CAPACITY as u64;

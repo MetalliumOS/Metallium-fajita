@@ -32,7 +32,8 @@ MetalliumOS itself (Apache-2.0 OR MIT) contains none of this code, and nothing f
 | `…/platform/fbcon.rs` | the kernel log drawn on the screen until the display driver takes over |
 | `…/platform/ramlog.rs` | the kernel log written into the pstore console zone, readable after a restart through the crash dump (`scripts/read-dump-log.sh`; the phone has no serial port) |
 | `…/platform/spmi.rs` | the PMIC arbiter: the volume keys at boot (the self-test chord) and the haptics write channel |
-| `…/platform/usbdev.rs`, `usb.rs` | the USB-C port as a device (serial log, commands, MTP), or host mode with `FAJITA_USB_HOST=1` |
+| `…/user/src/usbd.rs` | the USB device driver: the serial log and commands, and file transfer (MTP) |
+| `…/platform/usbdev.rs`, `usb.rs` | what the kernel keeps of the USB-C port (power, PHY, SMMU entry), or host mode with `FAJITA_USB_HOST=1` |
 | `…/platform/gpu_sec.rs`, `scm.rs`, `audio.rs` | what only EL1 can do: the GPU's SMMU set-up and zap shader, secure-monitor calls, the audio DSP's and IPA's start |
 | `…/platform/prng.rs`, `wdog.rs`, `geni.rs`, `timertest.rs` | random generator, watchdog off, debug UART (off), timer test (debug) |
 | `metallium/overlay/user/src/gpu.rs`, `gpu/` | display and GPU driver (role 12): GPU compositor, CPU fallback, backlight |
@@ -128,18 +129,18 @@ With the flip, the driver draws each frame into the hidden scanned-out buffer. T
 
 ## The USB cable: live log and commands (no timers)
 
-The USB-C port is a USB device by default (`platform/usbdev.rs`). Plugged into the build computer, the running phone appears as `1209:0001 "Metallium-OS serial log"`, a serial port
-(`/dev/ttyACM0`) that carries the whole kernel log: everything since boot is replayed when a program opens the port, then new lines arrive live. It works before the desktop is up, so a boot
-that hangs can be read where it stopped, and it needs no watchdog, crash dump mode or timer.
+The USB-C port is a USB device by default, driven by a user task (`user/src/usbd.rs`). Plugged into the build computer, the running phone appears as `1209:0001 "Metallium-OS serial log"`, a serial port
+(`/dev/ttyACM0`) that carries the whole kernel log: everything since boot is replayed when a program opens the port, then new lines arrive live. The driver starts before the other services and replays what
+the kernel logged before it, so it needs no watchdog, crash dump mode or timer. It needs a running scheduler: after a kernel crash nothing more arrives (the message is on the screen).
 
 - All of this works only while **USB control** is on (above).
 - `scripts/usb-log.sh [seconds [file]]` reads the log into a file. `scripts/usb-cmd.sh reboot` restarts the phone; `scripts/usb-cmd.sh bootloader` marks both boot slots
   unbootable and restarts it, so that the boot loader enters fastboot (images built with `FAJITA_UFS_MARK`; older ones stop in crash dump mode). `scripts/to-bootloader.sh` gets to fastboot from either (no buttons).
 - `scripts/phone-run.sh [seconds [file]]` is one whole cycle: to fastboot, flash the built image to `boot_a` and reboot, read the log.
-- The port is a host or a device, not both: `FAJITA_USB_HOST=1` builds the old host mode (a keyboard on a powered OTG adapter). Debug: `FAJITA_USB_RUN=<seconds>` polls the device that long during boot and prints its state.
+- The port is a host or a device, not both: `FAJITA_USB_HOST=1` builds the old host mode (a keyboard on a powered OTG adapter).
 - **Watchdog.** If a computer resets the bus and has not configured the device after 8 s, the port is built again and connects anew (with no computer seen, every 30 s), so a failed enumeration does not need a restart. The command `wedge` makes the port deaf, to test it.
-- At boot the kernel waits for the host to enumerate the device (until 0.3 s after it configured it; 1 s with no cable, 5 s at most), because user programs start later and a device that does not answer is given up on. The host's later requests (the port being opened) are answered from the interrupt, and the log is replayed on every open, so nothing is lost. A transfer that keeps failing logs its first few errors and then one in 512.
-- The ABL leaves the USB PHY off and the SMMU without an entry for the controller's stream (0x740), so `usbdev.rs` starts the PHY itself (Linux's `phy-qcom-qusb2.c` sequence) and lets the stream
+- The driver sleeps on the controller's interrupt; the kernel raises that line from software when the log has grown. A driver that dies is started again.
+- The ABL leaves the USB PHY off and the SMMU without an entry for the controller's stream (0x740), so the kernel (`usbdev.rs`) starts the PHY (Linux's `phy-qcom-qusb2.c` sequence) and lets the stream
   through the way Linux's Qualcomm SMMU driver does when the firmware turns a bypass entry into a fault: the stream goes to the last context bank, with its translation off.
 - ModemManager may open the new serial port first and take part of the log: a udev rule `ENV{ID_MM_DEVICE_IGNORE}="1"` for 1209:0001 stops that.
 - The device uses the open test pair 1209:0001 (pid.codes); a released system needs its own VID:PID.

@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
-# Reads Metallium's kernel log live over the phone's USB-C cable (the serial port the kernel presents, platform/usbdev.rs) and writes it to a file.
+# Reads Metallium's kernel log live over the phone's USB-C cable (the serial port the USB driver presents, user/src/usbd.rs) and writes it to a file.
 #   scripts/usb-log.sh [seconds [file]]     default: until the phone goes away, to metallium-usb-log.txt in $TMPDIR (or /tmp)
 # The phone must be running a Metallium image built without FAJITA_USB_HOST=1. The whole log since boot arrives first (the kernel replays it when the port opens).
 # `scripts/usb-cmd.sh bootloader` then `scripts/to-bootloader.sh` take the phone back to fastboot without the buttons.

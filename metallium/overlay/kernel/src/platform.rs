@@ -105,6 +105,11 @@ pub const RAM_UNMAPPED_BELOW: usize = 0;
 /// leaves empty when RAM is elsewhere and copies into every address space).
 pub const LOW_WINDOW_PA: usize = 0x8000_0000;
 pub const LOW_WINDOW_VA: usize = 0x4000_0000;
+/// The GPU's memory is one run of over 256 MiB below 4 GiB (`gpu3d`), taken from here: the kernel's random address stays out of it. (In the middle of it, it left two runs that were each too
+/// small, and that boot drew on the CPU.)
+pub fn kaslr_keep_clear() -> Option<(usize, usize)> {
+    Some((0xD000_0000, 0x2800_0000))
+}
 /// The devices with DMA (USB) get buffers below 4 GiB.
 pub const DMA_LIMIT: usize = 0x1_0000_0000;
 
@@ -442,19 +447,21 @@ static PAS_BUSY: AtomicBool = AtomicBool::new(false);
 
 /// `COPROC_START`: the audio DSP is coprocessor 1 (`audio.rs`, the audio service's to start), the GPU's zap shader 2 (`gpu_sec.rs`, the display driver's).
 /// The "USB control" switch (`POWER` op 3): whether the computer on the cable is listened to and sent the log. Off at every start (the session service restores a remembered "on").
-/// Core 0's jiffy tick: the USB port's watchdog.
-pub fn tick() {
-    usbdev::tick();
-}
-
 pub fn usb_control(arg: u64) -> i64 {
     usbdev::control(arg)
 }
 
 pub fn coproc_start(role: u8, id: u64) -> i64 {
-    if (role, id) == (29, 9) {
-        usbdev::mtp_kick(); // the file-transfer service filled or emptied a buffer: no secure-monitor work, so not behind `PAS_BUSY`
-        return 0;
+    // (none of these is secure-monitor work, so they are not behind `PAS_BUSY`)
+    match (role, id) {
+        (29, 9) => {
+            usbdev::mtp_kick(); // the file-transfer service filled or emptied a buffer
+            return 0;
+        }
+        // the computer on the cable asked (`usbd`, only while "USB control" is on)
+        (30, 1) => warm_reset(),
+        (30, 2) => reboot_bootloader(),
+        _ => {}
     }
     let load = match (role, id) {
         (20, 1) => audio::coproc_start as fn(u64) -> i64,
@@ -581,18 +588,11 @@ pub fn init_devices() {
     if option_env!("FAJITA_ADSP_START").is_some() {
         AUDIO_UP.store(true, Relaxed);
     }
-    // The USB-C port is a device by default: a serial port to the build computer that streams the kernel log (`usbdev.rs`). FAJITA_USB_HOST=1 makes it a host instead (for a keyboard
-    // on an OTG adapter, below). FAJITA_USB_RUN=<seconds> (debug) also waits here that long, polling it.
+    // The USB-C port is a device by default: a serial port to the build computer that streams the kernel log (the driver is `user/src/usbd.rs`; `usbdev.rs` powers the port up). FAJITA_USB_HOST=1 makes it a host instead (for a keyboard
+    // on an OTG adapter, below).
     if option_env!("FAJITA_USB_HOST").is_none() {
-        match usbdev::start() {
-            Ok(()) => {
-                match option_env!("FAJITA_USB_RUN").and_then(|s| s.parse().ok()) {
-                    Some(secs) => usbdev::run_blocking(secs),
-                    None => usbdev::wait_for_host(),
-                }
-                usbdev::enable_irq();
-            }
-            Err(e) => kprintln!("[usbdev] not started: {e}"),
+        if let Err(e) = usbdev::start() {
+            kprintln!("[usbdev] not started: {e}");
         }
         return;
     }
@@ -812,10 +812,6 @@ pub(crate) fn camera_smmu_setup() -> i64 {
 static WATCHDOG_ARMED: AtomicBool = AtomicBool::new(false);
 
 pub fn irq(id: u32) -> bool {
-    if id == usb::IRQ_ID {
-        usbdev::irq();
-        return true;
-    }
     if id == wdog::BARK_IRQ && WATCHDOG_ARMED.load(Relaxed) {
         // (debug builds: FAJITA_CRASH_DUMP=<seconds> keeps the run going that long (the watchdog is re-armed at each bark), then stops the phone in
         // Qualcomm crash dump mode, where the host reads the whole log: scripts/read-dump-log.sh)
@@ -902,11 +898,15 @@ pub const STAGE_PAGES: usize = 15360 + 1;
 /// The buffer of the USB `load` command in FAJITA_USB_PUSH builds (packages and drivers): 16 MiB and the header page. Its own memory, so a push never overwrites the modem
 /// image, which a restarted modem driver reads again.
 pub const PUSH_PAGES: usize = 4096 + 1;
-/// The size of the buffer the `load` command fills ([`STAGE_AT`]).
-pub const LOAD_PAGES: usize = if option_env!("FAJITA_USB_PUSH").is_some() { PUSH_PAGES } else { STAGE_PAGES };
 pub const OBJ_PUSH_STAGE: u16 = PLATFORM_EXT_FIRST + 90;
 /// The buffers between the USB controller and the file-transfer service (role 29, `user/src/mtpd.rs`): a page of counters, [`MTP_BUF_PAGES`] from the computer, as many to it.
 pub const OBJ_MTP: u16 = PLATFORM_EXT_FIRST + 91;
+/// The USB device driver's (role 30) windows: the controller, the wrapper's page, the DMA page, the kernel log's ring and the switches' page (`usbdev.rs`).
+pub const OBJ_USBD_REGS: u16 = PLATFORM_EXT_FIRST + 84;
+pub const OBJ_USBD_WRAPPER: u16 = PLATFORM_EXT_FIRST + 85;
+pub const OBJ_USBD_DMA: u16 = PLATFORM_EXT_FIRST + 86;
+pub const OBJ_USBD_LOG: u16 = PLATFORM_EXT_FIRST + 87;
+pub const OBJ_USBD_CTL: u16 = PLATFORM_EXT_FIRST + 88;
 pub const MTP_BUF_PAGES: usize = 16;
 pub static MTP_AT: AtomicUsize = AtomicUsize::new(0);
 /// Physical address of the modem's staging buffer (0: none).
@@ -1247,6 +1247,26 @@ pub fn boot_caps(role: u8, grant: &mut dyn FnMut(usize, Kind, u16, Rights)) {
         grant(0, Kind::Endpoint, crate::ipc::EP_FWD, R_RECV);
         grant(1, Kind::Memory, OBJ_FW_ARCHIVE, R_MAP | R_INFO); // read-only: the store never writes it
     }
+    if role == 30 && usbdev::CTL_AT.load(Relaxed) != 0 {
+        // the USB device driver: the controller and its wrapper, its interrupt, its DMA page, the log ring (read only), the switches' page, the buffers
+        grant(0, Kind::Memory, OBJ_USBD_REGS, R_MAP | R_WRITE);
+        grant(1, Kind::Memory, OBJ_USBD_WRAPPER, R_MAP | R_WRITE);
+        grant(2, Kind::Irq, IRQ_USB, R_RECV);
+        grant(3, Kind::Memory, OBJ_USBD_DMA, R_MAP | R_WRITE | R_INFO);
+        grant(4, Kind::Memory, OBJ_USBD_LOG, R_MAP);
+        grant(5, Kind::Memory, OBJ_USBD_CTL, R_MAP | R_WRITE);
+        if MTP_AT.load(Relaxed) != 0 {
+            grant(6, Kind::Memory, OBJ_MTP, R_MAP | R_WRITE | R_INFO);
+        }
+        let stage = STAGE_AT.load(Relaxed);
+        if stage != 0 {
+            let obj = if stage == MODEM_STAGE_AT.load(Relaxed) { OBJ_MSS_STAGE } else { OBJ_PUSH_STAGE };
+            grant(7, Kind::Memory, obj, R_MAP | R_WRITE | R_INFO);
+        }
+        if option_env!("FAJITA_TOUCH_INJECT").is_some() {
+            grant(8, Kind::Memory, OBJ_INJECT, R_MAP | R_WRITE | R_INFO);
+        }
+    }
     if role == 29 && MTP_AT.load(Relaxed) != 0 {
         grant(7, Kind::Memory, OBJ_MTP, R_MAP | R_WRITE);
     }
@@ -1354,6 +1374,10 @@ pub fn spawn_extra_tasks() {
         crate::task::spawn(18, "wlan-net", metallium_sched::Class::Interactive, true);
         crate::task::spawn(19, "netd", metallium_sched::Class::Interactive, true);
     }
+    // the USB port's driver (last: the tasks above keep their ids; the log it sends is kept by the kernel from the start of the boot)
+    if usbdev::CTL_AT.load(Relaxed) != 0 {
+        crate::task::spawn(30, "usbd", metallium_sched::Class::Interactive, true);
+    }
 }
 
 /// The display driver's view of the screen, written by the kernel into its command page at `HANDOVER_INFO` (u32 words): magic "FJTA",
@@ -1451,6 +1475,14 @@ pub fn probe_devices() {
     // (the display's buffers and the GPU's 256 MiB, before the other buffers: the GPU needs one run below 4 GiB, and each allocation after the first ones may cut the low memory up)
     display();
     gpu3d();
+    if usbdev::CTL_AT.load(Relaxed) != 0 {
+        set(OBJ_USBD_REGS, ObjKind::Mmio, usb::DWC3, usb::DWC3_PAGES, 0);
+        set(OBJ_USBD_WRAPPER, ObjKind::Mmio, usb::QSCRATCH & !0xFFF, 1, 0);
+        set(OBJ_USBD_DMA, ObjKind::Dma, usbdev::DMA_AT.load(Relaxed), 1, crate::obj::AUX_WRITE_COMBINE);
+        set(OBJ_USBD_LOG, ObjKind::Dma, ramlog::ZONE_PA, ramlog::ZONE_PAGES, crate::obj::AUX_WRITE_COMBINE);
+        set(OBJ_USBD_CTL, ObjKind::Ram, usbdev::CTL_AT.load(Relaxed), 1, 0);
+        irq::register(IRQ_USB as usize, usb::IRQ_ID);
+    }
     match mem::alloc_contig(1 + 2 * MTP_BUF_PAGES, mem::OWNER_KERNEL) {
         Some(pa) => {
             let bytes = (1 + 2 * MTP_BUF_PAGES) * mem::PAGE;
