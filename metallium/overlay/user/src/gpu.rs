@@ -2110,7 +2110,9 @@ fn draw_scene(g: Option<&mut Gpu3d>, buffer: usize, w: [u64; 3]) -> u64 {
                 }
                 // (a colour the pipeline draws lands with red and blue the other way round from the buffers' pixels: given swapped, it reads 0xRRGGBB as the pictures do)
                 let c = swap_rb(word(1));
-                let rgba = [((c >> 16) & 0xFF) as f32 / 255.0, ((c >> 8) & 0xFF) as f32 / 255.0, (c & 0xFF) as f32 / 255.0, 1.0];
+                // (faded, as a picture is: the colour over what is there, by what is left of it)
+                let alpha = 255 - (word(0) >> 24);
+                let rgba = [((c >> 16) & 0xFF) as f32 / 255.0, ((c >> 8) & 0xFF) as f32 / 255.0, (c & 0xFF) as f32 / 255.0, alpha as f32 / 255.0];
                 let Some((va_, pa)) = g.pool_bytes(6 * 12) else {
                     ok = false;
                     break;
@@ -2129,7 +2131,7 @@ fn draw_scene(g: Option<&mut Gpu3d>, buffer: usize, w: [u64; 3]) -> u64 {
                     }
                 }
                 metallium_driver_rt::dma::clean(va_, 6 * 12);
-                ok &= g.dest_mesh(fd, (0, 0, W, H), pa, 6, a6xx::Blend::None);
+                ok &= g.dest_mesh(fd, (0, 0, W, H), pa, 6, if alpha == 255 { a6xx::Blend::None } else { a6xx::Blend::Over });
             }
             1 => {
                 let id = word(1) as usize;
