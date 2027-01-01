@@ -490,7 +490,7 @@ const GPU_PICTURE: u64 = 48;
 /// into a picture of the screen's size, then copied into display buffer `w0 >> 16 & 0xFF` (0 or `BACK_ID`), for the client to present. Entries (first word's low byte = kind):
 /// 0 clear (`[1]` = 0xRRGGBB); 1 picture (`[0] >> 8 & 0xFF` = 1 blend premultiplied, 0 replace; `[1]` = id; `[2]` = source x | y << 16; `[3]` = place x | y << 16, each a signed
 /// 16-bit number; `[4]` = w | h << 16; with `[0]` bit 16 set it is drawn scaled, filtered, onto a rectangle of `[5]` = w | h << 16 at the place; `[0] >> 24` = how far
-/// it is faded out of 255, 0 not at all); 2 glass over what is drawn so far (`[1]` = blur | radius << 8 | edge << 16 | refract << 24 (signed); `[2]` = tint 0xRRGGBB | alpha << 24;
+/// it is faded out of 255, 0 not at all; with `[0]` bit 17 too, `[2]` and `[4]` are in 64ths of a pixel); 2 glass over what is drawn so far (`[1]` = blur | radius << 8 | edge << 16 | refract << 24 (signed); `[2]` = tint 0xRRGGBB | alpha << 24;
 /// `[3]`, `[4]` the rectangle as for a picture). Replies as `GPU_PICTURE`.
 const GPU_SCENE: u64 = 49;
 /// How many pictures (`GPU_PICTURE` ids 0 to `PICS - 2`; the last is the frame's).
@@ -2143,14 +2143,17 @@ fn draw_scene(g: Option<&mut Gpu3d>, buffer: usize, w: [u64; 3]) -> u64 {
                 if (word(0) >> 16) & 1 == 1 {
                     // scaled: the part (sx, sy, pw, ph) of the picture onto the rectangle at (px, py) of `word(5)`'s size, filtered (the window service's `SET_SCALE`)
                     let (dw, dh) = size(word(5));
-                    let pw = pw.min(pic.w as i32 - sx as i32);
-                    let ph = ph.min(pic.h as i32 - sy as i32);
+                    // (bit 17: the part is given in 64ths of a texel)
+                    let fine = if (word(0) >> 17) & 1 == 1 { 64 } else { 1 };
+                    let pw = pw.min(pic.w as i32 * fine - sx as i32);
+                    let ph = ph.min(pic.h as i32 * fine - sy as i32);
                     if pw <= 0 || ph <= 0 || dw <= 0 || dh <= 0 {
                         continue;
                     }
                     let Some((dr, (ox, oy))) = clip_place(px, py, dw, dh, sw, sh) else { continue };
-                    let (ku, kv) = (pw as f32 / dw as f32, ph as f32 / dh as f32);
-                    let (u0, v0) = (sx as f32 + ox as f32 * ku, sy as f32 + oy as f32 * kv);
+                    let step = 1.0 / fine as f32;
+                    let (ku, kv) = (pw as f32 * step / dw as f32, ph as f32 * step / dh as f32);
+                    let (u0, v0) = (sx as f32 * step + ox as f32 * ku, sy as f32 * step + oy as f32 * kv);
                     let (u1, v1) = (u0 + dr.2 as f32 * ku, v0 + dr.3 as f32 * kv);
                     let blend = if (word(0) >> 8) & 0xFF == 1 { a6xx::Blend::Premultiplied } else { a6xx::Blend::None };
                     let src = g.image_source(&pic);
