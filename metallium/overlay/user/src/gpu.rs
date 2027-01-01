@@ -1973,7 +1973,7 @@ fn clip_place(x: i32, y: i32, w: i32, h: i32, cw: i32, ch: i32) -> Option<((usiz
 /// edge (`sin`, `cos` of the angle), seen from `dist` pixels away by an eye level with row `cy`. Drawn as narrow upright slices, each with its own height, which is
 /// what gives the perspective. Faded as [`scene_picture_quad`].
 #[allow(clippy::too_many_arguments)]
-fn scene_turned(g: &mut Gpu3d, fd: Dest, (sx, sy, pw, ph): (i32, i32, i32, i32), (px, py): (i32, i32), (sin, cos): (f32, f32), dist: f32, cy: f32, src: a6xx::Source, fade: u32) -> bool {
+fn scene_turned(g: &mut Gpu3d, fd: Dest, (sx, sy, sw, sh): (f32, f32, f32, f32), (px, py, pw, ph): (i32, i32, i32, i32), (sin, cos): (f32, f32), dist: f32, cy: f32, src: a6xx::Source, fade: u32) -> bool {
     const SLICE: i32 = 16;
     let n = ((pw + SLICE - 1) / SLICE).clamp(1, 96);
     // (a column `i` of the slices: where it is seen, its top and bottom there, and its place in the picture)
@@ -1981,7 +1981,7 @@ fn scene_turned(g: &mut Gpu3d, fd: Dest, (sx, sy, pw, ph): (i32, i32, i32, i32),
         let d = pw * i / n;
         let x = (px + d) as f32;
         let s = dist / (dist - x * sin).max(1.0);
-        (x * cos * s, cy + (py as f32 - cy) * s, cy + ((py + ph) as f32 - cy) * s, (sx + d) as f32)
+        (x * cos * s, cy + (py as f32 - cy) * s, cy + ((py + ph) as f32 - cy) * s, sx + d as f32 * sw / pw as f32)
     };
     let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
     for i in [0, n] {
@@ -1996,7 +1996,7 @@ fn scene_turned(g: &mut Gpu3d, fd: Dest, (sx, sy, pw, ph): (i32, i32, i32, i32),
     let tmp = if fade == 0 { None } else { g.image_new(dr.2 as u32, dr.3 as u32) };
     let (ox, oy) = if tmp.is_some() { (dr.0 as f32, dr.1 as f32) } else { (0.0, 0.0) };
     let Some((vva, vpa)) = g.pool_bytes(n as usize * 6 * 16) else { return false };
-    let (v0, v1) = (sy as f32, (sy + ph) as f32);
+    let (v0, v1) = (sy, sy + sh);
     let mut v = 0usize;
     for i in 0..n {
         let (a, b) = (column(i), column(i + 1));
@@ -2238,13 +2238,19 @@ fn draw_scene(g: Option<&mut Gpu3d>, buffer: usize, w: [u64; 3]) -> u64 {
                 let Some(pic) = g.pics.get(id).copied().flatten().filter(|_| id < PICS - 1) else { continue };
                 let (sx, sy) = ((word(2) & 0xFFFF) as i32, (word(2) >> 16) as i32);
                 let (pw, ph) = size(word(4));
-                let (pw, ph) = (pw.min(pic.w as i32 - sx), ph.min(pic.h as i32 - sy));
-                if pw <= 0 || ph <= 0 {
+                // (bit 17: the part is in 64ths of a texel, stretched to lie flat at `word(7)`'s size)
+                let fine = if (word(0) >> 17) & 1 == 1 { 64 } else { 1 };
+                let (pw, ph) = (pw.min(pic.w as i32 * fine - sx), ph.min(pic.h as i32 * fine - sy));
+                let (w, h) = if fine == 1 { (pw, ph) } else { size(word(7)) };
+                if pw <= 0 || ph <= 0 || w <= 0 || h <= 0 {
                     continue;
                 }
+                let k = 1.0 / fine as f32;
+                let part = (sx as f32 * k, sy as f32 * k, pw as f32 * k, ph as f32 * k);
                 let angle = ((word(5) & 0xFFFF) as f32 / 32767.0, (word(5) >> 16) as f32 / 32767.0);
                 let src = g.image_source(&pic);
-                ok &= scene_turned(g, fd, (sx, sy, pw, ph), place(word(3)), angle, (word(6) & 0xFFFF) as f32, (word(6) >> 16) as f32, src, word(0) >> 24);
+                let (px, py) = place(word(3));
+                ok &= scene_turned(g, fd, part, (px, py, w, h), angle, (word(6) & 0xFFFF) as f32, (word(6) >> 16) as f32, src, word(0) >> 24);
             }
             _ => {
                 bad = true;
