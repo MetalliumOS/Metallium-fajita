@@ -25,6 +25,9 @@ pub struct Dsi {
     pkt_pa: u64,
     /// A transfer was started without waiting for it and has not been seen to finish.
     pending: bool,
+    /// The panel's brightness level as last asked for (full until then), and whether the display is off.
+    level: u16,
+    off: bool,
 }
 
 impl Dsi {
@@ -37,7 +40,7 @@ impl Dsi {
         if s != 0 || pages < 1 {
             return None;
         }
-        Some(Dsi { regs: va(DSI_VA), pkt: va(PKT_VA), pkt_pa: pa, pending: false })
+        Some(Dsi { regs: va(DSI_VA), pkt: va(PKT_VA), pkt_pa: pa, pending: false, level: 1023, off: false })
     }
 
     fn r(&self, off: usize) -> u32 {
@@ -54,14 +57,16 @@ impl Dsi {
         svc(CLOCK, 0, 0, 0, 0, 0)[0] / 1000
     }
 
-    /// One DCS long write (`payload` = the command byte and its parameters) to the panel, as the last packet of its own transfer. With `wait` false it returns once the
+    /// One DCS write (`payload` = the command byte and its parameters; a command alone is a short write, else a long one) to the panel, as the last packet of its own transfer. With `wait` false it returns once the
     /// transfer is started (about 20 us instead of 3 to 11 ms, one display frame): the next command waits for the engine to be idle first, so a stream of them (a slider)
     /// is never faster than the panel, and the caller is never held up by it.
     pub fn dcs_send(&mut self, payload: &[u8], wait: bool) -> Result<(), &'static str> {
         if payload.is_empty() || payload.len() > 64 {
             return Err("no room for the packet");
         }
-        let size = 4 + payload.len();
+        // (a command alone goes as a DCS short write, which is what panels take for display off and on; the others as a long one)
+        let short = payload.len() == 1;
+        let size = if short { 4 } else { 4 + payload.len() };
         let len = (size + 3) & !3;
         let mut pkt = [0xFFu8; 72];
         pkt[0] = payload.len() as u8;
@@ -69,6 +74,9 @@ impl Dsi {
         pkt[2] = 0x39; // DCS long write, virtual channel 0
         pkt[3] = 0x80 | 0x40;
         pkt[4..4 + payload.len()].copy_from_slice(payload);
+        if short {
+            pkt[..4].copy_from_slice(&[payload[0], 0, 0x05, 0x80]); // DCS short write, no parameter, the last packet
+        }
         // the previous transfer, if it was not waited for, must be done before its packet is overwritten
         if core::mem::take(&mut self.pending) {
             let t = Self::micros();
@@ -116,6 +124,24 @@ impl Dsi {
     pub fn set_percent(&mut self, percent: u32) -> Result<(), &'static str> {
         let p = percent.min(100);
         let level = (8 + p * p * 1015 / 10_000).clamp(1, 1023) as u16;
+        self.level = level;
+        // (a display that is off takes the new level when it comes on)
+        if self.off {
+            return Ok(());
+        }
         self.dcs_send(&[0x51, (level >> 8) as u8, level as u8], false)
+    }
+
+    /// The display itself off and on: brightness zero and DCS display off (an AMOLED's pixels then give no light; what is scanned out stays), then back.
+    pub fn display(&mut self, on: bool) -> Result<(), &'static str> {
+        self.off = !on;
+        if on {
+            self.dcs_send(&[0x29], true)?;
+            let level = self.level;
+            self.dcs_send(&[0x51, (level >> 8) as u8, level as u8], true)
+        } else {
+            self.dcs_send(&[0x51, 0, 0], true)?;
+            self.dcs_send(&[0x28], true)
+        }
     }
 }

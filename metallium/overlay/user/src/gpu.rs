@@ -3403,6 +3403,11 @@ pub fn gpu_driver() -> ! {
                 // only the desktop's screen task (role 13) sets the brightness
                 if sysinfo_at(3, m.sender)[5] != 13 {
                     reply([2, 0, 0]);
+                } else if m.w[1] == 0x100 || m.w[1] == 0x101 {
+                    // the display itself off and on (`Dsi::display`)
+                    let r = dsi.as_mut().map(|d| d.display(m.w[1] == 0x101));
+                    println!("[gpu] display {}: {r:?}", if m.w[1] == 0x101 { "on" } else { "off" });
+                    reply([if matches!(r, Some(Ok(()))) { 0 } else { 1 }, 0, 0]);
                 } else if m.w[1] > 100 {
                     reply([3, 0, 0]);
                 } else {
