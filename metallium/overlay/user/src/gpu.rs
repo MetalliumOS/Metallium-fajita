@@ -369,6 +369,8 @@ const G3D_PDC_VA: usize = 0xA020_0000;
 const G3D_PDCSEQ_VA: usize = 0xA030_0000;
 /// GPU performance levels (indexes into the GMU's frequency table: 1 is 257 MHz, 7 is 710 MHz) and how long the GPU may sit unused at the high one (100 ms in counter ticks).
 const PERF_LOW: u32 = 1;
+/// For frames of the background alone (414 MHz): they have 66 ms each, and the GPU runs cooler.
+const PERF_AMBIENT: u32 = 3;
 const PERF_HIGH: u32 = 7;
 const PERF_IDLE_TICKS: u64 = 1_920_000;
 const CP_RB_RPTR: usize = 0x18;
@@ -378,8 +380,11 @@ struct Gpu3d {
     /// The display buffers' physical addresses: tty 0's (0) and its twin (0 if none).
     fb: [u64; 2],
     seq: u32,
-    /// Whether the GPU is at `PERF_HIGH`, and when it was last used.
-    high: bool,
+    /// The performance level the GPU is at, and when it was last used.
+    level: u32,
+    /// The last scene was the background moving and nothing else, and when something else was last drawn.
+    ambient: bool,
+    busy_at: u64,
     /// The GPU did not finish a command: nothing is sent to it any more (the callers draw with the CPU), and its state was printed once.
     dead: bool,
     /// The last command list put on the ring (for the failure report).
@@ -582,7 +587,7 @@ impl Gpu3d {
             }
         };
         println!("[gpu3d] the Adreno is up after {} ms: ring {mem_pa:#x}, write pointer {}", (counter() - start) / 19_200, g.wptr);
-        Some(Gpu3d { dead: false, last: [0; 512], last_n: 0, fb: [cmd32(G3D_INFO + 16) as u64, cmd32(G3D_INFO + 20) as u64], seq: 0, high: true, last_use: counter(), switches: 0, t_cache: 0, t_gpu: 0, staged: false, ring_pa: mem_pa, wptr: g.wptr, size: cmd32(G3D_INFO + 12), img_pa: mem_pa + cmd32(G3D_INFO + 40) as u64, img_bytes: (cmd32(G3D_INFO + 44) as usize).saturating_sub(PIC_BYTES).max(cmd32(G3D_INFO + 44) as usize / 2), img_used: 0, blur_us: 0, ops: 0, layers: [None; LAYER_SLOTS], img_base: 0, pics: [None; PICS], pic_end: cmd32(G3D_INFO + 44) as usize, pic2_gpu: cmd32(G3D_INFO + 48) as u64, pic2_bytes: cmd32(G3D_INFO + 52) as usize })
+        Some(Gpu3d { dead: false, last: [0; 512], last_n: 0, fb: [cmd32(G3D_INFO + 16) as u64, cmd32(G3D_INFO + 20) as u64], seq: 0, level: PERF_HIGH, ambient: false, busy_at: counter(), last_use: counter(), switches: 0, t_cache: 0, t_gpu: 0, staged: false, ring_pa: mem_pa, wptr: g.wptr, size: cmd32(G3D_INFO + 12), img_pa: mem_pa + cmd32(G3D_INFO + 40) as u64, img_bytes: (cmd32(G3D_INFO + 44) as usize).saturating_sub(PIC_BYTES).max(cmd32(G3D_INFO + 44) as usize / 2), img_used: 0, blur_us: 0, ops: 0, layers: [None; LAYER_SLOTS], img_base: 0, pics: [None; PICS], pic_end: cmd32(G3D_INFO + 44) as usize, pic2_gpu: cmd32(G3D_INFO + 48) as u64, pic2_bytes: cmd32(G3D_INFO + 52) as usize })
     }
 
     /// Ask the GMU for performance level `index` (`a6xx_gmu_set_freq`, legacy GMU: the DCVS words, then the out-of-band request bit 23, acknowledged in bit 31 of the interrupt
@@ -599,18 +604,24 @@ impl Gpu3d {
 
     /// Before GPU work: back to the high level if it was lowered.
     fn wake(&mut self) {
-        if !self.high && self.set_perf(PERF_HIGH) {
-            self.high = true;
+        let now = counter();
+        if !self.ambient {
+            self.busy_at = now;
         }
-        self.last_use = counter();
+        // (background frames run lower, once whatever else was being drawn is done with)
+        let want = if self.ambient && now - self.busy_at > PERF_IDLE_TICKS { PERF_AMBIENT } else { PERF_HIGH };
+        if self.level != want && self.set_perf(want) {
+            self.level = want;
+        }
+        self.last_use = now;
     }
 
     /// After a while without GPU work, lower the level. Returns whether it is lowered (or already was).
     fn doze(&mut self) -> bool {
-        if self.high && counter() - self.last_use > PERF_IDLE_TICKS && self.set_perf(PERF_LOW) {
-            self.high = false;
+        if self.level != PERF_LOW && counter() - self.last_use > PERF_IDLE_TICKS && self.set_perf(PERF_LOW) {
+            self.level = PERF_LOW;
         }
-        !self.high
+        self.level == PERF_LOW
     }
 
     /// What the GPU says about itself: status words, and the SMMU's fault registers (the kernel prints those: the IOMMU is its).
@@ -712,7 +723,7 @@ impl Gpu3d {
     fn give_up(&mut self, why: &str) {
         if !self.dead {
             self.dead = true;
-            println!("[gpu3d] {why}: ring read {} of {}, high {}, {} switches; the GPU is not used any more", self.reg(CP_RB_RPTR), self.wptr, self.high, self.switches);
+            println!("[gpu3d] {why}: ring read {} of {}, level {}, {} switches; the GPU is not used any more", self.reg(CP_RB_RPTR), self.wptr, self.level, self.switches);
             self.report("state at the failure");
             // how far the list got: the fences it writes (the CCU flush, the cache flush, and the completion word), then the list itself
             let base = va(G3D_RING_VA) + self.size as usize * 4;
@@ -2067,6 +2078,8 @@ fn draw_scene(g: Option<&mut Gpu3d>, buffer: usize, w: [u64; 3]) -> u64 {
     // (`w[2]`: the entries, and above bit 16 the tile rectangles right after them, 8 bytes each)
     let (off, n, m, out) = (w[1] as usize, (w[2] & 0xFFFF) as usize, ((w[2] >> 16) & 0xFFFF) as usize, ((w[0] >> 16) & 0xFF) as usize);
     let Some(g) = g else { return 1 };
+    // (bit 32: the background alone moved; see `wake`)
+    g.ambient = w[2] >> 32 & 1 != 0;
     let Some((_, base)) = g.display(buffer) else { return 2 };
     let bytes = n * 32 + m * 8;
     if n == 0 || n > MAX || m > MAX_RECTS || off % 4 != 0 || off + bytes > W * H * 4 {
@@ -2981,11 +2994,11 @@ pub fn gpu_driver() -> ! {
         {
             let lowered = g.set_perf(PERF_LOW);
             // (for the measurement: a fill that stays at the low level, by telling the driver the level is high so that `wake` leaves it)
-            g.high = true;
+            g.level = PERF_HIGH;
             (g.t_cache, g.t_gpu) = (0, 0);
             let ok = g.fill_rect(0, (0, 0, W, H), 0xFF20_4060);
             println!("[gpu3d] full-screen fill staying at the low level: GPU {} us ({})", g.t_gpu, if ok { "ok" } else { "FAILED" });
-            g.high = !lowered;
+            g.level = if lowered { PERF_LOW } else { PERF_HIGH };
             for pass in 0..2 {
                 (g.t_cache, g.t_gpu) = (0, 0);
                 let t0 = counter();
@@ -3190,7 +3203,7 @@ pub fn gpu_driver() -> ! {
             for secs in [5u32, 10, 20, 40] {
                 for _ in 0..secs * 10 {
                     sleep_us(100_000);
-                    if g.high {
+                    if g.level != PERF_LOW {
                         g.doze();
                     }
                 }
@@ -3209,7 +3222,7 @@ pub fn gpu_driver() -> ! {
     loop {
         // while the GPU is at its high level, look for requests without blocking so that it can be lowered when unused for a while; otherwise sleep in `recv`
         let m = loop {
-            match g3d.as_mut().filter(|g| g.high) {
+            match g3d.as_mut().filter(|g| g.level != PERF_LOW) {
                 Some(g) => match try_recv(0) {
                     Some(m) => break m,
                     None if g.doze() => {}
