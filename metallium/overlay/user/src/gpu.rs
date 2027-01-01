@@ -2107,8 +2107,8 @@ fn draw_scene(g: Option<&mut Gpu3d>, buffer: usize, w: [u64; 3]) -> u64 {
     g.img_base = g.img_used;
     let t0 = counter();
     let mut ok = true;
-    let (sw, sh) = (W as i32, H as i32);
-    let fd = Dest::Screen(screen);
+    let (mut sw, mut sh) = (W as i32, H as i32);
+    let mut fd = Dest::Screen(screen);
     let mut bad = false;
     let ops0 = g.ops;
     let mut kinds = [0u64; 3];
@@ -2152,7 +2152,7 @@ fn draw_scene(g: Option<&mut Gpu3d>, buffer: usize, w: [u64; 3]) -> u64 {
                     }
                 }
                 metallium_driver_rt::dma::clean(va_, 6 * 12);
-                ok &= g.dest_mesh(fd, (0, 0, W, H), pa, 6, if alpha == 255 { a6xx::Blend::None } else { a6xx::Blend::Over });
+                ok &= g.dest_mesh(fd, (0, 0, sw as usize, sh as usize), pa, 6, if alpha == 255 { a6xx::Blend::None } else { a6xx::Blend::Over });
             }
             1 => {
                 let id = word(1) as usize;
@@ -2271,6 +2271,14 @@ fn draw_scene(g: Option<&mut Gpu3d>, buffer: usize, w: [u64; 3]) -> u64 {
                 let src = g.image_source(&pic);
                 let (px, py) = place(word(3));
                 ok &= scene_turned(g, fd, part, (px, py, w, h), angle, (word(6) & 0xFFFF) as f32, (word(6) >> 16) as f32, src, word(0) >> 24);
+            }
+            // from here the entries are drawn into picture `word(1)`, or (no such number) on the screen again: a background made once and shown in many pieces
+            5 => {
+                let id = word(1) as usize;
+                (fd, sw, sh) = match g.pics.get(id).copied().flatten().filter(|_| id < PICS - 1) {
+                    Some(pic) => (Dest::Image(pic), pic.w as i32, pic.h as i32),
+                    None => (Dest::Screen(screen), W as i32, H as i32),
+                };
             }
             _ => {
                 bad = true;
