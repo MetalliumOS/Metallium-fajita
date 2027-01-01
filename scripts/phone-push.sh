@@ -5,6 +5,7 @@
 #
 #   scripts/phone-push.sh [--no-build] [ID... | all]   e.g. scripts/phone-push.sh start systemui
 #
+# A program the image does not have is sideloaded: installed for the logged-in user, to stay (no system roles; see usb-push.py and `cargo metallium install`).
 # With no ID: every program whose package changed since the last push (a flash forgets what was pushed, as the phone is back to the image's own packages). `all`: every program.
 # `window-service`: the window service itself (compositor, lock screen, login: the console task) in a new user image, pushed to the running phone (a build with FAJITA_USB_PUSH from a
 # kernel that has ROLE_IMAGE). The console is ended and built again from it: the screen goes back to the login screen (see docs/ in Metallium-kernel, *Updating the window service*).
