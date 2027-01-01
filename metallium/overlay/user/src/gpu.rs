@@ -373,6 +373,8 @@ const PERF_LOW: u32 = 1;
 const PERF_AMBIENT: u32 = 3;
 const PERF_HIGH: u32 = 7;
 const PERF_IDLE_TICKS: u64 = 1_920_000;
+/// How long the GPU's end of an operation is waited for without sleeping (300 us in counter ticks).
+const SPIN_TICKS: u64 = 5_760;
 const CP_RB_RPTR: usize = 0x18;
 const CP_RB_WPTR: usize = 0x1C;
 use metallium_a6xx as a6xx;
@@ -712,9 +714,14 @@ impl Gpu3d {
             if unsafe { read_volatile(word) } == seq {
                 return true;
             }
-            if counter() - start > 1_920_000 {
+            let waited = counter() - start;
+            if waited > 1_920_000 {
                 self.give_up("the commands did not finish");
                 return false;
+            }
+            // (a short operation is looked for without a pause; a long one with sleeps between the looks, so that the core can rest while the GPU works)
+            if waited > SPIN_TICKS {
+                sleep_us(if self.ambient { 500 } else { 100 });
             }
         }
     }
@@ -3229,8 +3236,9 @@ pub fn gpu_driver() -> ! {
                     // (a short sleep: a request that comes while the driver sleeps waits for it, and a compositor that sends one fill after another paid 5 ms for each)
                     // (for 50 ms after the GPU was last used keep looking without sleeping: a sleep lasts at least a scheduler tick, which is far longer than a fill; the compositor's
                     // frames come a few milliseconds apart while something moves, and with 2 ms here the first request of every frame found the driver asleep and waited about 3.5 ms)
-                    None if counter() - g.last_use < 960_000 => core::hint::spin_loop(),
-                    None => sleep_us(250),
+                    // (not so after a frame of the background alone: the next is 66 ms away, and looking all that while kept a core busy and the phone warm)
+                    None if !g.ambient && counter() - g.last_use < 960_000 => core::hint::spin_loop(),
+                    None => sleep_us(if g.ambient { 2000 } else { 250 }),
                 },
                 None => break recv(0),
             }
