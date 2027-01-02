@@ -203,6 +203,7 @@ patch "$STAGE/user/src/kbd.rs" 'self.usb.as_ref().is_some_and(|u| u.pointers > 0
 patch "$STAGE/user/src/kbd.rs" '^    let usb = if cap_info(7).0 == 0 {$' '    let touch = crate::touch::init();\n    crate::buttons::init();\n    let usb = if cap_info(7).0 == 0 {' 1
 patch "$STAGE/user/src/kbd.rs" 'POWER_STATUS => reply(\[0, 0, 0\]),$' 'POWER_STATUS => reply(crate::power::status()),' 1
 patch "$STAGE/user/src/kbd.rs" 'VIBRATE => reply(\[1, 0, 0\]),$' 'VIBRATE => reply(crate::haptics::vibrate(m.w[1], m.w[2])),' 1
+patch "$STAGE/user/src/kbd.rs" 'CLOCK_COUNTER => reply(\[0, 0, 0\]),$' 'CLOCK_COUNTER => reply(crate::power::counter()),' 1
 patch "$STAGE/user/src/kbd.rs" 'second.is_none() .. usb.is_none() {$' 'second.is_none() \&\& usb.is_none() \&\& !touch {' 1
 # the on-screen log's font
 cp "$GENERAL/libs/metallium-gfx/src/font.rs" "$STAGE/kernel/src/platform/font5x9.rs"

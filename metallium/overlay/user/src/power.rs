@@ -105,3 +105,43 @@ pub fn status() -> [u64; 3] {
         c.temp_dc as u16 as u64 | (c.flags as u64) << 16,
     ]
 }
+
+// ---- the power chip's clock (PM8998, the RTC peripheral 0x60 of slave 0; Linux `drivers/rtc/rtc-pm8xxx.c`, the PM8941 register set: control 0x46 with the
+// enable in bit 7, the count's four bytes at 0x48..=0x4B, lowest first). It counts seconds from the battery while the phone is off, and nothing here sets it:
+// the time of day is this count plus what the system remembers (`proto::input::CLOCK_COUNTER`). ----
+const RTC_PPID: u32 = 0x060;
+const RTC_CTRL: u32 = 0x46;
+const RTC_ENABLED: u8 = 0x80;
+const RTC_RDATA0: u32 = 0x48;
+
+/// The clock's channel, looked for once (`Some(None)`: the chip has none that answers, or it does not run).
+static mut RTC: Option<Option<usize>> = None;
+
+/// The reply of `CLOCK_COUNTER`.
+pub fn counter() -> [u64; 3] {
+    // SAFETY: the input task is one thread; `RTC` is used only here.
+    let known = unsafe { &mut *(&raw mut RTC) };
+    let chan = *known.get_or_insert_with(|| {
+        let chan = crate::buttons::channel(RTC_PPID);
+        let ctrl = chan.and_then(|c| crate::buttons::read(c, RTC_CTRL));
+        println!("[power] the power chip's clock: channel {}, control {ctrl:x?}", if chan.is_some() { "found" } else { "not found" });
+        chan.filter(|_| ctrl.is_some_and(|v| v & RTC_ENABLED != 0))
+    });
+    let Some(chan) = chan else { return [0, 0, 0] };
+    let count = || -> Option<u32> {
+        let mut v = 0u32;
+        for i in 0..4 {
+            v |= (crate::buttons::read(chan, RTC_RDATA0 + i)? as u32) << (8 * i);
+        }
+        Some(v)
+    };
+    // (the bytes are read one by one: a count that moved on between them is read again)
+    for _ in 0..3 {
+        match (count(), count()) {
+            (Some(a), Some(b)) if a == b => return [1, a as u64, 0],
+            (None, _) | (_, None) => return [0, 0, 0],
+            _ => {}
+        }
+    }
+    [0, 0, 0]
+}
